@@ -26,6 +26,18 @@ These rules apply to every session and child session working in this repository.
 - The official `android/skills` guidance selected for this project is vendored under `.opencode/skills/` (`adaptive`, `agp-9-upgrade`, `android-cli`, `edge-to-edge`, `navigation-3`, `r8-analyzer`, `styles`, `testing-setup`). Read the relevant `SKILL.md` before Android changes.
 - The `android-skills` MCP server is also registered in the user's OpenCode config. If it is not yet visible in a session, use the vendored skills until OpenCode is restarted.
 
+## Skills and quality gates
+
+Every session, at every stage, loads and applies these skills:
+
+- `$ui-ux-pro-max`: for any UI/UX decision, search the matching domain (and `--stack jetpack-compose` for Android) before designing or reviewing a screen or component.
+- `$design-taste-frontend`: the taste bar for anything visual. For Android or CLI work apply its principles (hierarchy, one system, real content, no slop, accessibility); do not run its web gate or Chrome tooling outside web work.
+- `$ponytail-audit`: audit your own diff before each commit like the senior who inherits it: bugs, security, data loss, behavior at expected load, missing tests, speed, and lean code. Fix each finding or explicitly waive it with a reason in your report.
+
+Skills live in `C:\Users\mudas\.agents\skills`. Use the skill tool when the session has it, otherwise read the relevant `SKILL.md` directly.
+
+Every session also runs a security pass over its change: dependency advisories/CVEs, TLS and pairing, secret handling and redaction, path traversal, permissions, and untrusted input. Report findings, and never leave a known CVE unreported.
+
 ## Shared contracts
 
 - Link protocol: `docs/contracts/link-v1.md` (version 1).
