@@ -17,7 +17,11 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "catalog:update": "pnpm run build && node dist/catalog-cli.js update",
+    "catalog:build": "pnpm run build && node dist/catalog-cli.js build",
+    "catalog:verify": "pnpm run build && node dist/catalog-cli.js verify",
+    "catalog:test": "vitest run test/catalog-refresh.test.ts"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
