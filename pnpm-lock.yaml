@@ -12,6 +12,22 @@ importers:
         specifier: ^5.9.3
         version: 5.9.3
 
+  packages/agent-bridge:
+    dependencies:
+      '@clopsie/link-core':
+        specifier: workspace:*
+        version: link:../link-core
+    devDependencies:
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.20.5
+      typescript:
+        specifier: ^5.6.0
+        version: 5.9.3
+      vitest:
+        specifier: ^4.1.4
+        version: 4.1.12(@types/node@22.20.5)(vite@8.3.8(@types/node@22.20.5))
+
   packages/ai-catalog:
     devDependencies:
       '@types/node':

@@ -1,0 +1,945 @@
+#!/usr/bin/env node
+/**
+ * Minimal MCP stdio server for Clopsie Agent Bridge.
+ * Newline-delimited JSON-RPC 2.0 on stdin/stdout; diagnostics go to stderr.
+ */
+
+import { createInterface } from "node:readline";
+import type { Readable, Writable } from "node:stream";
+import { fileURLToPath } from "node:url";
+import { resolve as resolvePath } from "node:path";
+import {
+  AgentBridge,
+  type BridgeConnectOptions,
+  type BridgeDeviceInfo,
+  type BridgeDevicesResult,
+  type BridgeStatus,
+} from "./bridge.js";
+import { BridgeError, bridgeErrorHint, formatBridgeError, toBridgeError } from "./errors.js";
+import {
+  formatEventsText,
+  formatScreenshotMeta,
+  formatSnapshotMeta,
+  formatSnapshotText,
+} from "./format.js";
+import {
+  BRIDGE_MAX_ACTION_COORDINATE,
+  BRIDGE_MAX_ACTION_TEXT_BYTES,
+  BRIDGE_MAX_DURATION_MS,
+  BRIDGE_MAX_EVENTS_LIMIT,
+  BRIDGE_MAX_FPS_LIMIT,
+  BRIDGE_REF_PATTERN,
+} from "./protocol.js";
+
+export type JsonRpcId = string | number | null;
+
+export interface JsonRpcSuccess {
+  jsonrpc: "2.0";
+  id: JsonRpcId;
+  result: unknown;
+}
+
+export interface JsonRpcError {
+  jsonrpc: "2.0";
+  id: JsonRpcId;
+  error: {
+    code: number;
+    message: string;
+    data?: unknown;
+  };
+}
+
+export type JsonRpcResponse = JsonRpcSuccess | JsonRpcError;
+
+export type McpContent =
+  | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string };
+
+export interface McpToolResult {
+  content: McpContent[];
+  structuredContent: Record<string, unknown>;
+  isError: boolean;
+}
+
+export interface McpTool {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface McpServerOptions {
+  bridge: AgentBridge;
+  version?: string;
+}
+
+interface ToolPayload {
+  content: McpContent[];
+  structuredContent: Record<string, unknown>;
+}
+
+type ToolHandler = (args: Record<string, unknown>) => Promise<ToolPayload>;
+
+const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const FALLBACK_PROTOCOL_VERSION = "2025-06-18";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function asStructured(value: object): Record<string, unknown> {
+  return value as unknown as Record<string, unknown>;
+}
+
+function jsonRpcError(id: JsonRpcId, code: number, message: string, data?: unknown): JsonRpcError {
+  const error: JsonRpcError["error"] = { code, message };
+  if (data !== undefined) error.data = data;
+  return { jsonrpc: "2.0", id, error };
+}
+
+function jsonRpcSuccess(id: JsonRpcId, result: unknown): JsonRpcSuccess {
+  return { jsonrpc: "2.0", id, result };
+}
+
+function parseToolArgs(value: unknown): Record<string, unknown> {
+  if (value === undefined || value === null) return {};
+  if (!isRecord(value)) {
+    throw new BridgeError("invalid_argument", "arguments must be an object");
+  }
+  return value;
+}
+
+function rejectUnknownArgs(args: Record<string, unknown>, allowed: readonly string[], tool: string): void {
+  const allowedSet = new Set(allowed);
+  for (const key of Object.keys(args)) {
+    if (!allowedSet.has(key)) {
+      throw new BridgeError("invalid_argument", `unknown argument "${key}" for ${tool}`);
+    }
+  }
+}
+
+function optionalStringArg(
+  args: Record<string, unknown>,
+  key: string,
+  options: { allowEmpty?: boolean; maxChars?: number } = {},
+): string | undefined {
+  const value = args[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") {
+    throw new BridgeError("invalid_argument", `${key} must be a string`);
+  }
+  if (!options.allowEmpty && value.trim().length === 0) {
+    throw new BridgeError("invalid_argument", `${key} must not be empty`);
+  }
+  if (value.length > (options.maxChars ?? 4096)) {
+    throw new BridgeError("invalid_argument", `${key} is too long`);
+  }
+  return value;
+}
+
+function requiredStringArg(
+  args: Record<string, unknown>,
+  key: string,
+  options: { allowEmpty?: boolean; maxChars?: number } = {},
+): string {
+  const value = optionalStringArg(args, key, options);
+  if (value === undefined) {
+    throw new BridgeError("invalid_argument", `${key} is required`);
+  }
+  return value;
+}
+
+function optionalIntegerArg(
+  args: Record<string, unknown>,
+  key: string,
+  min: number,
+  max: number,
+): number | undefined {
+  const value = args[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) {
+    throw new BridgeError("invalid_argument", `${key} must be an integer between ${min} and ${max}`);
+  }
+  return value;
+}
+
+function requiredIntegerArg(args: Record<string, unknown>, key: string, min: number, max: number): number {
+  const value = optionalIntegerArg(args, key, min, max);
+  if (value === undefined) {
+    throw new BridgeError("invalid_argument", `${key} is required`);
+  }
+  return value;
+}
+
+function optionalBooleanArg(args: Record<string, unknown>, key: string): boolean | undefined {
+  const value = args[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") {
+    throw new BridgeError("invalid_argument", `${key} must be a boolean`);
+  }
+  return value;
+}
+
+function optionalRefArg(args: Record<string, unknown>, key = "ref"): string | undefined {
+  const value = args[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || value.length > 64 || !BRIDGE_REF_PATTERN.test(value)) {
+    throw new BridgeError("invalid_argument", `${key} must match ${BRIDGE_REF_PATTERN}`);
+  }
+  return value;
+}
+
+function parseTarget(
+  args: Record<string, unknown>,
+  tool: string,
+  durationMs?: number,
+): { ref?: string; x?: number; y?: number; durationMs?: number } {
+  const ref = optionalRefArg(args, "ref");
+  const x = optionalIntegerArg(args, "x", 0, BRIDGE_MAX_ACTION_COORDINATE);
+  const y = optionalIntegerArg(args, "y", 0, BRIDGE_MAX_ACTION_COORDINATE);
+  if (ref !== undefined && (x !== undefined || y !== undefined)) {
+    throw new BridgeError("invalid_argument", `${tool} accepts ref or x and y, not both`);
+  }
+  if (ref === undefined && (x === undefined || y === undefined)) {
+    throw new BridgeError("invalid_argument", `${tool} requires ref or both x and y`);
+  }
+  const target: { ref?: string; x?: number; y?: number; durationMs?: number } = {};
+  if (ref !== undefined) target.ref = ref;
+  if (x !== undefined) target.x = x;
+  if (y !== undefined) target.y = y;
+  if (durationMs !== undefined) target.durationMs = durationMs;
+  return target;
+}
+
+function describeTarget(target: { ref?: string; x?: number; y?: number }): string {
+  if (target.ref !== undefined) return `ref ${target.ref}`;
+  return `at ${target.x ?? 0},${target.y ?? 0}`;
+}
+
+function formatDeviceInfo(info: BridgeDeviceInfo): string[] {
+  const lines: string[] = [];
+  const label = `${info.device.name} [${info.device.id}]`;
+  if (info.connected && info.connection !== null) {
+    const endpoint = info.connection.endpoint;
+    let line = `- ${label} | connected via ${endpoint.kind} ${endpoint.host}:${endpoint.port}`;
+    if (endpoint.serial !== undefined) line += ` (${endpoint.serial})`;
+    line += ` | ${info.connection.latencyMs} ms`;
+    if (info.snapshot !== null) line += ` | ${formatSnapshotMeta(info.snapshot)}`;
+    line += ` | events ${info.eventCount}`;
+    if (info.screenshot !== null) line += ` | screenshot seq ${info.screenshot.seq}`;
+    if (info.connection.lastRemoteError !== null) {
+      line += ` | last remote error ${info.connection.lastRemoteError.code}`;
+    }
+    lines.push(line);
+  } else {
+    const endpoints = [
+      ...info.endpoints.lan.map((entry) => `lan ${entry.host}:${entry.port}`),
+      ...(info.endpoints.adbSerial !== null ? [`adb ${info.endpoints.adbSerial}`] : []),
+    ];
+    let line = `- ${label} | disconnected`;
+    line += endpoints.length > 0 ? ` | endpoints: ${endpoints.join(", ")}` : " | no stored endpoints";
+    if (info.lastError !== null) line += ` | last error ${info.lastError.code}: ${info.lastError.message}`;
+    lines.push(line);
+  }
+  const adbHealth = info.transportHealth.adb;
+  const lanHealth = info.transportHealth.lan;
+  const parts: string[] = [];
+  if (adbHealth.recentFailures > 0 || adbHealth.latencyMs !== null) {
+    parts.push(`adb failures=${adbHealth.recentFailures}${adbHealth.latencyMs !== null ? ` latency=${adbHealth.latencyMs} ms` : ""}`);
+  }
+  if (lanHealth.recentFailures > 0 || lanHealth.latencyMs !== null) {
+    parts.push(`lan failures=${lanHealth.recentFailures}${lanHealth.latencyMs !== null ? ` latency=${lanHealth.latencyMs} ms` : ""}`);
+  }
+  if (parts.length > 0) lines.push(`  transport health: ${parts.join("; ")}`);
+  return lines;
+}
+
+function formatDevicesListing(listing: BridgeDevicesResult): string {
+  const lines: string[] = [`Paired phones: ${listing.devices.length} | state dir: ${listing.stateDir}`];
+  const adbAvailable = listing.adb.available === null ? "unknown" : listing.adb.available ? "yes" : "no";
+  lines.push(
+    `ADB: ${listing.adb.enabled ? "enabled" : "disabled"} | available: ${adbAvailable}${listing.adb.error ? ` | error: ${listing.adb.error}` : ""}`,
+  );
+  if (listing.devices.length === 0) {
+    lines.push("No paired phones. Pair the phone first with `clopsie link pair` on this PC.");
+  } else {
+    for (const device of listing.devices) lines.push(...formatDeviceInfo(device));
+  }
+  return lines.join("\n");
+}
+
+function formatStatusText(status: BridgeStatus): string {
+  const lines: string[] = [
+    `Clopsie Agent Bridge ${status.server.version} | contract v${status.contractVersion} | default port ${status.defaultPort}`,
+    `PC: ${status.server.device.name} [${status.server.device.id}] | fingerprint ${status.server.fingerprint}`,
+    `State dir: ${status.server.stateDir}`,
+    `ADB: ${status.adb.enabled ? "enabled" : "disabled"} | available: ${status.adb.available === null ? "unknown" : status.adb.available ? "yes" : "no"}${status.adb.error ? ` | error: ${status.adb.error}` : ""}`,
+    `Paired phones: ${status.devices.length} | active connections: ${status.activeConnections}`,
+  ];
+  if (status.devices.length === 0) {
+    lines.push("No paired phones. Pair the phone first with `clopsie link pair` on this PC.");
+  } else {
+    for (const device of status.devices) lines.push(...formatDeviceInfo(device));
+  }
+  return lines.join("\n");
+}
+
+const DEVICE_PROPERTY = {
+  type: "string",
+  description: "Paired device id or name. Optional when exactly one phone is paired or connected.",
+} as const;
+
+const EMPTY_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  properties: {},
+  additionalProperties: false,
+};
+
+export class McpServer {
+  readonly bridge: AgentBridge;
+  readonly version: string;
+  readonly tools: McpTool[] = [];
+  private readonly handlers = new Map<string, ToolHandler>();
+  private initialized = false;
+
+  constructor(options: McpServerOptions) {
+    this.bridge = options.bridge;
+    this.version = options.version ?? "0.1.0";
+    this.registerTools();
+  }
+
+  private register(
+    name: string,
+    description: string,
+    inputSchema: Record<string, unknown>,
+    handler: ToolHandler,
+  ): void {
+    this.tools.push({ name, description, inputSchema });
+    this.handlers.set(name, handler);
+  }
+
+  private registerTools(): void {
+    this.register(
+      "bridge_devices",
+      "List paired Android phones with connection state, known LAN/ADB endpoints, cached snapshot metadata, and transport health. Start here; pair first with `clopsie link pair`.",
+      EMPTY_SCHEMA,
+      async (args) => {
+        rejectUnknownArgs(args, [], "bridge_devices");
+        const listing = this.bridge.listDevices();
+        return {
+          content: [{ type: "text", text: formatDevicesListing(listing) }],
+          structuredContent: asStructured(listing),
+        };
+      },
+    );
+
+    this.register(
+      "bridge_connect",
+      "Connect to a paired phone over the fastest healthy ADB or LAN endpoint using pinned Link TLS 1.3, subscribe, and wait for the first full snapshot.",
+      {
+        type: "object",
+        properties: {
+          device: DEVICE_PROPERTY,
+          transport: { type: "string", enum: ["auto", "adb", "lan"], description: "Endpoint preference (default auto)." },
+          timeoutMs: { type: "integer", minimum: 100, maximum: 60000, description: "Per-endpoint connect/handshake timeout." },
+          host: { type: "string", description: "Optional manual LAN host (requires port). Pinning still applies." },
+          port: { type: "integer", minimum: 1, maximum: 65535, description: "Optional manual LAN port (requires host)." },
+          serial: { type: "string", description: "Optional ADB serial override." },
+          includeScreenshots: { type: "boolean", description: "Stream screenshots on change (default false)." },
+          maxFps: { type: "integer", minimum: 1, maximum: BRIDGE_MAX_FPS_LIMIT },
+          maxEvents: { type: "integer", minimum: 1, maximum: BRIDGE_MAX_EVENTS_LIMIT },
+        },
+        additionalProperties: false,
+      },
+      async (args) => {
+        rejectUnknownArgs(
+          args,
+          ["device", "transport", "timeoutMs", "host", "port", "serial", "includeScreenshots", "maxFps", "maxEvents"],
+          "bridge_connect",
+        );
+        const device = optionalStringArg(args, "device", { maxChars: 256 });
+        const transport = optionalStringArg(args, "transport", { maxChars: 16 });
+        if (transport !== undefined && transport !== "auto" && transport !== "adb" && transport !== "lan") {
+          throw new BridgeError("invalid_argument", 'transport must be "auto", "adb", or "lan"');
+        }
+        const host = optionalStringArg(args, "host", { maxChars: 255 });
+        const port = optionalIntegerArg(args, "port", 1, 65535);
+        if ((host === undefined) !== (port === undefined)) {
+          throw new BridgeError("invalid_argument", "provide both host and port for a manual endpoint");
+        }
+        const options: BridgeConnectOptions = {};
+        if (transport !== undefined) options.transport = transport;
+        const timeoutMs = optionalIntegerArg(args, "timeoutMs", 100, 60_000);
+        if (timeoutMs !== undefined) options.timeoutMs = timeoutMs;
+        if (host !== undefined) options.host = host;
+        if (port !== undefined) options.port = port;
+        const serial = optionalStringArg(args, "serial", { maxChars: 128 });
+        if (serial !== undefined) options.serial = serial;
+        const includeScreenshots = optionalBooleanArg(args, "includeScreenshots");
+        if (includeScreenshots !== undefined) options.includeScreenshots = includeScreenshots;
+        const maxFps = optionalIntegerArg(args, "maxFps", 1, BRIDGE_MAX_FPS_LIMIT);
+        if (maxFps !== undefined) options.maxFps = maxFps;
+        const maxEvents = optionalIntegerArg(args, "maxEvents", 1, BRIDGE_MAX_EVENTS_LIMIT);
+        if (maxEvents !== undefined) options.maxEvents = maxEvents;
+
+        const result = await this.bridge.connect(device, options);
+        const endpointSerial = result.endpoint.serial !== undefined ? ` (${result.endpoint.serial})` : "";
+        const snapshotText =
+          result.snapshot !== null
+            ? ` | snapshot seq ${result.snapshot.seq} (${result.snapshot.nodeCount} nodes)`
+            : " | no snapshot yet";
+        const text = `Connected to ${result.device.name} [${result.device.id}] via ${result.transport} ${result.endpoint.host}:${result.endpoint.port}${endpointSerial} | ${result.latencyMs} ms | phone ${result.phone.device.name} (protocol ${result.phone.protocol}, capabilities ${result.phone.capabilities.join(",") || "none"})${snapshotText}`;
+        return {
+          content: [{ type: "text", text }],
+          structuredContent: asStructured(result),
+        };
+      },
+    );
+
+    this.register(
+      "screen_snapshot",
+      "Return the latest cached accessibility snapshot for the connected phone (resolved after applying diffs). Refs are stable for this snapshot sequence.",
+      {
+        type: "object",
+        properties: { device: DEVICE_PROPERTY },
+        additionalProperties: false,
+      },
+      async (args) => {
+        rejectUnknownArgs(args, ["device"], "screen_snapshot");
+        const device = optionalStringArg(args, "device", { maxChars: 256 });
+        const result = this.bridge.getSnapshot(device);
+        return {
+          content: [{ type: "text", text: formatSnapshotText(result.snapshot, { maxNodes: 120 }) }],
+          structuredContent: asStructured(result),
+        };
+      },
+    );
+
+    this.register(
+      "wait_for_change",
+      "Wait until a newer snapshot or event with seq > sinceSeq arrives from the phone. Event-driven: no device polling. Returns changed with events/snapshot or timedOut.",
+      {
+        type: "object",
+        properties: {
+          device: DEVICE_PROPERTY,
+          sinceSeq: { type: "integer", minimum: 0, description: "Last sequence already observed." },
+          timeoutMs: { type: "integer", minimum: 0, maximum: 120000, description: "Maximum wait (default 15000)." },
+        },
+        required: ["sinceSeq"],
+        additionalProperties: false,
+      },
+      async (args) => {
+        rejectUnknownArgs(args, ["device", "sinceSeq", "timeoutMs"], "wait_for_change");
+        const device = optionalStringArg(args, "device", { maxChars: 256 });
+        const sinceSeq = requiredIntegerArg(args, "sinceSeq", 0, Number.MAX_SAFE_INTEGER);
+        const timeoutMs = optionalIntegerArg(args, "timeoutMs", 0, 120_000) ?? 15_000;
+        const result = await this.bridge.waitForChange(device, sinceSeq, timeoutMs);
+        const lines: string[] = [];
+        if (result.changed) {
+          lines.push(
+            `Change after seq ${sinceSeq}: latest seq ${result.latestSeq}, latest change seq ${result.latestChangeSeq}, ${result.events.length} new event(s).`,
+          );
+          if (result.snapshot !== null) {
+            lines.push(formatSnapshotText(result.snapshot, { maxNodes: 60 }));
+          }
+          lines.push(...formatEventsText(result.events, { maxEvents: 20 }));
+        } else {
+          lines.push(
+            `No change after seq ${sinceSeq} within ${timeoutMs} ms. Latest seq ${result.latestSeq}, latest change seq ${result.latestChangeSeq}.`,
+          );
+        }
+        return {
+          content: [{ type: "text", text: lines.join("\n") }],
+          structuredContent: asStructured(result),
+        };
+      },
+    );
+
+    this.register(
+      "tap",
+      "Tap a node by ref from the latest snapshot, or tap pixel coordinates x,y. Refs are validated against the cached tree before sending.",
+      {
+        type: "object",
+        properties: {
+          device: DEVICE_PROPERTY,
+          ref: { type: "string", description: "Node ref from the latest snapshot (for example n12)." },
+          x: { type: "integer", minimum: 0, maximum: BRIDGE_MAX_ACTION_COORDINATE },
+          y: { type: "integer", minimum: 0, maximum: BRIDGE_MAX_ACTION_COORDINATE },
+        },
+        additionalProperties: false,
+      },
+      async (args) => {
+        rejectUnknownArgs(args, ["device", "ref", "x", "y"], "tap");
+        const device = optionalStringArg(args, "device", { maxChars: 256 });
+        const target = parseTarget(args, "tap");
+        const response = await this.bridge.tap(device, target);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Action ok: tap ${describeTarget(target)} on ${response.device.name} (id ${response.result.id}, ${response.result.elapsedMs} ms)`,
+            },
+          ],
+          structuredContent: asStructured({ device: response.device, ...response.result }),
+        };
+      },
+    );
+
+    this.register(
+      "long_press",
+      "Long-press a node by ref or pixel coordinates x,y for durationMs (default 500 ms). Refs are validated against the latest snapshot.",
+      {
+        type: "object",
+        properties: {
+          device: DEVICE_PROPERTY,
+          ref: { type: "string", description: "Node ref from the latest snapshot." },
+          x: { type: "integer", minimum: 0, maximum: BRIDGE_MAX_ACTION_COORDINATE },
+          y: { type: "integer", minimum: 0, maximum: BRIDGE_MAX_ACTION_COORDINATE },
+          durationMs: { type: "integer", minimum: 1, maximum: BRIDGE_MAX_DURATION_MS, description: "Press duration (default 500)." },
+        },
+        additionalProperties: false,
+      },
+      async (args) => {
+        rejectUnknownArgs(args, ["device", "ref", "x", "y", "durationMs"], "long_press");
+        const device = optionalStringArg(args, "device", { maxChars: 256 });
+        const durationMs = optionalIntegerArg(args, "durationMs", 1, BRIDGE_MAX_DURATION_MS) ?? 500;
+        const target = parseTarget(args, "long_press", durationMs);
+        const response = await this.bridge.longPress(device, target);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Action ok: longPress ${describeTarget(target)} for ${durationMs} ms on ${response.device.name} (id ${response.result.id}, ${response.result.elapsedMs} ms)`,
+            },
+          ],
+          structuredContent: asStructured({ device: response.device, ...response.result, durationMs }),
+        };
+      },
+    );
+
+    this.register(
+      "swipe",
+      "Swipe from (x1,y1) to (x2,y2) in screen pixels for durationMs (default 300 ms). Coordinates must be inside the latest snapshot screen.",
+      {
+        type: "object",
+        properties: {
+          device: DEVICE_PROPERTY,
+          x1: { type: "integer", minimum: 0, maximum: BRIDGE_MAX_ACTION_COORDINATE },
+          y1: { type: "integer", minimum: 0, maximum: BRIDGE_MAX_ACTION_COORDINATE },
+          x2: { type: "integer", minimum: 0, maximum: BRIDGE_MAX_ACTION_COORDINATE },
+          y2: { type: "integer", minimum: 0, maximum: BRIDGE_MAX_ACTION_COORDINATE },
+          durationMs: { type: "integer", minimum: 1, maximum: BRIDGE_MAX_DURATION_MS, description: "Swipe duration (default 300)." },
+        },
+        required: ["x1", "y1", "x2", "y2"],
+        additionalProperties: false,
+      },
+      async (args) => {
+        rejectUnknownArgs(args, ["device", "x1", "y1", "x2", "y2", "durationMs"], "swipe");
+        const device = optionalStringArg(args, "device", { maxChars: 256 });
+        const x1 = requiredIntegerArg(args, "x1", 0, BRIDGE_MAX_ACTION_COORDINATE);
+        const y1 = requiredIntegerArg(args, "y1", 0, BRIDGE_MAX_ACTION_COORDINATE);
+        const x2 = requiredIntegerArg(args, "x2", 0, BRIDGE_MAX_ACTION_COORDINATE);
+        const y2 = requiredIntegerArg(args, "y2", 0, BRIDGE_MAX_ACTION_COORDINATE);
+        const durationMs = optionalIntegerArg(args, "durationMs", 1, BRIDGE_MAX_DURATION_MS) ?? 300;
+        const response = await this.bridge.swipe(device, { x1, y1, x2, y2, durationMs });
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Action ok: swipe (${x1},${y1}) -> (${x2},${y2}) in ${durationMs} ms on ${response.device.name} (id ${response.result.id}, ${response.result.elapsedMs} ms)`,
+            },
+          ],
+          structuredContent: asStructured({ device: response.device, ...response.result, x1, y1, x2, y2, durationMs }),
+        };
+      },
+    );
+
+    this.register(
+      "type_text",
+      "Type UTF-8 text into the focused field or into the node given by ref. Text is limited to 16 KiB UTF-8.",
+      {
+        type: "object",
+        properties: {
+          device: DEVICE_PROPERTY,
+          text: { type: "string", description: "Text to type." },
+          ref: { type: "string", description: "Optional node ref to target after validation." },
+        },
+        required: ["text"],
+        additionalProperties: false,
+      },
+      async (args) => {
+        rejectUnknownArgs(args, ["device", "text", "ref"], "type_text");
+        const device = optionalStringArg(args, "device", { maxChars: 256 });
+        const text = requiredStringArg(args, "text", { allowEmpty: true, maxChars: BRIDGE_MAX_ACTION_TEXT_BYTES });
+        if (Buffer.byteLength(text, "utf8") > BRIDGE_MAX_ACTION_TEXT_BYTES) {
+          throw new BridgeError("invalid_argument", `text exceeds ${BRIDGE_MAX_ACTION_TEXT_BYTES} bytes UTF-8`);
+        }
+        const ref = optionalRefArg(args, "ref");
+        const response = await this.bridge.typeText(device, {
+          text,
+          ...(ref !== undefined ? { ref } : {}),
+        });
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Action ok: type ${JSON.stringify(text.length > 40 ? `${text.slice(0, 40)}...` : text)}${ref !== undefined ? ` into ref ${ref}` : ""} on ${response.device.name} (id ${response.result.id}, ${response.result.elapsedMs} ms)`,
+            },
+          ],
+          structuredContent: asStructured({ device: response.device, ...response.result, textLength: text.length, ...(ref !== undefined ? { ref } : {}) }),
+        };
+      },
+    );
+
+    this.register(
+      "press_key",
+      "Press an Android navigation key: back, home, or recents.",
+      {
+        type: "object",
+        properties: {
+          device: DEVICE_PROPERTY,
+          key: { type: "string", enum: ["back", "home", "recents"] },
+        },
+        required: ["key"],
+        additionalProperties: false,
+      },
+      async (args) => {
+        rejectUnknownArgs(args, ["device", "key"], "press_key");
+        const device = optionalStringArg(args, "device", { maxChars: 256 });
+        const key = requiredStringArg(args, "key", { maxChars: 16 });
+        if (key !== "back" && key !== "home" && key !== "recents") {
+          throw new BridgeError("invalid_argument", 'key must be "back", "home", or "recents"');
+        }
+        const response = await this.bridge.pressKey(device, key);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Action ok: press ${key} on ${response.device.name} (id ${response.result.id}, ${response.result.elapsedMs} ms)`,
+            },
+          ],
+          structuredContent: asStructured({ device: response.device, ...response.result, key }),
+        };
+      },
+    );
+
+    this.register(
+      "screenshot",
+      "Request one fresh JPEG screenshot from the phone via capture and return it as an MCP image plus metadata.",
+      {
+        type: "object",
+        properties: { device: DEVICE_PROPERTY },
+        additionalProperties: false,
+      },
+      async (args) => {
+        rejectUnknownArgs(args, ["device"], "screenshot");
+        const device = optionalStringArg(args, "device", { maxChars: 256 });
+        const result = await this.bridge.screenshot(device);
+        const base64 = result.screenshot.data.toString("base64");
+        return {
+          content: [
+            { type: "text", text: `${formatScreenshotMeta(result.meta)} | device ${result.device.name}` },
+            { type: "image", data: base64, mimeType: "image/jpeg" },
+          ],
+          structuredContent: asStructured({ device: result.device, ...result.meta }),
+        };
+      },
+    );
+
+    this.register(
+      "events_since",
+      "Return buffered phone events with seq > sinceSeq (ring buffer, default 500 events). Reports truncation if older events were evicted.",
+      {
+        type: "object",
+        properties: {
+          device: DEVICE_PROPERTY,
+          sinceSeq: { type: "integer", minimum: 0, description: "Return events with seq greater than this value." },
+        },
+        required: ["sinceSeq"],
+        additionalProperties: false,
+      },
+      async (args) => {
+        rejectUnknownArgs(args, ["device", "sinceSeq"], "events_since");
+        const device = optionalStringArg(args, "device", { maxChars: 256 });
+        const sinceSeq = requiredIntegerArg(args, "sinceSeq", 0, Number.MAX_SAFE_INTEGER);
+        const result = this.bridge.eventsSince(device, sinceSeq);
+        const lines: string[] = [
+          `Events after seq ${sinceSeq}: ${result.count} event(s) | latest seq ${result.latestSeq} | latest change seq ${result.latestChangeSeq}`,
+        ];
+        if (result.truncated) {
+          lines.push("Older events were evicted from the ring buffer; call screen_snapshot for the current tree.");
+        }
+        if (result.events.length === 0) {
+          lines.push(`No events after seq ${sinceSeq}.`);
+        } else {
+          lines.push(...formatEventsText(result.events, { maxEvents: 200 }));
+        }
+        return {
+          content: [{ type: "text", text: lines.join("\n") }],
+          structuredContent: asStructured(result),
+        };
+      },
+    );
+
+    this.register(
+      "bridge_status",
+      "Show bridge server identity, state directory, ADB availability, paired devices, active connections, cached state counters, and transport health.",
+      EMPTY_SCHEMA,
+      async (args) => {
+        rejectUnknownArgs(args, [], "bridge_status");
+        const status = this.bridge.status();
+        return {
+          content: [{ type: "text", text: formatStatusText(status) }],
+          structuredContent: asStructured(status),
+        };
+      },
+    );
+
+    this.register(
+      "bridge_disconnect",
+      "Close the active connection to a paired phone (or all active connections when device is omitted) and release any ADB tunnel.",
+      {
+        type: "object",
+        properties: { device: DEVICE_PROPERTY },
+        additionalProperties: false,
+      },
+      async (args) => {
+        rejectUnknownArgs(args, ["device"], "bridge_disconnect");
+        const device = optionalStringArg(args, "device", { maxChars: 256 });
+        const result = await this.bridge.disconnect(device);
+        let text: string;
+        if (result.disconnected.length === 0) {
+          text = `No active connection${device !== undefined ? ` for "${device}"` : ""}. Active connections: ${result.activeConnections}.`;
+        } else {
+          const names = result.disconnected.map((entry) => `${entry.name} [${entry.id}]`).join(", ");
+          text = `Disconnected: ${names}. Active connections: ${result.activeConnections}.`;
+        }
+        return {
+          content: [{ type: "text", text }],
+          structuredContent: asStructured(result),
+        };
+      },
+    );
+  }
+
+  async handle(message: unknown): Promise<JsonRpcResponse | null> {
+    if (Array.isArray(message)) {
+      return jsonRpcError(null, -32600, "Invalid Request: batch requests are not supported");
+    }
+    if (!isRecord(message)) {
+      return jsonRpcError(null, -32600, "Invalid Request: message must be an object");
+    }
+    const hasId = Object.prototype.hasOwnProperty.call(message, "id");
+    const rawId = message.id;
+    if (hasId && rawId !== null && typeof rawId !== "string" && typeof rawId !== "number") {
+      return jsonRpcError(null, -32600, "Invalid Request: id must be a string, number, or null");
+    }
+    const id: JsonRpcId = hasId ? (rawId as JsonRpcId) : null;
+    if (message.jsonrpc !== "2.0") {
+      return jsonRpcError(hasId ? id : null, -32600, 'Invalid Request: jsonrpc must be "2.0"');
+    }
+    const method = message.method;
+    if (typeof method !== "string") {
+      return jsonRpcError(hasId ? id : null, -32600, "Invalid Request: method must be a string");
+    }
+
+    if (!hasId) {
+      if (method === "notifications/initialized") return null;
+      if (method === "notifications/cancelled") return null;
+      return null;
+    }
+
+    try {
+      switch (method) {
+        case "initialize": {
+          const params = message.params;
+          const requested =
+            isRecord(params) && typeof params.protocolVersion === "string" ? params.protocolVersion : undefined;
+          const protocolVersion =
+            requested !== undefined && SUPPORTED_PROTOCOL_VERSIONS.includes(requested)
+              ? requested
+              : FALLBACK_PROTOCOL_VERSION;
+          this.initialized = true;
+          return jsonRpcSuccess(id, {
+            protocolVersion,
+            capabilities: { tools: { listChanged: false } },
+            serverInfo: { name: "clopsie-agent-bridge", version: this.version },
+            instructions:
+              "Clopsie Agent Bridge v1: pair the phone with `clopsie link pair` first, call bridge_devices, then bridge_connect. Use screen_snapshot for refs, wait_for_change after UI changes, and actions with refs from the latest snapshot. Local only: no telemetry or Clopsie hosted service.",
+          });
+        }
+        case "ping":
+          return jsonRpcSuccess(id, {});
+        case "tools/list": {
+          if (!this.initialized) {
+            return jsonRpcError(id, -32002, "Server not initialized; send initialize first");
+          }
+          return jsonRpcSuccess(id, { tools: this.tools });
+        }
+        case "tools/call": {
+          if (!this.initialized) {
+            return jsonRpcError(id, -32002, "Server not initialized; send initialize first");
+          }
+          const params = message.params;
+          if (!isRecord(params) || typeof params.name !== "string") {
+            return jsonRpcError(id, -32602, "Invalid params: tools/call requires params.name");
+          }
+          const name = params.name;
+          const handler = this.handlers.get(name);
+          if (handler === undefined) {
+            return jsonRpcError(id, -32602, `Unknown tool: ${name}`);
+          }
+          let args: Record<string, unknown>;
+          try {
+            args = parseToolArgs(params.arguments);
+          } catch (error) {
+            const mapped = toBridgeError(error, "invalid_argument");
+            return jsonRpcSuccess(id, this.errorToolResult(mapped));
+          }
+          try {
+            const payload = await handler(args);
+            const result: McpToolResult = {
+              content: payload.content,
+              structuredContent: payload.structuredContent,
+              isError: false,
+            };
+            return jsonRpcSuccess(id, result);
+          } catch (error) {
+            const mapped = toBridgeError(error, "internal_error");
+            return jsonRpcSuccess(id, this.errorToolResult(mapped));
+          }
+        }
+        case "logging/setLevel":
+          return jsonRpcSuccess(id, {});
+        default:
+          return jsonRpcError(id, -32601, `Method not found: ${method}`);
+      }
+    } catch (error) {
+      const mapped = toBridgeError(error, "internal_error");
+      return jsonRpcError(id, -32603, formatBridgeError(mapped));
+    }
+  }
+
+  private errorToolResult(error: BridgeError): McpToolResult {
+    const hint = bridgeErrorHint(error);
+    const errorBody: Record<string, unknown> = {
+      code: error.code,
+      message: error.message,
+      hint,
+    };
+    if (error.reason !== undefined) errorBody.reason = error.reason;
+    if (error.details !== undefined) errorBody.details = error.details;
+    return {
+      content: [{ type: "text", text: formatBridgeError(error) }],
+      structuredContent: { error: errorBody },
+      isError: true,
+    };
+  }
+}
+
+export interface McpStdioOptions {
+  input: Readable;
+  output: Writable;
+  bridge: AgentBridge;
+  version?: string;
+}
+
+export interface McpStdioHandle {
+  close(): Promise<void>;
+}
+
+/** Serve newline-delimited MCP JSON-RPC on readable/writable streams. */
+export function serveMcpStdio(options: McpStdioOptions): McpStdioHandle {
+  const server = new McpServer({ bridge: options.bridge, version: options.version });
+  const rl = createInterface({ input: options.input, crlfDelay: Infinity });
+  let closed = false;
+  let closePromise: Promise<void> | null = null;
+
+  const write = (response: JsonRpcResponse): void => {
+    if (closed) return;
+    try {
+      options.output.write(`${JSON.stringify(response)}\n`);
+    } catch {
+      // Output closed by client.
+    }
+  };
+
+  const handleLine = async (line: string): Promise<void> => {
+    const trimmed = line.trim();
+    if (trimmed.length === 0 || closed) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      write(
+        jsonRpcError(null, -32700, "Parse error: each stdio line must be one complete JSON-RPC message"),
+      );
+      return;
+    }
+    try {
+      const response = await server.handle(parsed);
+      if (response !== null) write(response);
+    } catch (error) {
+      const mapped = toBridgeError(error, "internal_error");
+      write(jsonRpcError(null, -32603, formatBridgeError(mapped)));
+    }
+  };
+
+  rl.on("line", (line: string) => {
+    void handleLine(line);
+  });
+
+  const close = async (): Promise<void> => {
+    if (closePromise !== null) return closePromise;
+    closed = true;
+    rl.close();
+    try {
+      options.output.end();
+    } catch {
+      // Output already ended.
+    }
+    await options.bridge.close().catch(() => {});
+    closePromise = Promise.resolve();
+    return closePromise;
+  };
+
+  rl.on("close", () => {
+    if (!closed) {
+      closed = true;
+      void options.bridge.close().catch(() => {});
+    }
+  });
+
+  return { close };
+}
+
+export async function runMcpStdioMain(): Promise<McpStdioHandle> {
+  const bridge = await AgentBridge.create({});
+  const handle = serveMcpStdio({ input: process.stdin, output: process.stdout, bridge });
+  const shutdown = () => {
+    void handle.close().finally(() => process.exit(0));
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
+  return handle;
+}
+
+function isMainModule(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    const current = fileURLToPath(import.meta.url);
+    const candidate = resolvePath(entry);
+    if (process.platform === "win32") return candidate.toLowerCase() === current.toLowerCase();
+    return candidate === current;
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
+  void runMcpStdioMain().catch((error: unknown) => {
+    const mapped = toBridgeError(error, "internal_error");
+    process.stderr.write(`clopsie-agent-bridge failed to start: ${formatBridgeError(mapped)}\n`);
+    process.exitCode = 1;
+  });
+}

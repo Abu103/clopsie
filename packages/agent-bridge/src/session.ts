@@ -1,0 +1,723 @@
+/**
+ * Active Agent Bridge connection for one paired phone: handshake, subscribe,
+ * event-driven waiters, serialized actions with result correlation, capture,
+ * and cached state updates.
+ */
+
+import { randomUUID } from "node:crypto";
+import type { Duplex } from "node:stream";
+import type {
+  AdbTunnel,
+  DeviceIdentity,
+  LinkDevice,
+  PairedPeerRecord,
+  TransportKind,
+} from "@clopsie/link-core";
+import type { BridgeEndpoint } from "./endpoint.js";
+import { BridgeError, toBridgeError, type BridgeErrorCode } from "./errors.js";
+import { BridgeFrameStream } from "./frame-stream.js";
+import {
+  BRIDGE_DEFAULT_CAPABILITIES,
+  BRIDGE_PROTOCOL_VERSION,
+  type BridgeActionMessage,
+  type BridgeActionName,
+  type BridgeActionResult,
+  type BridgeActionResultMessage,
+  type BridgeErrorMessage,
+  type BridgeHelloMessage,
+  type BridgeMessage,
+  type BridgeWaitResult,
+} from "./protocol.js";
+import type { BridgePeerCache, BridgeScreenshotEntry, BridgeScreenshotMeta, BridgeSnapshotMeta } from "./state.js";
+import type { BridgeTransport } from "./transport.js";
+import { validateBridgeMessage } from "./validation.js";
+
+export interface BridgeActionInput {
+  action: BridgeActionName;
+  ref?: string;
+  x?: number | [number, number];
+  y?: number | [number, number];
+  text?: string;
+  durationMs?: number;
+}
+
+export interface PreparedBridgeConnection {
+  stream: BridgeFrameStream;
+  endpoint: BridgeEndpoint;
+  phoneHello: BridgeHelloMessage;
+  latencyMs: number;
+}
+
+export interface OpenBridgeConnectionOptions {
+  endpoint: BridgeEndpoint;
+  identity: DeviceIdentity;
+  device: LinkDevice;
+  pinnedFingerprint: string;
+  transport: BridgeTransport;
+  timeoutMs: number;
+  capabilities?: readonly string[];
+}
+
+export interface BridgeConnectionStatus {
+  connected: boolean;
+  transport: TransportKind;
+  endpoint: { kind: TransportKind; host: string; port: number; serial?: string; source?: string };
+  latencyMs: number;
+  phone: { protocol: number; device: LinkDevice; capabilities: string[] };
+  latestSeq: number;
+  latestChangeSeq: number;
+  latestSnapshotSeq: number | null;
+  snapshot: BridgeSnapshotMeta | null;
+  screenshot: BridgeScreenshotMeta | null;
+  eventCount: number;
+  actionQueueDepth: number;
+  pendingActions: number;
+  lastRemoteError: { code: string; message: string; at: number } | null;
+}
+
+function protocolError(message: string, reason: string): BridgeError {
+  return new BridgeError("protocol_error", message, { reason });
+}
+
+function nextWithTimeout(stream: BridgeFrameStream, timeoutMs: number, message: string): Promise<BridgeMessage> {
+  return new Promise<BridgeMessage>((resolvePromise, rejectPromise) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      rejectPromise(new BridgeError("timeout", message, { reason: "handshake_timeout" }));
+    }, Math.max(1, timeoutMs));
+    stream.nextMessage().then(
+      (frame) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolvePromise(frame);
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        rejectPromise(toBridgeError(error, "connection_closed"));
+      },
+    );
+  });
+}
+
+/** Map a phone-sent error message to an actionable BridgeError. */
+export function mapRemoteError(message: Pick<BridgeErrorMessage, "code" | "message">): BridgeError {
+  const remoteCode = message.code.trim().slice(0, 64);
+  const lower = remoteCode.toLowerCase();
+  const text = message.message.trim().slice(0, 512);
+  let code: BridgeErrorCode = "remote_error";
+  let hint: string | undefined;
+  if (
+    lower === "unpaired" ||
+    lower === "not_paired" ||
+    lower === "permission_denied" ||
+    lower === "forbidden" ||
+    lower === "unauthorized"
+  ) {
+    code = "permission_denied";
+    hint = "Pair this PC in Clopsie Link, enable the Clopsie accessibility service on the phone, then retry bridge_connect.";
+  } else if (lower === "timeout") {
+    code = "timeout";
+  } else if (lower === "stale_ref") {
+    code = "stale_ref";
+  } else if (lower === "fingerprint_mismatch") {
+    code = "fingerprint_mismatch";
+  } else if (lower === "action_failed") {
+    code = "action_failed";
+  } else if (
+    lower === "protocol_error" ||
+    lower === "invalid_message" ||
+    lower === "unsupported_protocol" ||
+    lower === "snapshot_diff_mismatch" ||
+    lower === "stale_diff"
+  ) {
+    code = "protocol_error";
+  }
+  return new BridgeError(code, `phone error ${remoteCode}: ${text}`, {
+    ...(hint !== undefined ? { hint } : {}),
+    details: { remoteCode },
+  });
+}
+
+export async function exchangeBridgeHello(
+  stream: BridgeFrameStream,
+  device: LinkDevice,
+  capabilities: readonly string[] = BRIDGE_DEFAULT_CAPABILITIES,
+  timeoutMs = 8000,
+): Promise<{ phoneHello: BridgeHelloMessage; latencyMs: number }> {
+  const hello: BridgeHelloMessage = {
+    type: "hello",
+    protocol: BRIDGE_PROTOCOL_VERSION,
+    device,
+    capabilities: [...capabilities],
+  };
+  await stream.send(hello);
+  const first = await nextWithTimeout(stream, timeoutMs, `timed out after ${timeoutMs} ms waiting for phone hello`);
+  if (first.type === "error") throw mapRemoteError(first);
+  if (first.type !== "hello") {
+    throw protocolError(`expected hello first, got ${first.type}`, "unexpected_message");
+  }
+  const phoneHello = first;
+
+  const nonce = randomUUID();
+  const startedAt = Date.now();
+  await stream.send({ type: "ping", nonce });
+  for (;;) {
+    const message = await nextWithTimeout(
+      stream,
+      timeoutMs,
+      `timed out after ${timeoutMs} ms waiting for phone pong`,
+    );
+    if (message.type === "pong") {
+      if (message.nonce !== nonce) {
+        throw protocolError("phone pong nonce did not match ping nonce", "invalid_pong_nonce");
+      }
+      return { phoneHello, latencyMs: Math.max(0, Date.now() - startedAt) };
+    }
+    if (message.type === "error") throw mapRemoteError(message);
+    if (message.type === "ping") {
+      await stream.send({ type: "pong", nonce: message.nonce });
+      continue;
+    }
+    throw protocolError(`unexpected ${message.type} message during handshake`, "unexpected_message");
+  }
+}
+
+/** Open a transport, perform the mandatory hello exchange, and measure ping RTT. */
+export async function openBridgeConnection(options: OpenBridgeConnectionOptions): Promise<PreparedBridgeConnection> {
+  let duplex: Duplex | undefined;
+  let stream: BridgeFrameStream | null = null;
+  try {
+    duplex = await options.transport.open({
+      endpoint: options.endpoint,
+      identity: options.identity,
+      pinnedFingerprint: options.pinnedFingerprint,
+      timeoutMs: options.timeoutMs,
+    });
+    stream = new BridgeFrameStream(duplex);
+    const { phoneHello, latencyMs } = await exchangeBridgeHello(
+      stream,
+      options.device,
+      options.capabilities ?? BRIDGE_DEFAULT_CAPABILITIES,
+      options.timeoutMs,
+    );
+    return { stream, endpoint: options.endpoint, phoneHello, latencyMs };
+  } catch (error) {
+    if (stream !== null) {
+      stream.close();
+    } else if (duplex !== undefined) {
+      try {
+        duplex.destroy();
+      } catch {
+        // Ignore destroy races.
+      }
+    }
+    if (error instanceof BridgeError) throw error;
+    throw toBridgeError(error, "unreachable");
+  }
+}
+
+interface ChangeWaiter {
+  sinceSeq: number;
+  resolve: (result: BridgeWaitResult) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface PendingAction {
+  actionName: BridgeActionName;
+  sentAt: number;
+  resolve: (result: BridgeActionResult) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface PendingCapture {
+  id: string;
+  resolve: (entry: BridgeScreenshotEntry) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+export interface BridgeSessionStartOptions {
+  peer: PairedPeerRecord;
+  prepared: PreparedBridgeConnection;
+  cache: BridgePeerCache;
+  includeScreenshots: boolean;
+  maxFps: number;
+  maxEvents: number;
+  actionTimeoutMs: number;
+  captureTimeoutMs: number;
+  initialSnapshotTimeoutMs: number;
+  tunnel?: AdbTunnel;
+  onClosed: (session: BridgeSession, error: BridgeError | null) => void;
+  now?: () => number;
+}
+
+export class BridgeSession {
+  readonly peer: PairedPeerRecord;
+  readonly peerId: string;
+  readonly cache: BridgePeerCache;
+  readonly transportKind: TransportKind;
+  readonly endpoint: BridgeEndpoint;
+  readonly tunnel?: AdbTunnel;
+  readonly phoneHello: BridgeHelloMessage;
+  readonly latencyMs: number;
+
+  private readonly stream: BridgeFrameStream;
+  private readonly includeScreenshots: boolean;
+  private readonly maxFps: number;
+  private readonly maxEvents: number;
+  private readonly actionTimeoutMs: number;
+  private readonly captureTimeoutMs: number;
+  private readonly initialSnapshotTimeoutMs: number;
+  private readonly onClosed: (session: BridgeSession, error: BridgeError | null) => void;
+  private readonly now: () => number;
+  private finished = false;
+  private remoteError: { code: string; message: string; at: number } | null = null;
+  private readonly timedOutActionIds = new Set<string>();
+  private readonly changeWaiters = new Set<ChangeWaiter>();
+  private readonly pendingActions = new Map<string, PendingAction>();
+  private readonly pendingCaptures: PendingCapture[] = [];
+  private actionChain: Promise<void> = Promise.resolve();
+  private actionQueueDepth = 0;
+
+  private constructor(options: BridgeSessionStartOptions) {
+    this.peer = options.peer;
+    this.peerId = options.peer.device.id;
+    this.cache = options.cache;
+    this.transportKind = options.prepared.endpoint.kind;
+    this.endpoint = options.prepared.endpoint;
+    this.phoneHello = options.prepared.phoneHello;
+    this.latencyMs = options.prepared.latencyMs;
+    if (options.tunnel !== undefined) this.tunnel = options.tunnel;
+    this.stream = options.prepared.stream;
+    this.includeScreenshots = options.includeScreenshots;
+    this.maxFps = options.maxFps;
+    this.maxEvents = options.maxEvents;
+    this.actionTimeoutMs = options.actionTimeoutMs;
+    this.captureTimeoutMs = options.captureTimeoutMs;
+    this.initialSnapshotTimeoutMs = options.initialSnapshotTimeoutMs;
+    this.onClosed = options.onClosed;
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  static async start(options: BridgeSessionStartOptions): Promise<BridgeSession> {
+    const session = new BridgeSession(options);
+    try {
+      await session.subscribeAndAwaitSnapshot();
+    } catch (error) {
+      session.finished = true;
+      session.stream.close();
+      throw toBridgeError(error, "unreachable");
+    }
+    session.startReaderLoop();
+    return session;
+  }
+
+  get connected(): boolean {
+    return !this.finished;
+  }
+
+  private async subscribeAndAwaitSnapshot(): Promise<void> {
+    await this.stream.send({
+      type: "subscribe",
+      includeScreenshots: this.includeScreenshots,
+      maxFps: this.maxFps,
+      maxEvents: this.maxEvents,
+    });
+    const deadline = this.now() + this.initialSnapshotTimeoutMs;
+    while (!this.cache.hasSnapshot()) {
+      const remaining = deadline - this.now();
+      if (remaining <= 0) {
+        throw new BridgeError(
+          "timeout",
+          `timed out after ${this.initialSnapshotTimeoutMs} ms waiting for the first snapshot after subscribe`,
+          { reason: "initial_snapshot_timeout" },
+        );
+      }
+      const message = await nextWithTimeout(
+        this.stream,
+        remaining,
+        `timed out after ${this.initialSnapshotTimeoutMs} ms waiting for the first snapshot after subscribe`,
+      );
+      await this.handleMessage(message, true);
+    }
+  }
+
+  private startReaderLoop(): void {
+    void this.readLoop();
+  }
+
+  private async readLoop(): Promise<void> {
+    try {
+      while (!this.finished) {
+        const message = await this.stream.nextMessage();
+        await this.handleMessage(message, false);
+      }
+    } catch (error) {
+      if (this.finished) return;
+      this.fail(toBridgeError(error, "connection_closed"));
+    }
+  }
+
+  private async handleMessage(message: BridgeMessage, strictRemoteError: boolean): Promise<void> {
+    switch (message.type) {
+      case "snapshot": {
+        this.cache.applySnapshot(message);
+        this.notifyChangeWaiters();
+        return;
+      }
+      case "event": {
+        this.cache.addEvent(message);
+        this.notifyChangeWaiters();
+        return;
+      }
+      case "screenshot": {
+        this.cache.addScreenshot(message, this.now());
+        const waiter = this.pendingCaptures.shift();
+        if (waiter !== undefined) {
+          clearTimeout(waiter.timer);
+          const entry = this.cache.getScreenshot();
+          if (entry !== null) waiter.resolve(entry);
+          else waiter.reject(new BridgeError("internal_error", "screenshot cache was empty after frame"));
+        }
+        return;
+      }
+      case "action.result": {
+        this.resolveActionResult(message);
+        return;
+      }
+      case "ping": {
+        await this.stream.send({ type: "pong", nonce: message.nonce });
+        return;
+      }
+      case "pong":
+        return;
+      case "error": {
+        const mapped = mapRemoteError(message);
+        this.remoteError = { code: mapped.code, message: mapped.message, at: this.now() };
+        if (strictRemoteError || mapped.code === "permission_denied") throw mapped;
+        return;
+      }
+      default:
+        throw protocolError(`unexpected ${message.type} message from phone`, "unexpected_message");
+    }
+  }
+
+  private notifyChangeWaiters(): void {
+    if (this.changeWaiters.size === 0) return;
+    for (const waiter of [...this.changeWaiters]) {
+      if (!this.cache.hasChangeAfter(waiter.sinceSeq)) continue;
+      this.changeWaiters.delete(waiter);
+      clearTimeout(waiter.timer);
+      waiter.resolve(this.buildWaitResult(waiter.sinceSeq, false));
+    }
+  }
+
+  private buildWaitResult(sinceSeq: number, timedOut: boolean): BridgeWaitResult {
+    const changed = this.cache.hasChangeAfter(sinceSeq);
+    const snapshot = changed ? this.cache.getSnapshot() : null;
+    const slice = this.cache.eventsSince(sinceSeq);
+    return {
+      changed,
+      timedOut,
+      sinceSeq,
+      latestSeq: this.cache.latestSeq,
+      latestChangeSeq: this.cache.latestChangeSeq,
+      snapshot,
+      events: changed ? slice.events : [],
+    };
+  }
+
+  waitForChange(sinceSeq: number, timeoutMs: number): Promise<BridgeWaitResult> {
+    if (this.finished) {
+      return Promise.reject(new BridgeError("not_connected", "device is not connected"));
+    }
+    if (!Number.isSafeInteger(sinceSeq) || sinceSeq < 0) {
+      return Promise.reject(
+        new BridgeError("invalid_argument", "sinceSeq must be a non-negative safe integer"),
+      );
+    }
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0) {
+      return Promise.reject(
+        new BridgeError("invalid_argument", "timeoutMs must be a non-negative safe integer"),
+      );
+    }
+    if (this.cache.hasChangeAfter(sinceSeq)) {
+      return Promise.resolve(this.buildWaitResult(sinceSeq, false));
+    }
+    if (timeoutMs === 0) {
+      return Promise.resolve(this.buildWaitResult(sinceSeq, true));
+    }
+    return new Promise<BridgeWaitResult>((resolvePromise, rejectPromise) => {
+      const waiter: ChangeWaiter = {
+        sinceSeq,
+        resolve: resolvePromise,
+        reject: rejectPromise,
+        timer: setTimeout(() => {
+          if (!this.changeWaiters.delete(waiter)) return;
+          waiter.resolve(this.buildWaitResult(sinceSeq, true));
+        }, timeoutMs),
+      };
+      this.changeWaiters.add(waiter);
+    });
+  }
+
+  queueAction(input: BridgeActionInput): Promise<BridgeActionResult> {
+    if (this.finished) {
+      return Promise.reject(new BridgeError("not_connected", "device is not connected"));
+    }
+    this.actionQueueDepth += 1;
+    const run = this.actionChain.then(() => this.executeAction(input));
+    this.actionChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private async executeAction(input: BridgeActionInput): Promise<BridgeActionResult> {
+    try {
+      if (this.finished) throw new BridgeError("not_connected", "device is not connected");
+      const action = this.prepareAction(input);
+      return await this.sendAction(action);
+    } finally {
+      this.actionQueueDepth -= 1;
+    }
+  }
+
+  private prepareAction(input: BridgeActionInput): BridgeActionMessage {
+    const candidate: Record<string, unknown> = {
+      type: "action",
+      id: randomUUID(),
+      action: input.action,
+    };
+    if (input.ref !== undefined) candidate.ref = input.ref;
+    if (input.x !== undefined) candidate.x = input.x;
+    if (input.y !== undefined) candidate.y = input.y;
+    if (input.text !== undefined) candidate.text = input.text;
+    if (input.durationMs !== undefined) candidate.durationMs = input.durationMs;
+    let message: BridgeMessage;
+    try {
+      message = validateBridgeMessage(candidate);
+    } catch (error) {
+      const mapped = toBridgeError(error, "invalid_argument");
+      if (mapped.code === "protocol_error" && mapped.reason === "invalid_message") {
+        throw new BridgeError(
+          "invalid_argument",
+          mapped.message.replace(/^invalid bridge message: /, ""),
+          { reason: mapped.reason },
+        );
+      }
+      throw mapped;
+    }
+    if (message.type !== "action") {
+      throw new BridgeError("internal_error", "validated action message has the wrong type");
+    }
+    if (message.ref !== undefined) this.cache.requireRef(message.ref);
+    this.validateActionGeometry(message);
+    return message;
+  }
+
+  private validateActionGeometry(message: BridgeActionMessage): void {
+    if (message.action !== "tap" && message.action !== "longPress" && message.action !== "swipe") return;
+    const snapshot = this.cache.getSnapshot();
+    if (snapshot === null) {
+      throw new BridgeError("no_snapshot", "no snapshot is cached for this device yet");
+    }
+    const { width, height } = snapshot.screen;
+    if (message.action === "swipe") {
+      if (!Array.isArray(message.x) || !Array.isArray(message.y)) {
+        throw new BridgeError("invalid_argument", "swipe requires x and y [from, to] coordinate pairs");
+      }
+      const points: Array<[number, number]> = [
+        [message.x[0], message.y[0]],
+        [message.x[1], message.y[1]],
+      ];
+      for (const point of points) {
+        if (point[0] >= width || point[1] >= height) {
+          throw new BridgeError(
+            "invalid_argument",
+            `swipe coordinate (${point[0]}, ${point[1]}) is outside screen ${width}x${height}`,
+            { details: { width, height } },
+          );
+        }
+      }
+      return;
+    }
+    if (typeof message.x === "number" && typeof message.y === "number") {
+      if (message.x >= width || message.y >= height) {
+        throw new BridgeError(
+          "invalid_argument",
+          `coordinates (${message.x}, ${message.y}) are outside screen ${width}x${height}`,
+          { details: { width, height } },
+        );
+      }
+    }
+  }
+
+  private sendAction(action: BridgeActionMessage): Promise<BridgeActionResult> {
+    return new Promise<BridgeActionResult>((resolvePromise, rejectPromise) => {
+      const sentAt = this.now();
+      const timer = setTimeout(() => {
+        if (!this.pendingActions.delete(action.id)) return;
+        if (this.timedOutActionIds.size >= 64) {
+          const oldest = this.timedOutActionIds.values().next().value;
+          if (oldest !== undefined) this.timedOutActionIds.delete(oldest);
+        }
+        this.timedOutActionIds.add(action.id);
+        rejectPromise(
+          new BridgeError("timeout", `action ${action.action} timed out after ${this.actionTimeoutMs} ms`, {
+            reason: "action_timeout",
+            details: { id: action.id, action: action.action },
+          }),
+        );
+      }, this.actionTimeoutMs);
+      this.pendingActions.set(action.id, {
+        actionName: action.action,
+        sentAt,
+        resolve: resolvePromise,
+        reject: rejectPromise,
+        timer,
+      });
+      this.stream.send(action).catch((error: unknown) => {
+        const pending = this.pendingActions.get(action.id);
+        if (pending === undefined) return;
+        this.pendingActions.delete(action.id);
+        clearTimeout(pending.timer);
+        pending.reject(toBridgeError(error, "connection_closed"));
+      });
+    });
+  }
+
+  private resolveActionResult(message: BridgeActionResultMessage): void {
+    const pending = this.pendingActions.get(message.id);
+    if (pending === undefined) {
+      if (this.timedOutActionIds.delete(message.id)) return;
+      throw protocolError(`action.result for unknown action id "${message.id}"`, "unknown_action_result");
+    }
+    this.pendingActions.delete(message.id);
+    clearTimeout(pending.timer);
+    const elapsedMs = Math.max(0, this.now() - pending.sentAt);
+    if (message.ok) {
+      pending.resolve({ ok: true, id: message.id, action: pending.actionName, elapsedMs });
+      return;
+    }
+    const remote = message.error?.trim();
+    pending.reject(
+      new BridgeError(
+        "action_failed",
+        remote ? `phone rejected ${pending.actionName}: ${remote}` : `phone rejected ${pending.actionName}`,
+        { details: { id: message.id, action: pending.actionName, remoteError: message.error ?? null } },
+      ),
+    );
+  }
+
+  captureScreenshot(): Promise<BridgeScreenshotEntry> {
+    if (this.finished) {
+      return Promise.reject(new BridgeError("not_connected", "device is not connected"));
+    }
+    const id = randomUUID();
+    return new Promise<BridgeScreenshotEntry>((resolvePromise, rejectPromise) => {
+      const waiter: PendingCapture = {
+        id,
+        resolve: resolvePromise,
+        reject: rejectPromise,
+        timer: setTimeout(() => {
+          const index = this.pendingCaptures.indexOf(waiter);
+          if (index >= 0) this.pendingCaptures.splice(index, 1);
+          rejectPromise(
+            new BridgeError("timeout", `screenshot capture timed out after ${this.captureTimeoutMs} ms`, {
+              reason: "capture_timeout",
+            }),
+          );
+        }, this.captureTimeoutMs),
+      };
+      this.pendingCaptures.push(waiter);
+      this.stream.send({ type: "capture", id }).catch((error: unknown) => {
+        const index = this.pendingCaptures.indexOf(waiter);
+        if (index >= 0) this.pendingCaptures.splice(index, 1);
+        clearTimeout(waiter.timer);
+        waiter.reject(toBridgeError(error, "connection_closed"));
+      });
+    });
+  }
+
+  getActionQueueDepth(): number {
+    return this.actionQueueDepth;
+  }
+
+  getStatus(): BridgeConnectionStatus {
+    const endpoint: BridgeConnectionStatus["endpoint"] = {
+      kind: this.endpoint.kind,
+      host: this.endpoint.host,
+      port: this.endpoint.port,
+    };
+    if (this.endpoint.serial !== undefined) endpoint.serial = this.endpoint.serial;
+    if (this.endpoint.source !== undefined) endpoint.source = this.endpoint.source;
+    return {
+      connected: this.connected,
+      transport: this.transportKind,
+      endpoint,
+      latencyMs: this.latencyMs,
+      phone: {
+        protocol: this.phoneHello.protocol,
+        device: { ...this.phoneHello.device },
+        capabilities: [...this.phoneHello.capabilities],
+      },
+      latestSeq: this.cache.latestSeq,
+      latestChangeSeq: this.cache.latestChangeSeq,
+      latestSnapshotSeq: this.cache.latestSnapshotSeq,
+      snapshot: this.cache.getSnapshotMeta(),
+      screenshot: this.cache.getScreenshotMeta(),
+      eventCount: this.cache.eventCount,
+      actionQueueDepth: this.actionQueueDepth,
+      pendingActions: this.pendingActions.size,
+      lastRemoteError: this.remoteError ? { ...this.remoteError } : null,
+    };
+  }
+
+  private rejectWaiters(error: Error): void {
+    for (const waiter of [...this.changeWaiters]) {
+      clearTimeout(waiter.timer);
+      waiter.reject(error);
+    }
+    this.changeWaiters.clear();
+  }
+
+  private rejectPending(error: Error): void {
+    for (const pending of [...this.pendingActions.values()]) {
+      clearTimeout(pending.timer);
+      pending.reject(error);
+    }
+    this.pendingActions.clear();
+    for (const waiter of this.pendingCaptures.splice(0)) {
+      clearTimeout(waiter.timer);
+      waiter.reject(error);
+    }
+  }
+
+  private fail(error: BridgeError): void {
+    if (this.finished) return;
+    this.finished = true;
+    this.stream.close(error);
+    this.rejectWaiters(error);
+    this.rejectPending(error);
+    this.onClosed(this, error);
+  }
+
+  /** Intentional close; does not invoke onClosed. */
+  close(): void {
+    if (this.finished) return;
+    this.finished = true;
+    const error = new BridgeError("connection_closed", "bridge connection closed");
+    this.stream.close(error);
+    this.rejectWaiters(error);
+    this.rejectPending(error);
+  }
+}
