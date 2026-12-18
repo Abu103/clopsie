@@ -41,6 +41,12 @@ importers:
       '@clipy/capture':
         specifier: workspace:*
         version: link:../capture
+      '@clopsie/ai-catalog':
+        specifier: workspace:*
+        version: link:../ai-catalog
+      '@clopsie/link-core':
+        specifier: workspace:*
+        version: link:../link-core
     devDependencies:
       '@types/node':
         specifier: ^22.0.0

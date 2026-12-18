@@ -5,28 +5,10 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkCapture, listSources, startCapture, stopAllChildren, type CaptureResult } from "@clipy/capture";
 import { parseArgs, type Command } from "./args.js";
-
-const VERSION = "0.1.0";
-
-const HELP = `clopsie ${VERSION} - local-only screen recording
-
-Usage:
-  clopsie doctor [--json]
-  clopsie sources [--json]
-  clopsie record [options]
-
-Record options:
-  --out <folder>       Output folder (default: ~/Clopsie/recordings/<time>)
-  --source <id>        Source from the sources command (default: display:0)
-  --max <seconds>      Stop automatically
-  --fps <number>       Frame rate, 1-120 (default: 30)
-  --mic                Record the default microphone
-  --mic-device <name>  Record a named microphone
-  --no-cursor          Do not draw the cursor
-  --json               Print machine-readable output
-
-No account, telemetry, upload, payment, or Clipy server is used.
-FFmpeg 6 or newer must be installed and available on PATH.`;
+import { runAiCommand } from "./ai/commands.js";
+import { redactKnownSecrets } from "./ai/redact.js";
+import { renderHelp, VERSION } from "./help.js";
+import { runLinkCommand } from "./link/commands.js";
 
 function defaultOutput(): string {
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
@@ -111,12 +93,12 @@ async function record(command: Extract<Command, { kind: "record" }>): Promise<vo
 }
 
 export async function run(argv: string[]): Promise<number> {
-  let command: Command;
+  let command: Command | undefined;
   try {
     command = parseArgs(argv);
     switch (command.kind) {
       case "help":
-        process.stdout.write(`${HELP}\n`);
+        process.stdout.write(renderHelp(command.topic));
         return 0;
       case "version":
         process.stdout.write(`${VERSION}\n`);
@@ -141,10 +123,14 @@ export async function run(argv: string[]): Promise<number> {
       case "record":
         await record(command);
         return 0;
+      case "ai":
+        return await runAiCommand(command);
+      case "link":
+        return await runLinkCommand(command);
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    process.stderr.write(`clopsie: ${message}\n`);
+    const raw = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`clopsie: ${redactKnownSecrets(raw)}\n`);
     return 1;
   } finally {
     stopAllChildren();
