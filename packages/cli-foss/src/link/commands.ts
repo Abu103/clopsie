@@ -431,7 +431,7 @@ async function runDevices(command: Extract<LinkCommand, { action: "devices" }>, 
       return 0;
     }
     for (const peer of peers) {
-      const label = peer.name ?? peer.id ?? peer.serial ?? "unknown";
+      const label = peer.name ?? peer.id ?? peer.serial ?? peer.host;
       const fingerprint = peer.fingerprint ? `fingerprint=${peer.fingerprint}` : "fingerprint=(unknown)";
       const serial = peer.serial ? `\tserial=${peer.serial}` : "";
       const manual = peer.manual ? "\tmanual" : "";
