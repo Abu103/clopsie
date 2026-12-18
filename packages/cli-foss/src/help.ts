@@ -34,9 +34,10 @@ AI commands:
 
 Link commands:
   clopsie link status [--json] [--state-dir <dir>]
-  clopsie link devices [--json] [--manual <host[:port]>]... [--no-mdns] [--no-adb]
-  clopsie link pair [--port ${LINK_DEFAULT_PORT}] [--code-length <4-12>] [--ttl-ms <ms>] [--timeout-ms <ms>]
-  clopsie link pair --host <host> --code <code> [--fingerprint <sha256>] | --serial <serial>
+  clopsie link devices [--json] [--explain] [--manual <host[:port]>]... [--no-mdns] [--no-adb] [--no-broadcast] [--no-sweep] [--no-tailscale] [--cidr <a.b.c.d/24>] [--timeout-ms <ms>]
+  clopsie link pair [--port ${LINK_DEFAULT_PORT}] [--code-length <4-12>] [--ttl-ms <ms>] [--timeout-ms <ms>] [--qr] [--sas]
+  clopsie link pair --host <host> --code <code> [--fingerprint <sha256>] [--transport auto|adb|lan] [--sas]
+  clopsie link pair --manual <host:port> --code <code> | --tailscale <name> --code <code> | --qr <payload> | --serial <serial> --code <code>
   clopsie link listen [--port ${LINK_DEFAULT_PORT}] [--out <dir>] [--timeout-ms <ms>]
   clopsie link watch [--adb] [--interval-ms <ms>] [--timeout-ms <ms>] [--once] [--out <dir>]
   clopsie link send <path> --to <device> [--transport auto|adb|lan] [--bundle]
@@ -85,11 +86,11 @@ Config:
 const LINK_HELP = `clopsie ${VERSION} link - direct phone-to-PC Link (protocol v1)
 
 Usage:
-  clopsie link status [--json] [--state-dir <dir>]
-  clopsie link devices [--json] [--manual <host[:port]>]... [--no-mdns] [--no-adb] [--timeout-ms <ms>]
-  clopsie link pair [--port ${LINK_DEFAULT_PORT}] [--code-length <4-12>] [--ttl-ms <ms>] [--timeout-ms <ms>]
-  clopsie link pair --host <host> [--port ${LINK_DEFAULT_PORT}] --code <code> [--fingerprint <sha256>]
-  clopsie link pair --serial <adb-serial> --code <code> [--fingerprint <sha256>]
+  clopsie link status [--json] [--state-dir <dir>] [--transport auto|adb|lan]
+  clopsie link devices [--json] [--explain] [--manual <host[:port]>]... [--no-mdns] [--no-adb] [--no-broadcast] [--no-sweep] [--no-tailscale] [--cidr <a.b.c.d/24>] [--timeout-ms <ms>]
+  clopsie link pair [--port ${LINK_DEFAULT_PORT}] [--code-length <4-12>] [--ttl-ms <ms>] [--timeout-ms <ms>] [--qr] [--sas]
+  clopsie link pair --host <host> [--port ${LINK_DEFAULT_PORT}] --code <code> [--fingerprint <sha256>] [--transport auto|adb|lan] [--sas]
+  clopsie link pair --manual <host:port> --code <code> | --tailscale <name> --code <code> | --qr <payload> | --serial <serial> --code <code>
   clopsie link listen [--port ${LINK_DEFAULT_PORT}] [--out <dir>] [--timeout-ms <ms>]
   clopsie link watch [--adb] [--interval-ms <ms>] [--timeout-ms <ms>] [--once] [--out <dir>]
   clopsie link send <path> --to <device> [--transport auto|adb|lan] [--bundle]
@@ -102,11 +103,20 @@ Common options:
   --transport <mode>   auto (default), adb, or lan
   --port <number>      TCP port for pair/listen (default: ${LINK_DEFAULT_PORT})
   --json               Print machine-readable output (status, devices)
+  --explain            Include discovery diagnostics for mDNS multicast, AP isolation, firewall, VPN, Android permission, and Link service state
+  --cidr <cidr>        Subnet sweep target (default: local /24)
+  --manual <host:port> Manual endpoint when multicast/broadcast is blocked
+  --tailscale <name>   Resolve a Tailscale peer name/MagicDNS name
 
-Pairing:
-  Host mode prints a one-time code, local fingerprint, and endpoint, and waits for
-  a device to pair. Client mode connects with --host/--port or an ADB --serial.
-  --code-length is 4-12 digits; --ttl-ms controls code lifetime.
+Pairing (SPAKE2, RFC 9382):
+  The one-time code or QR secret never crosses the wire; SPAKE2 derives a
+  shared key with confirmation MACs in both directions, so an active MITM with
+  a wrong code fails. Host mode prints a one-time code, local fingerprint, and
+  endpoint, and waits for a device to pair. --qr prints a QR payload URI with
+  host, port, fingerprint, and a high-entropy secret; --sas prints a numeric
+  short authentication string after the exchange for out-of-band comparison.
+  Client mode connects with --host/--port, --manual <host:port>, --tailscale
+  <name>, --qr <payload>, or an ADB --serial, using --code or the QR secret.
 
 Receive and transfer:
   listen accepts incoming files, bundles, and text into the destination dir.

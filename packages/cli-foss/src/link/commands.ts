@@ -4,15 +4,23 @@ import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  BroadcastBeaconDiscovery,
   createLinkNode,
   defaultLinkStateDir,
+  diagnoseDiscovery,
+  LINK_DEFAULT_PORT,
   MdnsDiscovery,
+  SubnetSweepDiscovery,
+  TailscaleDiscovery,
   type DiscoverOptions,
   type DiscoveredPeer,
+  type DiscoveryReport,
+  type DiscoverySourceResult,
   type LinkCancelEvent,
   type LinkDevice,
   type LinkListenHandle,
   type LinkNodeOptions,
+  type LinkPairingInvite,
   type LinkStatus,
   type LinkTextEvent,
   type LinkTransferEvent,
@@ -40,11 +48,17 @@ export interface LinkNodeLike {
   readonly fingerprint: string;
   readonly stateDir: string;
   readonly destinationDir: string;
-  beginPairing(options?: { ttlMs?: number; maxAttempts?: number; codeLength?: number }): PairingCode & {
-    fingerprint: string;
-  };
+  beginPairing(options?: {
+    ttlMs?: number;
+    maxAttempts?: number;
+    codeLength?: number;
+    qr?: boolean | { host?: string; port?: number };
+    secret?: string;
+  }): LinkPairingInvite;
   pairWithPeer(options: PairWithPeerOptions): Promise<PairedPeerRecord>;
   discover(options?: DiscoverOptions): Promise<DiscoveredPeer[]>;
+  explainDiscovery?(options?: DiscoverOptions): Promise<DiscoveryReport>;
+  lastDiscovery?(): DiscoveryReport | null;
   listen(options?: { host?: string; port?: number; mdns?: boolean }): Promise<LinkListenHandle>;
   sendText(target: PeerTarget, body: string, options?: SendOptions): Promise<TextMessage>;
   sendFile(target: PeerTarget, filePath: string, options?: SendFileOptions): Promise<SendTransferResult>;
@@ -65,6 +79,9 @@ export interface LinkCommandContext {
   createNode?: (options: LinkNodeOptions) => Promise<LinkNodeLike> | LinkNodeLike;
   signal?: AbortSignal;
   mdns?: MdnsDiscoveryService | false;
+  broadcast?: BroadcastBeaconDiscovery | false;
+  sweep?: SubnetSweepDiscovery | false;
+  tailscale?: TailscaleDiscovery | false;
 }
 
 function write(context: LinkCommandContext, text: string): void {
@@ -167,11 +184,43 @@ function destinationFor(command: LinkCommand): string | undefined {
   return (command as { out?: string }).out;
 }
 
-async function defaultCreateNode(options: LinkNodeOptions, mdns: MdnsDiscoveryService | false | undefined): Promise<LinkNodeLike> {
-  const mdnsService = mdns === false ? undefined : mdns ?? new MdnsDiscovery();
+async function defaultCreateNode(
+  options: LinkNodeOptions,
+  context: LinkCommandContext,
+  command: LinkCommand,
+): Promise<LinkNodeLike> {
+  const mdnsService = context.mdns === false ? undefined : context.mdns ?? new MdnsDiscovery();
+  const broadcastService: BroadcastBeaconDiscovery | undefined =
+    context.broadcast === false
+      ? undefined
+      : context.broadcast
+        ? context.broadcast
+        : new BroadcastBeaconDiscovery();
+  const sweepService: SubnetSweepDiscovery | undefined =
+    context.sweep === false
+      ? undefined
+      : context.sweep
+        ? context.sweep
+        : new SubnetSweepDiscovery(
+            command.kind === "link" && command.action === "devices" && command.cidr
+              ? { cidr: command.cidr }
+              : {},
+          );
+  const tailscaleService: TailscaleDiscovery | undefined =
+    context.tailscale === false
+      ? undefined
+      : context.tailscale
+        ? context.tailscale
+        : new TailscaleDiscovery();
+  const discovery = {
+    ...(broadcastService === undefined ? {} : { broadcast: broadcastService }),
+    ...(sweepService === undefined ? {} : { sweep: sweepService }),
+    ...(tailscaleService === undefined ? {} : { tailscale: tailscaleService }),
+  };
   return createLinkNode({
     ...options,
     ...(mdnsService === undefined ? {} : { mdns: mdnsService }),
+    discovery,
   });
 }
 
@@ -186,7 +235,7 @@ async function createNodeForCommand(command: LinkCommand, context: LinkCommandCo
     autoAccept: true,
   };
   if (context.createNode) return await context.createNode(options);
-  return defaultCreateNode(options, context.mdns);
+  return defaultCreateNode(options, context, command);
 }
 
 async function withNode<T>(
@@ -359,6 +408,7 @@ function attachListenPrinters(node: LinkNodeLike, context: LinkCommandContext): 
 async function runStatus(command: Extract<LinkCommand, { action: "status" }>, context: LinkCommandContext): Promise<number> {
   return withNode(command, context, async (node) => {
     const status = node.status();
+    const discoverySources = status.discoverySources ?? status.lastDiscovery?.sources ?? [];
     const transportAvailability = {
       adb: { available: status.adbAvailable, error: status.adbError },
       lan: {
@@ -367,7 +417,10 @@ async function runStatus(command: Extract<LinkCommand, { action: "status" }>, co
       },
     };
     if (command.json) {
-      write(context, `${JSON.stringify({ ...status, transports: transportAvailability })}\n`);
+      write(
+        context,
+        `${JSON.stringify({ ...status, discoverySources, transports: transportAvailability })}\n`,
+      );
       return 0;
     }
     write(context, `Device: ${status.device.name} (${status.device.id}) [${status.device.platform} ${status.device.version}]\n`);
@@ -395,6 +448,10 @@ async function runStatus(command: Extract<LinkCommand, { action: "status" }>, co
     );
     write(
       context,
+      `Discovery sources: ${formatDiscoverySourceList(discoverySources)}\n`,
+    );
+    write(
+      context,
       `Chosen transport: ${status.chosenTransport ?? "none"}${status.reason ? ` (${status.reason})` : ""}\n`,
     );
     write(
@@ -413,6 +470,17 @@ async function runStatus(command: Extract<LinkCommand, { action: "status" }>, co
   });
 }
 
+function formatDiscoverySourceList(sources: readonly DiscoverySourceResult[]): string {
+  if (sources.length === 0) return "none (run `clopsie link devices` to probe; --explain shows diagnostics)";
+  return sources
+    .map((entry) => {
+      if (entry.skipped) return `${entry.source}=skipped`;
+      if (!entry.ok) return `${entry.source}=error(${entry.error ?? "failed"})`;
+      return `${entry.source}=${entry.count}`;
+    })
+    .join(", ");
+}
+
 async function runDevices(command: Extract<LinkCommand, { action: "devices" }>, context: LinkCommandContext): Promise<number> {
   return withNode(command, context, async (node) => {
     const options: DiscoverOptions = {
@@ -420,22 +488,60 @@ async function runDevices(command: Extract<LinkCommand, { action: "devices" }>, 
       includeAdb: command.includeAdb,
       ...(command.manual.length === 0 ? {} : { manual: command.manual }),
       ...(command.timeoutMs === undefined ? {} : { timeoutMs: command.timeoutMs }),
+      ...(command.includeBroadcast === false ? { includeBroadcast: false } : {}),
+      ...(command.includeSweep === false ? { includeSweep: false } : {}),
+      ...(command.includeTailscale === false ? { includeTailscale: false } : {}),
     };
-    const peers = await node.discover(options);
+    let report: DiscoveryReport | null = null;
+    let peers: DiscoveredPeer[];
+    if (command.explain) {
+      if (node.explainDiscovery) {
+        report = await node.explainDiscovery(options);
+      } else {
+        peers = await node.discover(options);
+        report = node.lastDiscovery?.() ?? null;
+        if (!report) {
+          const diagnostics = await diagnoseDiscovery({
+            peers,
+            sources: [],
+            pairedPeerCount: node.status().pairedPeers.length,
+          });
+          report = { peers, sources: [], diagnostics, generatedAt: Date.now() };
+        }
+      }
+      peers = report.peers;
+    } else {
+      peers = await node.discover(options);
+    }
     if (command.json) {
-      write(context, `${JSON.stringify(peers)}\n`);
+      write(context, `${JSON.stringify(command.explain && report ? report : peers)}\n`);
       return 0;
     }
     if (peers.length === 0) {
       write(context, "No peers found.\n");
-      return 0;
+    } else {
+      for (const peer of peers) {
+        const label = peer.name ?? peer.id ?? peer.serial ?? peer.host;
+        const fingerprint = peer.fingerprint ? `fingerprint=${peer.fingerprint}` : "fingerprint=(unknown)";
+        const serial = peer.serial ? `\tserial=${peer.serial}` : "";
+        const manual = peer.manual ? "\tmanual" : "";
+        const sourceLabel = peer.sources && peer.sources.length > 0 ? peer.sources.join("+") : peer.source ?? "";
+        const source = sourceLabel ? `\tsource=${sourceLabel}` : "";
+        const latency = peer.latencyMs !== undefined ? `\tlatency=${Math.round(peer.latencyMs)}ms` : "";
+        const hint = peer.hint && !peer.identityVerified ? "\thint" : "";
+        write(context, `${peer.transport}\t${label}\t${peer.host}:${peer.port}\t${fingerprint}${serial}${manual}${source}${latency}${hint}\n`);
+      }
     }
-    for (const peer of peers) {
-      const label = peer.name ?? peer.id ?? peer.serial ?? peer.host;
-      const fingerprint = peer.fingerprint ? `fingerprint=${peer.fingerprint}` : "fingerprint=(unknown)";
-      const serial = peer.serial ? `\tserial=${peer.serial}` : "";
-      const manual = peer.manual ? "\tmanual" : "";
-      write(context, `${peer.transport}\t${label}\t${peer.host}:${peer.port}\t${fingerprint}${serial}${manual}\n`);
+    if (command.explain && report) {
+      write(context, `Discovery sources: ${formatDiscoverySourceList(report.sources)}\n`);
+      if (report.diagnostics.length === 0) {
+        write(context, "Diagnostics: none\n");
+      } else {
+        write(context, `Diagnostics (${report.diagnostics.length}):\n`);
+        for (const diagnostic of report.diagnostics) {
+          write(context, `- [${diagnostic.severity}] ${diagnostic.code}: ${diagnostic.message}\n  hint: ${diagnostic.hint}\n`);
+        }
+      }
     }
     return 0;
   });
@@ -448,10 +554,18 @@ async function runPairHost(command: Extract<LinkCommand, { action: "pair"; mode:
     const pairingOptions = {
       ...(command.codeLength === undefined ? {} : { codeLength: command.codeLength }),
       ...(command.ttlMs === undefined ? {} : { ttlMs: command.ttlMs }),
+      ...(command.qr
+        ? { qr: command.port === LINK_DEFAULT_PORT ? true : { port: command.port } }
+        : {}),
     };
     const pairing = node.beginPairing(pairingOptions);
     const timeoutMs = command.timeoutMs ?? Math.max(1, pairing.expiresAt - Date.now());
     const waiter = createPairedWaiter(node, timeoutMs, stop.signal);
+    if (command.sas) {
+      node.on("pairingSas", (event: { sas?: string }) => {
+        if (event && typeof event.sas === "string") write(context, `SAS: ${event.sas}\n`);
+      });
+    }
     let handle: LinkListenHandle;
     try {
       handle = await node.listen({ port: command.port });
@@ -460,6 +574,7 @@ async function runPairHost(command: Extract<LinkCommand, { action: "pair"; mode:
       throw error;
     }
     write(context, `Pairing code: ${pairing.code}\nFingerprint: ${pairing.fingerprint}\nEndpoint: ${handle.host}:${handle.port}\n`);
+    if (pairing.qr) write(context, `Pairing QR: ${pairing.qr}\n`);
     write(context, `Waiting for a device to pair (timeout ${timeoutMs} ms)...\n`);
     const outcome = await waiter.promise;
     if (outcome.status === "aborted") throw new Error("pairing cancelled");
@@ -476,16 +591,32 @@ async function runPairHost(command: Extract<LinkCommand, { action: "pair"; mode:
 async function runPairClient(command: Extract<LinkCommand, { action: "pair"; mode: "client" }>, context: LinkCommandContext): Promise<number> {
   return withNode(command, context, async (node) => {
     const options: PairWithPeerOptions = {
-      code: command.code,
+      ...(command.code === undefined ? {} : { code: command.code }),
+      ...(command.qr === undefined ? {} : { qr: command.qr }),
       ...(command.fingerprint === undefined ? {} : { fingerprint: command.fingerprint }),
       ...(command.timeoutMs === undefined ? {} : { timeoutMs: command.timeoutMs }),
+      ...(command.transport === "auto" || command.serial !== undefined
+        ? {}
+        : { transport: command.transport }),
+      ...(command.sas
+        ? {
+            onSas: (sas: string) => {
+              write(context, `SAS: ${sas}\n`);
+            },
+          }
+        : {}),
     };
     if (command.host !== undefined) {
       options.host = command.host;
       options.port = command.port;
+    } else if (command.tailscale !== undefined) {
+      options.tailscale = command.tailscale;
+      options.port = command.port;
     } else if (command.serial !== undefined) {
       options.serial = command.serial;
       options.devicePort = command.port;
+    } else if (command.manual !== undefined) {
+      options.manual = command.manual;
     }
     const record = await node.pairWithPeer(options);
     write(context, `Paired with ${record.device.name} (${record.device.id})\nFingerprint: ${record.fingerprint}\n`);

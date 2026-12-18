@@ -17,7 +17,8 @@ From `src/protocol.ts`:
   `LINK_BINARY_HEADER_BYTES = 44`, `LINK_MAX_BINARY_DATA = 1048532`,
   `LINK_DEFAULT_CHUNK_SIZE = 262144`, `LINK_MAX_TEXT_BYTES = 65536`;
 - `LinkControlMessage` union for every v1 message (`hello`, `ping`, `pong`,
-  `pair.request`, `pair.accept`, `pair.reject`, `text`, `offer`, `accept`,
+  `pair.spake2`, `pair.spake2.reply`, `pair.confirm`, legacy `pair.request`,
+  `pair.accept`, `pair.reject`, `text`, `offer`, `accept`,
   `reject`, `complete`, `done`, `cancel`, `error`);
 - `scoreCandidate(candidate, payloadBytes)` and
   `chooseTransport(candidates, payloadBytes, preference)` preserve the original
@@ -63,16 +64,25 @@ and `bundleId` requirements for bundle members.
   consumes a code on first success.
 
 Pairing flow: the host calls `LinkNode.beginPairing()` (showing `code` and
-`fingerprint`, e.g. as QR/text), the client calls
-`LinkNode.pairWithPeer({ host, port, code, fingerprint?, serial? })`. Both
-exchange `hello` first; the client submits `pair.request` with its TLS
-certificate fingerprint; the host verifies the fingerprint equals the actual
-TLS client certificate, verifies the one-time code, persists the client, and
-returns `pair.accept` with the host certificate fingerprint. Unpaired TLS peers
-are rejected after `hello` before any `text`/`offer` data is accepted.
+`fingerprint`, or a QR payload with `secret`), the client calls
+`LinkNode.pairWithPeer({ host, port, code, fingerprint?, serial? })` or passes
+`qr`. Both exchange `hello` first; the client submits `pair.spake2` with its
+TLS certificate fingerprint and blinded pA (the code/secret never crosses the
+wire); the host verifies the fingerprint equals the actual TLS client
+certificate, replies with pB, verifies the client confirmation MAC cA,
+persists the client, and returns `pair.accept` with cB. The client verifies cB
+before persisting. Unpaired TLS peers are rejected after `hello` before any
+`text`/`offer` data is accepted.
 `LinkNode.revokePeer(idOrFingerprint)` removes a peer and closes its sessions.
 
 ## Discovery
+
+The discovery ladder merges and dedupes candidates from injectable sources,
+labels every entry with its source(s) and last-seen time, and orders them by
+measured latency plus a penalty for recent failures. Discovery is untrusted:
+every non-paired candidate is marked `hint: true` and identity is confirmed
+only by TLS certificate pinning plus pairing/hello, never by mDNS TXT or
+broadcast payload fields.
 
 - `MdnsDiscovery` implements the `_clopsie-link._tcp` browser/responder with a
   dependency-free DNS wire codec (`encodeDnsMessage`, `decodeDnsMessage`,
@@ -82,12 +92,73 @@ are rejected after `hello` before any `text`/`offer` data is accepted.
   with blocked multicast can provide their own transport. Discovered peers
   include id, name, host, port, fingerprint, protocol version, and
   `transport: "lan"`.
+- `BroadcastBeaconDiscovery` (from `src/beacon.ts`) uses an injectable
+  `BroadcastTransport` (default `UdpBroadcastTransport` bound to UDP port
+  `LINK_UDP_BEACON_PORT` = 47923 with broadcast enabled) and sends queries to
+  every directed subnet broadcast address plus `255.255.255.255`. Wire messages
+  are JSON (`magic: "clopsie-link-beacon"`, `type: "query" | "announce"`).
+  Source address from the UDP packet is used as the host hint.
+- `SubnetSweepDiscovery` (from `src/sweep.ts`) parses a configurable IPv4 CIDR
+  (default the local non-VPN `/24`), caps total hosts (`LINK_SWEEP_MAX_HOSTS` =
+  1024), probes with bounded concurrency (default 32) and a short TLS 1.3 probe
+  (default 250 ms) on port 47923. `probe` and `interfaces` are injectable.
+- `TailscaleDiscovery` (from `src/tailscale.ts`) runs
+  `tailscale status --json` through an injectable `TailscaleRunner`, discovers
+  online peers with IPv4 addresses, and resolves `--tailscale` names/MagicDNS
+  names. `parseTailscaleStatus` and `resolveTailscaleName` are exported.
 - `parseManualEndpoint("host:port" | "[ipv6]:port" | "host")` and
   `manualPeer`/`manualPeersFromSpecs` implement the manual host:port fallback.
-  `LinkNode.discover({ manual, includeMdns, includeAdb, timeoutMs })` merges
-  mDNS, manual entries, and authorized ADB devices.
-- mDNS multicast failure is non-fatal for `LinkNode.discover`; manual
-  host:port pairing and sending still work.
+- `mergeDiscoveredPeers`, `orderDiscoveredPeers`, `mergeAndOrderPeers`,
+  `peerOrderScore`, `peerEndpointKey`, and `formatDiscoverySources` implement
+  the merge/dedupe/ordering ladder.
+- `LinkNode.discover({ manual, includeMdns, includeAdb, includeBroadcast,
+  includeSweep, includeTailscale, timeoutMs })` runs the configured ladder,
+  merges/orders candidates, and caches LAN hints. `LinkNode.explainDiscovery()`
+  returns a `DiscoveryReport` (`peers`, `sources`, `diagnostics`) and
+  `LinkNode.lastDiscovery()` returns the last report.
+- `diagnoseDiscovery()` and `inspectWindowsFirewall()` power
+  `link devices --explain` with diagnostics for mDNS multicast blocked,
+  broadcast blocked, AP/client isolation, Windows firewall, VPN interface,
+  Android local-network permission, Link service off, and Tailscale
+  unavailable. All probes (interfaces, command runner, firewall inspection)
+  are injectable.
+- `LinkNode.status()` includes `discoverySources` and `lastDiscovery` so
+  `link status` reports where discovery looked alongside the chosen transport
+  and reason.
+
+## SPAKE2 pairing and QR
+
+- `Spake2Session` implements RFC 9382 SPAKE2 with the
+  `SPAKE2-P256-SHA256-HKDF-HMAC` ciphersuite (`@noble/curves` P-256 point
+  arithmetic), RFC P-256 M/N points, confirmation MACs in both directions
+  (`confirmA` sent by client, `confirmB` sent by host), and a numeric SAS
+  (`deriveSpake2Sas`, `verifySpake2Sas`).
+- The one-time numeric code or QR secret derives the password scalar
+  `w = SHA-256("clopsie-link/spake2/p256/password/v1\0" || utf8(password)) mod n`
+  and never crosses the wire. The transcript binds identities, both TLS
+  certificate fingerprints, and the SPAKE2 shares in AAD.
+- `createPairingSecret()` creates a 32-byte base64url secret.
+  `encodePairingQr({ host, port, fingerprint, secret })` produces a
+  `clopsie://pair/v1?host=...&port=...&fp=...&secret=...` URI (optional `id`,
+  `name`, `transport`), and `parsePairingQr()` validates URI or JSON payloads.
+- Wire flow (TLS 1.3 mutual certificates first): client sends `pair.spake2`
+  with pA, device, certificate fingerprint, and optional `passwordKind`
+  (`code` or `secret`); host replies `pair.spake2.reply` with pB; client sends
+  `pair.confirm` with cA; host verifies cA, persists the peer, and sends
+  `pair.accept` with cB. The client verifies cB before persisting. Legacy
+  `pair.request` carrying a plaintext `code` is rejected.
+- `LinkNode.beginPairing({ ttlMs, maxAttempts, codeLength, qr, secret })`
+  returns `{ code, expiresAt, maxAttempts, fingerprint, secret?, qr? }`.
+  `LinkNode.pairWithPeer({ code | qr | secret, manual, tailscale, host, port,
+  serial, fingerprint, expectedSas, onSas, transport })` supports numeric codes,
+  QR payloads, manual endpoints, Tailscale names, ADB serials, and SAS checks.
+  The host emits `pairingSas` / calls `onPairingSas` for out-of-band comparison.
+- `PairingManager` keeps one-time codes, TTL expiry, attempt limits, an
+  optional QR secret, and sliding-window rate limiting
+  (`rateLimit: { maxAttempts, windowMs }`). `beginSpake2Attempt`,
+  `failSpake2Attempt`, and `completeSpake2` track SPAKE2 attempts.
+- `FilePairedPeerStore` records `endpoints` (last known transport/host/port)
+  in addition to `lastLan`, `adbSerial`, fingerprint, name, and timestamps.
 
 ## ADB transport
 
@@ -185,13 +256,16 @@ Methods:
 - `discover({ timeoutMs?, manual?, includeMdns?, includeAdb? }) -> Promise<DiscoveredPeer[]>`
   combines mDNS LAN peers, manual `host:port` entries, and authorized ADB
   devices (allocating forward tunnels).
-- `beginPairing({ ttlMs?, maxAttempts?, codeLength? }) -> { code, expiresAt, maxAttempts, fingerprint }`
-  creates a one-time host pairing code. Start `listen()` so the other device can
-  connect and submit `pair.request`.
-- `pairWithPeer({ code, host?, port?, serial?, devicePort?, fingerprint?, timeoutMs? })`
-  performs client-side TLS pinning + `hello` + `pair.request` and persists the
-  host on `pair.accept`. `serial` pairs through an `adb forward` tunnel instead
-  of `host:port`.
+- `beginPairing({ ttlMs?, maxAttempts?, codeLength?, qr?, secret? }) -> { code, expiresAt, maxAttempts, fingerprint, secret?, qr? }`
+  creates a one-time host pairing code (and optional high-entropy QR secret).
+  Start `listen()` so the other device can connect and run SPAKE2 pairing.
+- `pairWithPeer({ code? | qr? | secret?, host?, port?, manual?, tailscale?, serial?, devicePort?, fingerprint?, transport?, timeoutMs?, expectedSas?, onSas? })`
+  performs client-side TLS pinning + `hello` + SPAKE2 and persists the host on
+  `pair.accept` with the host confirmation MAC verified. `serial` (or
+  `--transport adb` with an authorized device) pairs through an `adb forward`
+  tunnel instead of `host:port`.
+- `explainDiscovery({ timeoutMs?, manual?, include*? }) -> Promise<DiscoveryReport>`
+  returns `{ peers, sources, diagnostics, generatedAt }` for `--explain`.
 - `listen({ host?, port?, mdns? }) -> Promise<{ host, port, close() }>`
   runs the TLS 1.3 pairing/data server (default port 47923), handles pairing
   requests using the active `PairingManager` code, accepts paired sessions, and

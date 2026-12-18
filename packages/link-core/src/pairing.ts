@@ -5,7 +5,15 @@ import { readFile } from "node:fs/promises";
 import { writeFileAtomic } from "./atomic.js";
 import { LinkError } from "./errors.js";
 import { normalizeFingerprint } from "./fingerprint.js";
-import type { LinkDevice } from "./protocol.js";
+import type { LinkDevice, PairingPasswordKind, TransportKind } from "./protocol.js";
+
+export interface PairedPeerEndpoint {
+  transport: TransportKind;
+  host: string;
+  port: number;
+  source?: string;
+  lastSeenAt?: number;
+}
 
 export interface PairedPeerRecord {
   device: LinkDevice;
@@ -14,6 +22,8 @@ export interface PairedPeerRecord {
   lastSeenAt?: number;
   lastLan?: { host: string; port: number };
   adbSerial?: string;
+  /** Last known endpoints for this peer, ordered by recency. */
+  endpoints?: PairedPeerEndpoint[];
 }
 
 interface PeerStoreFile {
@@ -62,7 +72,41 @@ function parsePeerRecord(value: unknown): PairedPeerRecord | null {
     record.lastLan = { host: value.lastLan.host, port: value.lastLan.port };
   }
   if (typeof value.adbSerial === "string" && value.adbSerial.length > 0) record.adbSerial = value.adbSerial;
+  if (Array.isArray(value.endpoints)) {
+    const endpoints: PairedPeerEndpoint[] = [];
+    const seen = new Set<string>();
+    for (const entry of value.endpoints.slice(0, 32)) {
+      if (!isRecord(entry)) continue;
+      const transport = entry.transport;
+      if (transport !== "lan" && transport !== "adb") continue;
+      const host = entry.host;
+      if (typeof host !== "string" || host.trim().length === 0) continue;
+      const port = entry.port;
+      if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535) {
+        continue;
+      }
+      const key = `${transport}\u0000${host}\u0000${port}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const endpoint: PairedPeerEndpoint = {
+        transport,
+        host,
+        port,
+      };
+      if (typeof entry.source === "string" && entry.source.length > 0) endpoint.source = entry.source;
+      if (typeof entry.lastSeenAt === "number" && Number.isFinite(entry.lastSeenAt)) endpoint.lastSeenAt = entry.lastSeenAt;
+      endpoints.push(endpoint);
+    }
+    if (endpoints.length > 0) record.endpoints = endpoints;
+  }
   return record;
+}
+
+function clonePeerRecord(record: PairedPeerRecord): PairedPeerRecord {
+  const copy: PairedPeerRecord = { ...record, device: { ...record.device } };
+  if (record.lastLan) copy.lastLan = { ...record.lastLan };
+  if (record.endpoints) copy.endpoints = record.endpoints.map((endpoint) => ({ ...endpoint }));
+  return copy;
 }
 
 /**
@@ -116,20 +160,20 @@ export class FilePairedPeerStore {
 
   list(): PairedPeerRecord[] {
     this.ensureLoaded();
-    return [...this.peers.values()].map((record) => ({ ...record, device: { ...record.device } }));
+    return [...this.peers.values()].map(clonePeerRecord);
   }
 
   get(deviceId: string): PairedPeerRecord | undefined {
     this.ensureLoaded();
     const found = this.peers.get(deviceId);
-    return found ? { ...found, device: { ...found.device } } : undefined;
+    return found ? clonePeerRecord(found) : undefined;
   }
 
   findByFingerprint(fingerprint: string): PairedPeerRecord | undefined {
     this.ensureLoaded();
     const wanted = normalizeFingerprint(fingerprint);
     for (const record of this.peers.values()) {
-      if (record.fingerprint === wanted) return { ...record, device: { ...record.device } };
+      if (record.fingerprint === wanted) return clonePeerRecord(record);
     }
     return undefined;
   }
@@ -138,7 +182,7 @@ export class FilePairedPeerStore {
     this.ensureLoaded();
     const wanted = name.toLowerCase();
     for (const record of this.peers.values()) {
-      if (record.device.name.toLowerCase() === wanted) return { ...record, device: { ...record.device } };
+      if (record.device.name.toLowerCase() === wanted) return clonePeerRecord(record);
     }
     return undefined;
   }
@@ -150,8 +194,7 @@ export class FilePairedPeerStore {
   async add(record: PairedPeerRecord): Promise<PairedPeerRecord> {
     this.ensureLoaded();
     const normalized: PairedPeerRecord = {
-      ...record,
-      device: { ...record.device },
+      ...clonePeerRecord(record),
       fingerprint: normalizeFingerprint(record.fingerprint),
     };
     if (!/^[0-9a-f]{64}$/.test(normalized.fingerprint)) {
@@ -165,7 +208,7 @@ export class FilePairedPeerStore {
     }
     this.peers.set(normalized.device.id, normalized);
     await this.save();
-    return { ...normalized, device: { ...normalized.device } };
+    return clonePeerRecord(normalized);
   }
 
   async update(deviceId: string, patch: Partial<Omit<PairedPeerRecord, "device" | "fingerprint">>): Promise<PairedPeerRecord | undefined> {
@@ -179,9 +222,10 @@ export class FilePairedPeerStore {
       fingerprint: existing.fingerprint,
     };
     if (patch.lastLan) updated.lastLan = { ...patch.lastLan };
+    if (patch.endpoints) updated.endpoints = patch.endpoints.map((endpoint) => ({ ...endpoint }));
     this.peers.set(deviceId, updated);
     await this.save();
-    return { ...updated, device: { ...updated.device } };
+    return clonePeerRecord(updated);
   }
 
   async remove(deviceIdOrFingerprint: string): Promise<boolean> {
@@ -210,30 +254,58 @@ export interface PairingCode {
   code: string;
   expiresAt: number;
   maxAttempts: number;
+  /** High-entropy QR pairing secret when QR pairing was requested. */
+  secret?: string;
 }
 
 export type PairingVerifyResult =
   | { ok: true; device: LinkDevice; fingerprint: string }
   | { ok: false; reason: string };
 
+export type Spake2AttemptResult =
+  | { ok: true; password: string; expiresAt: number; maxAttempts: number; passwordKind: PairingPasswordKind }
+  | { ok: false; reason: string };
+
+export interface PairingRateLimitOptions {
+  /** Maximum pairing attempts allowed in the rate-limit window. */
+  maxAttempts?: number;
+  /** Sliding window in milliseconds (default 60 s). */
+  windowMs?: number;
+}
+
 export class PairingManager {
   private readonly now: () => number;
   private readonly ttlMs: number;
   private readonly maxAttempts: number;
   private readonly codeLength: number;
+  private readonly rateLimitMaxAttempts: number;
+  private readonly rateLimitWindowMs: number;
+  private attemptTimes: number[] = [];
   private activeCode: {
     code: string;
+    secret?: string;
     expiresAt: number;
     attempts: number;
     maxAttempts: number;
     used: boolean;
   } | null = null;
 
-  constructor(options: { now?: () => number; ttlMs?: number; maxAttempts?: number; codeLength?: number } = {}) {
+  constructor(
+    options: {
+      now?: () => number;
+      ttlMs?: number;
+      maxAttempts?: number;
+      codeLength?: number;
+      rateLimit?: PairingRateLimitOptions | false;
+    } = {},
+  ) {
     this.now = options.now ?? (() => Date.now());
     this.ttlMs = options.ttlMs ?? 120_000;
     this.maxAttempts = Math.max(1, options.maxAttempts ?? 5);
     this.codeLength = Math.min(12, Math.max(4, options.codeLength ?? 6));
+    const rateLimit = options.rateLimit === false ? null : options.rateLimit ?? {};
+    this.rateLimitMaxAttempts = Math.max(1, rateLimit?.maxAttempts ?? 50);
+    this.rateLimitWindowMs = Math.max(100, rateLimit?.windowMs ?? 60_000);
     if (!Number.isFinite(this.ttlMs) || this.ttlMs <= 0) {
       throw new LinkError("pairing_invalid", "pairing TTL must be positive");
     }
@@ -247,17 +319,49 @@ export class PairingManager {
     return this.activeCode !== null && !this.activeCode.used && this.now() < this.activeCode.expiresAt;
   }
 
-  /** Generate a new one-time code, replacing any previous active code. */
-  begin(): PairingCode {
+  get hasActiveSecret(): boolean {
+    return this.hasActiveCode && typeof this.activeCode?.secret === "string";
+  }
+
+  /** Generate a new one-time code (and optional QR secret), replacing any previous active code. */
+  begin(options: { secret?: string } = {}): PairingCode {
+    if (options.secret !== undefined) {
+      if (
+        typeof options.secret !== "string" ||
+        options.secret.length < 16 ||
+        options.secret.length > 256 ||
+        /[\s\u0000]/.test(options.secret)
+      ) {
+        throw new LinkError("pairing_invalid", "QR pairing secret must be a non-empty high-entropy string");
+      }
+    }
     const max = 10 ** this.codeLength;
     const code = String(randomInt(0, max)).padStart(this.codeLength, "0");
     const expiresAt = this.now() + this.ttlMs;
-    this.activeCode = { code, expiresAt, attempts: 0, maxAttempts: this.maxAttempts, used: false };
-    return { code, expiresAt, maxAttempts: this.maxAttempts };
+    this.activeCode = {
+      code,
+      ...(options.secret !== undefined ? { secret: options.secret } : {}),
+      expiresAt,
+      attempts: 0,
+      maxAttempts: this.maxAttempts,
+      used: false,
+    };
+    const result: PairingCode = { code, expiresAt, maxAttempts: this.maxAttempts };
+    if (options.secret !== undefined) result.secret = options.secret;
+    return result;
   }
 
   cancel(): void {
     this.activeCode = null;
+  }
+
+  private checkRateLimit(): boolean {
+    const now = this.now();
+    const cutoff = now - this.rateLimitWindowMs;
+    while (this.attemptTimes.length > 0 && this.attemptTimes[0] <= cutoff) this.attemptTimes.shift();
+    if (this.attemptTimes.length >= this.rateLimitMaxAttempts) return false;
+    this.attemptTimes.push(now);
+    return true;
   }
 
   /** Verify and consume the active code. Codes are one-time and attempt-limited. */
@@ -272,6 +376,7 @@ export class PairingManager {
       this.activeCode = null;
       return { ok: false, reason: "too many pairing attempts" };
     }
+    if (!this.checkRateLimit()) return { ok: false, reason: "pairing rate limited" };
     if (!constantTimeStringEqual(active.code, code)) {
       active.attempts += 1;
       if (active.attempts >= active.maxAttempts) {
@@ -279,6 +384,55 @@ export class PairingManager {
         return { ok: false, reason: "too many pairing attempts" };
       }
       return { ok: false, reason: "pairing code mismatch" };
+    }
+    active.used = true;
+    this.activeCode = null;
+    return { ok: true, device: { ...device }, fingerprint: normalizeFingerprint(fingerprint) };
+  }
+
+  /**
+   * Reserve one SPAKE2 attempt against the active invitation. The password
+   * (numeric code or QR secret) stays local and is used to derive the SPAKE2
+   * scalar w; it is never transmitted.
+   */
+  beginSpake2Attempt(kind: PairingPasswordKind = "code"): Spake2AttemptResult {
+    const active = this.activeCode;
+    if (!active || active.used) return { ok: false, reason: "no active pairing code" };
+    if (this.now() >= active.expiresAt) {
+      this.activeCode = null;
+      return { ok: false, reason: "pairing code expired" };
+    }
+    if (active.attempts >= active.maxAttempts) {
+      this.activeCode = null;
+      return { ok: false, reason: "too many pairing attempts" };
+    }
+    if (kind === "secret") {
+      if (!active.secret) return { ok: false, reason: "no active pairing secret" };
+    } else if (kind !== "code") {
+      return { ok: false, reason: "invalid pairing password kind" };
+    }
+    if (!this.checkRateLimit()) return { ok: false, reason: "pairing rate limited" };
+    active.attempts += 1;
+    const password = kind === "secret" ? (active.secret as string) : active.code;
+    return { ok: true, password, expiresAt: active.expiresAt, maxAttempts: active.maxAttempts, passwordKind: kind };
+  }
+
+  /** Record that a SPAKE2 attempt failed; invalidates the code after max attempts. */
+  failSpake2Attempt(): void {
+    const active = this.activeCode;
+    if (!active) return;
+    if (active.used || this.now() >= active.expiresAt || active.attempts >= active.maxAttempts) {
+      this.activeCode = null;
+    }
+  }
+
+  /** Consume the active one-time code after both SPAKE2 confirmation MACs verify. */
+  completeSpake2(device: LinkDevice, fingerprint: string): PairingVerifyResult {
+    const active = this.activeCode;
+    if (!active || active.used) return { ok: false, reason: "no active pairing code" };
+    if (this.now() >= active.expiresAt) {
+      this.activeCode = null;
+      return { ok: false, reason: "pairing code expired" };
     }
     active.used = true;
     this.activeCode = null;

@@ -532,6 +532,9 @@ export class MdnsDiscovery {
         fingerprint: normalizeFingerprint(fingerprint),
         protocolVersion: versionValue,
         lastSeenAt: now,
+        source: "mdns",
+        hint: true,
+        identityVerified: false,
       });
     }
     results.sort((left, right) => (left.id ?? "").localeCompare(right.id ?? ""));

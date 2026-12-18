@@ -3,11 +3,15 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type {
+  BroadcastBeaconDiscovery,
+  DiscoverOptions,
   DiscoveredPeer,
+  DiscoveryReport,
   LinkCancelEvent,
   LinkDevice,
   LinkListenHandle,
   LinkNodeOptions,
+  LinkPairingInvite,
   LinkStatus,
   LinkTextEvent,
   LinkTransferEvent,
@@ -76,6 +80,7 @@ class FakeLinkNode extends EventEmitter implements LinkNodeLike {
     adbError: null,
   };
   discoveredPeers: DiscoveredPeer[] = [];
+  discoveryReport: DiscoveryReport = { peers: [], sources: [], diagnostics: [], generatedAt: 1 };
   pairResult: PairedPeerRecord = pairedPeer();
   pullResult: PullResult = { peerId: "phone-1", texts: [], transfers: [] };
   sentText: TextMessage = { type: "text", id: "text-1", body: "", sentAt: 1 };
@@ -109,15 +114,28 @@ class FakeLinkNode extends EventEmitter implements LinkNodeLike {
     this.statusValue = { ...this.statusValue, device: options.device };
   }
 
-  beginPairing(options?: { ttlMs?: number; maxAttempts?: number; codeLength?: number }) {
+  beginPairing(options?: {
+    ttlMs?: number;
+    maxAttempts?: number;
+    codeLength?: number;
+    qr?: boolean | { host?: string; port?: number };
+    secret?: string;
+  }): LinkPairingInvite {
     this.calls.push({ method: "beginPairing", args: [options] });
     const code = options?.codeLength ? "1".repeat(options.codeLength) : this.pairingCode.code;
+    const secret = options?.secret ?? (options?.qr ? "pairing-secret-for-tests-1234567890" : undefined);
     return {
       code,
       expiresAt: this.pairingCode.expiresAt,
       maxAttempts: this.pairingCode.maxAttempts,
       fingerprint: this.fingerprint,
-    } satisfies PairingCode & { fingerprint: string };
+      ...(secret === undefined ? {} : { secret }),
+      ...(options?.qr
+        ? {
+            qr: `clopsie://pair/v1?host=192.168.1.5&port=47923&fp=${this.fingerprint}&secret=${secret}`,
+          }
+        : {}),
+    } satisfies LinkPairingInvite;
   }
 
   async listen(options?: { host?: string; port?: number; mdns?: boolean }): Promise<LinkListenHandle> {
@@ -132,9 +150,14 @@ class FakeLinkNode extends EventEmitter implements LinkNodeLike {
     return handle;
   }
 
-  async discover(options?: unknown): Promise<DiscoveredPeer[]> {
+  async discover(options?: DiscoverOptions): Promise<DiscoveredPeer[]> {
     this.calls.push({ method: "discover", args: [options] });
     return this.discoveredPeers;
+  }
+
+  async explainDiscovery(options?: DiscoverOptions): Promise<DiscoveryReport> {
+    this.calls.push({ method: "explainDiscovery", args: [options] });
+    return this.discoveryReport;
   }
 
   async pairWithPeer(options: PairWithPeerOptions): Promise<PairedPeerRecord> {
@@ -752,5 +775,205 @@ describe("link send, pull, and text", () => {
     ]);
     expect(harness.output()).toContain("Sent text to phone-1: hello world");
     expect(hasMethodCall(harness.node, "close")).toBe(true);
+  });
+});
+
+describe("link discovery diagnostics and SPAKE2 CLI flags", () => {
+  it("status reports discovery sources alongside chosen transport and reason", async () => {
+    const harness = createHarness((node) => {
+      node.statusValue = {
+        ...node.statusValue,
+        chosenTransport: "lan",
+        reason: "lan best latency",
+        discoverySources: [
+          { source: "mdns", ok: true, count: 2, durationMs: 5 },
+          { source: "subnet-sweep", ok: false, count: 0, durationMs: 7, error: "range" },
+        ],
+      };
+    });
+    expect(await runLinkCommand(linkCommand(["link", "status", "--state-dir", stateDir]), harness.context)).toBe(0);
+    expect(harness.output()).toContain("Discovery sources: mdns=2, subnet-sweep=error(range)");
+    expect(harness.output()).toContain("Chosen transport: lan (lan best latency)");
+
+    const jsonHarness = createHarness((node) => {
+      node.statusValue = {
+        ...node.statusValue,
+        discoverySources: [{ source: "broadcast", ok: true, count: 1, durationMs: 2 }],
+      };
+    });
+    expect(
+      await runLinkCommand(linkCommand(["link", "status", "--json", "--state-dir", stateDir]), jsonHarness.context),
+    ).toBe(0);
+    const json = JSON.parse(jsonHarness.output()) as { discoverySources: { source: string }[] };
+    expect(json.discoverySources[0].source).toBe("broadcast");
+  });
+
+  it("devices --explain prints source labels, diagnostics, and JSON report", async () => {
+    const peer: DiscoveredPeer = {
+      transport: "lan",
+      id: "phone-1",
+      name: "Pixel 9",
+      host: "192.168.1.5",
+      port: 47923,
+      latencyMs: 12,
+      lastSeenAt: 10,
+      source: "mdns",
+      sources: ["mdns", "subnet-sweep"],
+      hint: true,
+    };
+    const report: DiscoveryReport = {
+      peers: [peer],
+      sources: [
+        { source: "mdns", ok: true, count: 1, durationMs: 5 },
+        { source: "subnet-sweep", ok: true, count: 1, durationMs: 20 },
+      ],
+      diagnostics: [
+        {
+          code: "mdns_multicast_blocked",
+          severity: "warning",
+          message: "mDNS multicast appears blocked",
+          hint: "use --manual",
+        },
+      ],
+      generatedAt: 123,
+    };
+    const textHarness = createHarness((node) => {
+      node.discoveryReport = report;
+    });
+    expect(
+      await runLinkCommand(
+        linkCommand(["link", "devices", "--explain", "--state-dir", stateDir]),
+        textHarness.context,
+      ),
+    ).toBe(0);
+    expect(textHarness.node.calls.find((call) => call.method === "explainDiscovery")).toBeDefined();
+    const output = textHarness.output();
+    expect(output).toContain("source=mdns+subnet-sweep");
+    expect(output).toContain("Discovery sources: mdns=1, subnet-sweep=1");
+    expect(output).toContain("mdns_multicast_blocked");
+    expect(output).toContain("use --manual");
+
+    const jsonHarness = createHarness((node) => {
+      node.discoveryReport = report;
+    });
+    expect(
+      await runLinkCommand(
+        linkCommand(["link", "devices", "--explain", "--json", "--state-dir", stateDir]),
+        jsonHarness.context,
+      ),
+    ).toBe(0);
+    const parsed = JSON.parse(jsonHarness.output()) as DiscoveryReport;
+    expect(parsed.peers).toHaveLength(1);
+    expect(parsed.sources).toHaveLength(2);
+    expect(parsed.diagnostics[0].code).toBe("mdns_multicast_blocked");
+  });
+
+  it("pair host --qr --sas exposes QR payload and waits for SPAKE2 pairing", async () => {
+    const paired = pairedPeer();
+    const harness = createHarness((node) => {
+      node.onListen = (current) => {
+        current.emit("pairingSas", { sas: "123456" });
+        current.emit("paired", paired);
+      };
+    });
+    const command = linkCommand([
+      "link",
+      "pair",
+      "--qr",
+      "--sas",
+      "--timeout-ms",
+      "1000",
+      "--state-dir",
+      stateDir,
+    ]);
+    expect(await runLinkCommand(command, harness.context)).toBe(0);
+    expect(harness.node.calls.find((call) => call.method === "beginPairing")?.args[0]).toEqual({ qr: true });
+    expect(harness.output()).toContain("Pairing QR: clopsie://pair/v1");
+    expect(harness.output()).toContain("SAS: 123456");
+    expect(hasMethodCall(harness.node, "close")).toBe(true);
+
+    const customPortHarness = createHarness((node) => {
+      node.onListen = (current) => current.emit("paired", paired);
+    });
+    expect(
+      await runLinkCommand(
+        linkCommand(["link", "pair", "--port", "48000", "--qr", "--state-dir", stateDir]),
+        customPortHarness.context,
+      ),
+    ).toBe(0);
+    expect(customPortHarness.node.calls.find((call) => call.method === "beginPairing")?.args[0]).toEqual({
+      qr: { port: 48000 },
+    });
+  });
+
+  it("pair client accepts --qr payload, --manual, --tailscale, and --sas", async () => {
+    const qrHarness = createHarness();
+    const qrPayload =
+      `clopsie://pair/v1?host=192.168.1.5&port=47923&fp=${fingerprintA}&secret=` +
+      "pairing-secret-for-tests-1234567890";
+    expect(
+      await runLinkCommand(
+        linkCommand(["link", "pair", "--qr", qrPayload, "--state-dir", stateDir]),
+        qrHarness.context,
+      ),
+    ).toBe(0);
+    expect(qrHarness.node.calls.find((call) => call.method === "pairWithPeer")?.args[0]).toMatchObject({
+      qr: qrPayload,
+    });
+
+    const manualHarness = createHarness();
+    expect(
+      await runLinkCommand(
+        linkCommand([
+          "link",
+          "pair",
+          "--manual",
+          "192.168.1.9:47924",
+          "--code",
+          "123456",
+          "--transport",
+          "lan",
+          "--state-dir",
+          stateDir,
+        ]),
+        manualHarness.context,
+      ),
+    ).toBe(0);
+    expect(manualHarness.node.calls.find((call) => call.method === "pairWithPeer")?.args[0]).toMatchObject({
+      code: "123456",
+      host: "192.168.1.9",
+      port: 47924,
+      transport: "lan",
+    });
+
+    const tailscaleHarness = createHarness((node) => {
+      const original = node.pairWithPeer.bind(node);
+      node.pairWithPeer = async (options) => {
+        options.onSas?.("654321");
+        return original(options);
+      };
+    });
+    expect(
+      await runLinkCommand(
+        linkCommand([
+          "link",
+          "pair",
+          "--tailscale",
+          "pixel.tailnet.ts.net",
+          "--code",
+          "123456",
+          "--sas",
+          "--state-dir",
+          stateDir,
+        ]),
+        tailscaleHarness.context,
+      ),
+    ).toBe(0);
+    expect(tailscaleHarness.node.calls.find((call) => call.method === "pairWithPeer")?.args[0]).toMatchObject({
+      code: "123456",
+      tailscale: "pixel.tailnet.ts.net",
+      port: 47923,
+    });
+    expect(tailscaleHarness.output()).toContain("SAS: 654321");
   });
 });
