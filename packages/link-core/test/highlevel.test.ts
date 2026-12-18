@@ -314,11 +314,13 @@ describe("LinkNode pairing and transfer API", () => {
       includeAdb: false,
       manual: [{ host: "127.0.0.1", port: listen.port, name: "Manual Host" }],
     });
-    expect(peers.map((peer) => peer.transport)).toEqual(["lan", "lan"]);
+    expect(peers).toHaveLength(1);
+    expect(peers.map((peer) => peer.transport)).toEqual(["lan"]);
     expect(peers[0].id).toBe(phoneDevice.id);
-    expect(peers[1].manual).toBe(true);
-    expect(peers[1].host).toBe("127.0.0.1");
-    expect(peers[1].port).toBe(listen.port);
+    expect(peers[0].manual).toBe(true);
+    expect(peers[0].sources).toEqual(["mdns", "manual"]);
+    expect(peers[0].host).toBe("127.0.0.1");
+    expect(peers[0].port).toBe(listen.port);
     await listen.close();
   });
 });

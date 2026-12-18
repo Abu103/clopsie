@@ -58,13 +58,16 @@ export function parseIpv4Cidr(cidr: string, maxHosts = LINK_SWEEP_MAX_HOSTS): Pa
     if (usable > maxHosts) {
       throw new LinkError(
         "sweep_range_too_large",
-        `subnet ${cidr} has ${usable} hosts; limit is ${maxHosts} (use a smaller CIDR)`,
+        `subnet ${cidr} range is too large: ${usable} hosts exceeds limit ${maxHosts} (use a smaller CIDR)`,
       );
     }
     for (let value = networkInt + 1; value < broadcastInt; value += 1) hosts.push(intToIpv4(value));
   }
   if (hosts.length > maxHosts) {
-    throw new LinkError("sweep_range_too_large", `subnet ${cidr} has ${hosts.length} hosts; limit is ${maxHosts}`);
+    throw new LinkError(
+      "sweep_range_too_large",
+      `subnet ${cidr} range is too large: ${hosts.length} hosts exceeds limit ${maxHosts}`,
+    );
   }
   return { cidr: `${network}/${prefix}`, network, prefix, hosts };
 }

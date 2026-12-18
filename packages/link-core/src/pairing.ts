@@ -77,23 +77,21 @@ function parsePeerRecord(value: unknown): PairedPeerRecord | null {
     const seen = new Set<string>();
     for (const entry of value.endpoints.slice(0, 32)) {
       if (!isRecord(entry)) continue;
-      if (entry.transport !== "lan" && entry.transport !== "adb") continue;
-      if (typeof entry.host !== "string" || entry.host.trim().length === 0) continue;
-      if (
-        typeof entry.port !== "number" ||
-        !Number.isInteger(entry.port) ||
-        entry.port < 1 ||
-        entry.port > 65535
-      ) {
+      const transport = entry.transport;
+      if (transport !== "lan" && transport !== "adb") continue;
+      const host = entry.host;
+      if (typeof host !== "string" || host.trim().length === 0) continue;
+      const port = entry.port;
+      if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535) {
         continue;
       }
-      const key = `${entry.transport}\u0000${entry.host}\u0000${entry.port}`;
+      const key = `${transport}\u0000${host}\u0000${port}`;
       if (seen.has(key)) continue;
       seen.add(key);
       const endpoint: PairedPeerEndpoint = {
-        transport: entry.transport,
-        host: entry.host,
-        port: entry.port,
+        transport,
+        host,
+        port,
       };
       if (typeof entry.source === "string" && entry.source.length > 0) endpoint.source = entry.source;
       if (typeof entry.lastSeenAt === "number" && Number.isFinite(entry.lastSeenAt)) endpoint.lastSeenAt = entry.lastSeenAt;

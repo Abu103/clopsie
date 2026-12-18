@@ -80,9 +80,6 @@ function normalizePayload(raw: Record<string, unknown>): PairingQrPayload {
   const fingerprint = normalizeFingerprint(fingerprintRaw);
   const secret = validateSecret(raw.secret);
   const transportRaw = raw.transport;
-  if (transportRaw !== undefined && transportRaw !== "lan" && transportRaw !== "adb") {
-    throw new LinkError("invalid_qr", "pairing QR transport must be lan or adb");
-  }
   const payload: PairingQrPayload = {
     version: 1,
     host,
@@ -90,7 +87,11 @@ function normalizePayload(raw: Record<string, unknown>): PairingQrPayload {
     fingerprint,
     secret,
   };
-  if (transportRaw !== undefined) payload.transport = transportRaw;
+  if (transportRaw === "lan" || transportRaw === "adb") {
+    payload.transport = transportRaw;
+  } else if (transportRaw !== undefined) {
+    throw new LinkError("invalid_qr", "pairing QR transport must be lan or adb");
+  }
   if (typeof raw.id === "string" && raw.id.trim().length > 0) payload.id = raw.id.trim();
   if (typeof raw.name === "string" && raw.name.trim().length > 0) payload.name = raw.name.trim();
   return payload;

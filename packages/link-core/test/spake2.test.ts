@@ -194,7 +194,7 @@ describe("pairing QR payloads", () => {
     ).toThrow();
     expect(() => parsePairingQr("https://pair/v1?host=h")).toThrow();
     expect(() =>
-      parsePairingQr(encodePairingQr({ host: "h", port: 47923, fingerprint, secret }).replace(/fp=[0-9a-f]{4}/, "fp=0000")),
+      parsePairingQr(encodePairingQr({ host: "h", port: 47923, fingerprint, secret }).replace(/fp=[0-9a-f]+/, "fp=00")),
     ).toThrow();
     expect(() => parsePairingQr("clopsie://pair/v1?host=h&port=47923&fp=zz&secret=" + secret)).toThrow();
     expect(() =>

@@ -84,12 +84,24 @@ function pointHex(point: P256Point): string {
   return Buffer.from(point.toBytes(false)).toString("hex");
 }
 
+function decodeFixedPoint(hex: string, label: string): P256Point {
+  try {
+    const point = Point.fromBytes(hexToBytes(hex));
+    point.assertValidity();
+    if (point.is0()) throw invalidMessage(`${label} must not be the point at infinity`);
+    return point;
+  } catch (error) {
+    if (error instanceof PairingError) throw error;
+    throw invalidMessage(`${label} is not a valid P-256 point`);
+  }
+}
+
 function mPoint(): P256Point {
-  return decodePoint(hexToBytes(SPAKE2_M_HEX), "SPAKE2 M");
+  return decodeFixedPoint(SPAKE2_M_HEX, "SPAKE2 M");
 }
 
 function nPoint(): P256Point {
-  return decodePoint(hexToBytes(SPAKE2_N_HEX), "SPAKE2 N");
+  return decodeFixedPoint(SPAKE2_N_HEX, "SPAKE2 N");
 }
 
 let cachedM: P256Point | null = null;
