@@ -81,9 +81,9 @@ jobs:
         with:
           gradle-version: "9.8.2"
 
-      - name: Run Android checks and assemble debug APK
+      - name: Run Android checks and assemble debug and benchmark APKs
         working-directory: android
-        run: gradle --no-daemon --stacktrace :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+        run: gradle --no-daemon --stacktrace :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleBenchmarkRelease :benchmark:assembleBenchmarkRelease
 
       - name: Collect APK and checksum
         shell: bash
@@ -91,8 +91,10 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           cp android/app/build/outputs/apk/debug/app-debug.apk dist/clopsie-android-debug.apk
+          cp android/app/build/outputs/apk/benchmarkRelease/app-benchmarkRelease.apk dist/clopsie-android-benchmark.apk
           cd dist
           sha256sum clopsie-android-debug.apk > clopsie-android-debug.apk.sha256
+          sha256sum clopsie-android-benchmark.apk > clopsie-android-benchmark.apk.sha256
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

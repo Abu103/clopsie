@@ -1,8 +1,14 @@
 package org.clopsie.app.ai
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import androidx.compose.runtime.Immutable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.security.KeyStore
 import java.security.SecureRandom
 import java.util.Base64
@@ -45,19 +51,39 @@ object AesGcm {
     }
 }
 
+@Immutable
+data class ApiKeyState(
+    val present: Boolean,
+    val storageMode: KeyStorageMode,
+)
+
 /**
  * Stores provider API keys encrypted with Android Keystore AES-GCM.
  *
  * If Keystore is unavailable (or fails), keys stay in memory for this process
  * only. Plaintext keys are never written to disk.
+ *
+ * All operations do disk, SharedPreferences, or Keystore work and must be called
+ * on Dispatchers.IO. Cached presence/storage state is exposed through [states].
  */
 class ApiKeyStore(context: Context) {
     private val appContext = context.applicationContext
-    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    // SharedPreferences creation performs a disk read, so create it on IO only.
+    private val prefs: SharedPreferences by lazy {
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
     private val memoryKeys = ConcurrentHashMap<String, String>()
     private var cachedKey: SecretKey? = null
     private var keystoreChecked = false
     private var keystoreFailed = false
+
+    private val _states = MutableStateFlow<Map<String, ApiKeyState>>(emptyMap())
+    val states: StateFlow<Map<String, ApiKeyState>> = _states.asStateFlow()
+
+    private fun publish(keyId: String, present: Boolean, mode: KeyStorageMode) {
+        _states.update { it + (keyId to ApiKeyState(present, mode)) }
+    }
 
     @Synchronized
     fun storageMode(): KeyStorageMode {
@@ -76,6 +102,7 @@ class ApiKeyStore(context: Context) {
                 val encrypted = encryptWithKeystore(key, apiKey)
                 prefs.edit().putString(PREFIX + keyId, encrypted).apply()
                 memoryKeys.remove(keyId)
+                publish(keyId, true, KeyStorageMode.KEYSTORE)
                 return KeyStorageMode.KEYSTORE
             } catch (_: Throwable) {
                 keystoreFailed = true
@@ -84,6 +111,7 @@ class ApiKeyStore(context: Context) {
         }
         memoryKeys[keyId] = apiKey
         prefs.edit().remove(PREFIX + keyId).apply()
+        publish(keyId, true, KeyStorageMode.MEMORY)
         return KeyStorageMode.MEMORY
     }
 
@@ -100,12 +128,17 @@ class ApiKeyStore(context: Context) {
     }
 
     @Synchronized
-    fun hasKey(keyId: String): Boolean = load(keyId) != null
+    fun hasKey(keyId: String): Boolean {
+        val present = load(keyId) != null
+        publish(keyId, present, storageMode())
+        return present
+    }
 
     @Synchronized
     fun clear(keyId: String) {
         memoryKeys.remove(keyId)
         prefs.edit().remove(PREFIX + keyId).apply()
+        publish(keyId, false, storageMode())
     }
 
     @Synchronized

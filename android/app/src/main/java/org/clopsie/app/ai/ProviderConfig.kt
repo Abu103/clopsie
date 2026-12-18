@@ -1,5 +1,6 @@
 package org.clopsie.app.ai
 
+import androidx.compose.runtime.Immutable
 import org.clopsie.app.core.Json
 import org.clopsie.app.core.JsonValue
 import org.clopsie.app.core.arr
@@ -38,11 +39,13 @@ enum class AiProtocol(
     }
 }
 
+@Immutable
 data class HeaderEntry(
     val name: String,
     val value: String,
 )
 
+@Immutable
 data class ProviderConfig(
     val providerId: String = "",
     val providerName: String = "",

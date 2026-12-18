@@ -1,9 +1,15 @@
 package org.clopsie.app.settings
 
 import android.content.Context
+import android.content.SharedPreferences
+import androidx.compose.runtime.Immutable
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import org.clopsie.app.privilege.RecordingBackendPreference
 import org.clopsie.app.recording.RecordingProfile
 
@@ -17,6 +23,7 @@ enum class ThemeMode(val id: String, val label: String) {
     }
 }
 
+@Immutable
 data class AppSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val dynamicColor: Boolean = true,
@@ -26,9 +33,42 @@ data class AppSettings(
 )
 
 class SettingsStore(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val _settings = MutableStateFlow(read())
+    private val appContext = context.applicationContext
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val persistDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val lock = Any()
+    private var loaded = false
+    private val pendingTransforms = ArrayList<(AppSettings) -> AppSettings>()
+
+    // SharedPreferences creation performs a disk read, so it only happens on IO.
+    private val prefs: SharedPreferences by lazy {
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
+    private val _settings = MutableStateFlow(AppSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
+
+    init {
+        scope.launch {
+            val stored = try {
+                read()
+            } catch (_: Exception) {
+                AppSettings()
+            }
+            var mergedToPersist: AppSettings? = null
+            synchronized(lock) {
+                var merged = stored
+                for (transform in pendingTransforms) {
+                    merged = transform(merged)
+                }
+                if (pendingTransforms.isNotEmpty()) mergedToPersist = merged
+                pendingTransforms.clear()
+                loaded = true
+                _settings.value = merged
+            }
+            mergedToPersist?.let { persistOnIo(it) }
+        }
+    }
 
     fun setThemeMode(mode: ThemeMode) = mutate { it.copy(themeMode = mode) }
     fun setDynamicColor(enabled: Boolean) = mutate { it.copy(dynamicColor = enabled) }
@@ -38,15 +78,46 @@ class SettingsStore(context: Context) {
         mutate { it.copy(recordingBackend = preference) }
 
     private fun mutate(transform: (AppSettings) -> AppSettings) {
-        val next = transform(_settings.value)
+        var persistNow: AppSettings? = null
+        synchronized(lock) {
+            _settings.value = transform(_settings.value)
+            if (loaded) {
+                persistNow = _settings.value
+            } else {
+                // Apply over the stored settings once the IO load finishes so untouched
+                // fields are never overwritten with defaults.
+                pendingTransforms.add(transform)
+            }
+        }
+        persistNow?.let { next ->
+            scope.launch(persistDispatcher) {
+                try {
+                    persist(next)
+                } catch (_: Exception) {
+                    // Keep the in-memory setting usable.
+                }
+            }
+        }
+    }
+
+    private fun persistOnIo(settings: AppSettings) {
+        scope.launch(persistDispatcher) {
+            try {
+                persist(settings)
+            } catch (_: Exception) {
+                // Keep the in-memory setting usable.
+            }
+        }
+    }
+
+    private fun persist(settings: AppSettings) {
         prefs.edit()
-            .putString(KEY_THEME, next.themeMode.id)
-            .putBoolean(KEY_DYNAMIC, next.dynamicColor)
-            .putBoolean(KEY_REDUCED, next.reducedMotion)
-            .putString(KEY_PROFILE, next.defaultProfile.id)
-            .putString(KEY_BACKEND, next.recordingBackend.id)
+            .putString(KEY_THEME, settings.themeMode.id)
+            .putBoolean(KEY_DYNAMIC, settings.dynamicColor)
+            .putBoolean(KEY_REDUCED, settings.reducedMotion)
+            .putString(KEY_PROFILE, settings.defaultProfile.id)
+            .putString(KEY_BACKEND, settings.recordingBackend.id)
             .apply()
-        _settings.value = next
     }
 
     private fun read(): AppSettings = AppSettings(

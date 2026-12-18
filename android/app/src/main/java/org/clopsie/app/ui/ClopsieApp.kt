@@ -1,4 +1,7 @@
-@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@file:OptIn(
+    androidx.compose.material3.ExperimentalMaterial3Api::class,
+    androidx.compose.ui.ExperimentalComposeUiApi::class,
+)
 
 package org.clopsie.app.ui
 
@@ -22,19 +25,24 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.unit.dp
 import org.clopsie.app.AppGraph
 
@@ -49,12 +57,14 @@ enum class ClopsieTab(val label: String) {
 @Composable
 fun ClopsieApp(graph: AppGraph) {
     var selectedIndex by rememberSaveable { mutableStateOf(0) }
-    val selected = ClopsieTab.entries[selectedIndex]
+    val selected by remember { derivedStateOf { ClopsieTab.entries[selectedIndex] } }
+    val saveableStateHolder = rememberSaveableStateHolder()
 
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background),
+            .background(MaterialTheme.colorScheme.background)
+            .semantics { testTagsAsResourceId = true },
     ) {
         val wide = maxWidth >= 600.dp
         Scaffold(
@@ -71,6 +81,7 @@ fun ClopsieApp(graph: AppGraph) {
                                 icon = { TabIcon(tab, selected = isSelected) },
                                 label = { Text(tab.label) },
                                 alwaysShowLabel = true,
+                                modifier = Modifier.testTag("tab_${tab.name.lowercase()}"),
                             )
                         }
                     }
@@ -104,17 +115,22 @@ fun ClopsieApp(graph: AppGraph) {
                                 icon = { TabIcon(tab, selected = isSelected) },
                                 label = { Text(tab.label) },
                                 alwaysShowLabel = true,
+                                modifier = Modifier.testTag("tab_${tab.name.lowercase()}"),
                             )
                         }
                     }
                 }
                 Box(modifier = Modifier.weight(1f).fillMaxSize()) {
-                    when (selected) {
-                        ClopsieTab.RECORD -> RecordScreen(graph)
-                        ClopsieTab.LIBRARY -> LibraryScreen(graph)
-                        ClopsieTab.PROVIDERS -> ProvidersScreen(graph)
-                        ClopsieTab.LINK -> LinkScreen(graph)
-                        ClopsieTab.SETTINGS -> SettingsScreen(graph)
+                    // Keep each tab's saveable state (forms, search, lazy-list scroll)
+                    // while only the selected screen stays composed.
+                    saveableStateHolder.SaveableStateProvider(selected.name) {
+                        when (selected) {
+                            ClopsieTab.RECORD -> RecordScreen(graph)
+                            ClopsieTab.LIBRARY -> LibraryScreen(graph)
+                            ClopsieTab.PROVIDERS -> ProvidersScreen(graph)
+                            ClopsieTab.LINK -> LinkScreen(graph)
+                            ClopsieTab.SETTINGS -> SettingsScreen(graph)
+                        }
                     }
                 }
             }

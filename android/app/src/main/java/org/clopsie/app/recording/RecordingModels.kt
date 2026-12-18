@@ -1,11 +1,13 @@
 package org.clopsie.app.recording
 
+import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.clopsie.app.privilege.EffectiveBackend
 
 /** Configuration chosen on the Record screen for one take. */
+@Immutable
 data class RecordingConfig(
     val profile: RecordingProfile,
     val microphone: Boolean,
@@ -13,6 +15,7 @@ data class RecordingConfig(
 )
 
 /** A finished recording in the local library index. */
+@Immutable
 data class RecordingEntry(
     val id: String,
     val displayName: String,

@@ -1,6 +1,7 @@
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.baselineprofile)
 }
 
 android {
@@ -22,7 +23,8 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -44,10 +46,21 @@ android {
     }
 }
 
+// Generated baseline profiles are produced on a connected API 33+ device (or a managed device):
+//   gradle :app:generateBaselineProfile -Pandroidx.baselineprofile.forceonlyconnecteddevices=true
+// The androidx.baselineprofile plugin creates the release-like `benchmarkRelease` (R8, profileable,
+// debug-signed) and `nonMinifiedRelease` (profile collection) variants alongside `release`.
+baselineProfile {
+    automaticGenerationDuringBuild = false
+    mergeIntoMain = true
+    saveInSrc = true
+}
+
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime.compose)
+    implementation(libs.androidx.profileinstaller)
 
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
@@ -63,4 +76,6 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.tooling)
 
     testImplementation(libs.junit)
+
+    add("baselineProfile", project(":benchmark"))
 }

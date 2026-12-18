@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -31,12 +32,14 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -48,42 +51,77 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.clopsie.app.AppGraph
 import org.clopsie.app.core.Formats
+import org.clopsie.app.link.DiscoveredPeer
 import org.clopsie.app.link.LinkPreference
 import org.clopsie.app.link.LinkProtocol
+import org.clopsie.app.link.LinkRuntime
 import org.clopsie.app.link.LinkService
+import org.clopsie.app.link.LinkTextItem
 import org.clopsie.app.link.LinkTransferItem
+import org.clopsie.app.link.PairedPeer
 import java.io.File
+
+/** Saveable pairing form; kept in a holder so typing only recomposes the pair card. */
+@Stable
+private class PairingFormState(
+    host: String = "",
+    portText: String = LinkProtocol.DEFAULT_PORT.toString(),
+    code: String = "",
+    expectedFp: String = "",
+) {
+    var host by mutableStateOf(host)
+    var portText by mutableStateOf(portText)
+    var code by mutableStateOf(code)
+    var expectedFp by mutableStateOf(expectedFp)
+
+    fun applyPeer(peer: DiscoveredPeer) {
+        host = peer.host
+        portText = peer.port.toString()
+        expectedFp = peer.fingerprint
+    }
+
+    fun clearAfterPair() {
+        host = ""
+        code = ""
+        expectedFp = ""
+    }
+
+    companion object {
+        val Saver = listSaver<PairingFormState, String>(
+            save = { listOf(it.host, it.portText, it.code, it.expectedFp) },
+            restore = { values -> PairingFormState(values[0], values[1], values[2], values[3]) },
+        )
+    }
+}
 
 @Composable
 fun LinkScreen(graph: AppGraph) {
     val context = LocalContext.current
     val link = graph.link
-    val state by link.state.collectAsStateWithLifecycle()
-    val recordings by graph.recordingStore.recordings.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
 
-    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    val snapshot = link.state.collectAsStateWithLifecycle()
+    val pairedPeers by remember(snapshot) { derivedStateOf { snapshot.value.pairedPeers } }
+    val discoveredPeers by remember(snapshot) { derivedStateOf { snapshot.value.discoveredPeers } }
+    val messages by remember(snapshot) { derivedStateOf { snapshot.value.messages } }
+
     var busyAction by remember { mutableStateOf<String?>(null) }
     var fileBusy by remember { mutableStateOf(false) }
-    var localMessage by remember { mutableStateOf<String?>(null) }
-    var localError by remember { mutableStateOf<String?>(null) }
+    var localMessage by rememberSaveable { mutableStateOf<String?>(null) }
+    var localError by rememberSaveable { mutableStateOf<String?>(null) }
 
     var preferenceId by rememberSaveable { mutableStateOf(LinkPreference.AUTO.id) }
     val preference = LinkPreference.fromId(preferenceId)
     var selectedPeerId by rememberSaveable { mutableStateOf<String?>(null) }
-    val selectedPeer = state.pairedPeers.firstOrNull { it.id == selectedPeerId } ?: state.pairedPeers.firstOrNull()
-
-    var host by rememberSaveable { mutableStateOf("") }
-    var portText by rememberSaveable { mutableStateOf(LinkProtocol.DEFAULT_PORT.toString()) }
-    var code by rememberSaveable { mutableStateOf("") }
-    var expectedFp by rememberSaveable { mutableStateOf("") }
-    var messageBody by remember { mutableStateOf("") }
+    val selectedPeer = pairedPeers.firstOrNull { it.id == selectedPeerId } ?: pairedPeers.firstOrNull()
+    val pairingForm = rememberSaveable(saver = PairingFormState.Saver) { PairingFormState() }
 
     val busy = busyAction != null || fileBusy
 
@@ -94,6 +132,8 @@ fun LinkScreen(graph: AppGraph) {
         scope.launch {
             try {
                 work()
+            } catch (error: CancellationException) {
+                throw error
             } catch (error: Exception) {
                 localError = error.message ?: error.javaClass.simpleName
                 localMessage = null
@@ -103,22 +143,24 @@ fun LinkScreen(graph: AppGraph) {
         }
     }
 
-    fun fail(text: String) {
+    val fail: (String) -> Unit = { text ->
         localError = text
         localMessage = null
     }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        val peer = selectedPeer
+        val currentPeers = link.state.value.pairedPeers
+        val peer = currentPeers.firstOrNull { it.id == selectedPeerId } ?: currentPeers.firstOrNull()
         if (uri == null || peer == null) return@rememberLauncherForActivityResult
         val activePreference = preference
         fileBusy = true
         localError = null
         localMessage = null
         scope.launch {
-            val tempFile = File(File(context.cacheDir, "link-outbox").apply { mkdirs() }, "out-${System.currentTimeMillis()}")
+            val tempFile = File(File(context.cacheDir, "link-outbox"), "out-${java.util.UUID.randomUUID()}")
             try {
                 val (fileName, result) = withContext(Dispatchers.IO) {
+                    tempFile.parentFile?.mkdirs()
                     val resolver = context.contentResolver
                     val name = queryDisplayName(resolver, uri) ?: "shared-file.bin"
                     try {
@@ -133,6 +175,8 @@ fun LinkScreen(graph: AppGraph) {
                     }
                 }
                 localMessage = "Sent $fileName via ${result.transport.id} · ${result.reason}"
+            } catch (error: CancellationException) {
+                throw error
             } catch (error: Exception) {
                 localError = error.message ?: error.javaClass.simpleName
             } finally {
@@ -141,419 +185,532 @@ fun LinkScreen(graph: AppGraph) {
         }
     }
 
-    LaunchedEffect(state.pairingCode) {
-        if (state.pairingCode != null) {
-            while (true) {
-                nowMs = System.currentTimeMillis()
-                delay(1_000)
+    ScreenList(verticalSpacing = 12.dp) {
+        item { LinkHeader(link) }
+        item {
+            ScreenTitle(
+                title = "Link",
+                subtitle = "Phone and PC, one framed protocol over ADB loopback or pinned TLS 1.3 on your LAN.",
+            )
+        }
+        item { LinkFeedback(link, localMessage, localError) }
+
+        item {
+            NearbyServiceCard(
+                link = link,
+                context = context,
+                onMessage = { localMessage = it; localError = null },
+                onError = { localError = it; localMessage = null },
+            )
+        }
+
+        item {
+            PairingCard(
+                link = link,
+                scope = scope,
+                onClearError = { localError = null },
+            )
+        }
+
+        item {
+            SectionCard(
+                title = "Nearby mDNS peers",
+                subtitle = "Discovered on the local network while the Link service is on. Nothing is sent until you pair.",
+            ) {
+                if (discoveredPeers.isEmpty()) {
+                    Text(
+                        text = "No Clopsie peers discovered yet. Use ADB or enter host:port manually if mDNS is blocked.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
-        } else {
-            nowMs = System.currentTimeMillis()
+        }
+        items(discoveredPeers, key = { "discovered-${it.serviceName}" }) { peer ->
+            DiscoveredPeerCard(
+                peer = peer,
+                onUse = {
+                    pairingForm.applyPeer(peer)
+                    localMessage = "Filled pairing fields for ${peer.name}. Enter the code shown on the other device."
+                    localError = null
+                },
+            )
+        }
+
+        item {
+            PairManualCard(
+                form = pairingForm,
+                busy = busy,
+                busyAction = busyAction,
+                onPair = { host, port, code, expectedFp ->
+                    launchAction("pair") {
+                        val peer = withContext(Dispatchers.IO) {
+                            link.pairPeer(host, port, code, expectedFp.takeIf { it.isNotBlank() })
+                        }
+                        pairingForm.clearAfterPair()
+                        selectedPeerId = peer.id
+                        localMessage = "Paired with ${peer.name}. Certificate pin saved."
+                    }
+                },
+                onInvalid = fail,
+            )
+        }
+
+        item {
+            SectionCard(
+                title = "Paired peers",
+                subtitle = "Fingerprints are pinned. Revoking removes the peer and closes its live sessions.",
+            ) {
+                if (pairedPeers.isEmpty()) {
+                    Text(
+                        text = "No paired devices yet.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+        items(pairedPeers, key = { "peer-${it.id}" }) { peer ->
+            val selected = selectedPeer?.id == peer.id
+            PairedPeerCard(
+                peer = peer,
+                selected = selected,
+                busy = busy,
+                busyAction = busyAction,
+                onSelect = { selectedPeerId = peer.id },
+                onMeasure = {
+                    launchAction("measure-${peer.id}") {
+                        withContext(Dispatchers.IO) { link.measurePeer(peer.id) }
+                        localMessage = "Measured transports for ${peer.name}."
+                    }
+                },
+                onRemove = {
+                    launchAction("forget-${peer.id}") {
+                        withContext(Dispatchers.IO) { link.forgetPeer(peer.id) }
+                        if (selectedPeerId == peer.id) selectedPeerId = null
+                        localMessage = "Removed ${peer.name}."
+                        localError = null
+                    }
+                },
+            )
+        }
+        if (selectedPeer != null) {
+            item { MeasurementsSection(link = link, peer = selectedPeer) }
+        }
+
+        item {
+            SendSection(
+                link = link,
+                graph = graph,
+                selectedPeer = selectedPeer,
+                preference = preference,
+                onPreferenceChange = { preferenceId = it.id },
+                busy = busy,
+                busyAction = busyAction,
+                fileBusy = fileBusy,
+                onLaunchFilePicker = { filePicker.launch(arrayOf("*/*")) },
+                launchAction = ::launchAction,
+                onFail = fail,
+                onMessage = { localMessage = it; localError = null },
+            )
+        }
+
+        item { TransfersSection(link) }
+
+        item {
+            SectionCard(
+                title = "Messages",
+                subtitle = "Short text exchanged with paired devices.",
+            ) {
+                if (messages.isEmpty()) {
+                    Text(
+                        text = "No messages yet.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+        items(messages.take(20), key = { "message-${it.id}" }) { message ->
+            MessageCard(message)
         }
     }
+}
 
-    val displayInfo = localMessage ?: state.lastOperation
-    val displayError = localError ?: state.lastOperationError
+@Composable
+private fun LinkHeader(link: LinkRuntime) {
+    val snapshot = link.state.collectAsStateWithLifecycle()
+    val serviceActive by remember(snapshot) { derivedStateOf { snapshot.value.serviceActive } }
+    val port by remember(snapshot) { derivedStateOf { snapshot.value.port } }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        BrandWordmark()
+        Spacer(Modifier.weight(1f))
+        StatusPill(
+            label = if (serviceActive) "LISTENING :$port" else "SERVICE OFF",
+            tone = if (serviceActive) PillTone.PRIMARY else PillTone.NEUTRAL,
+        )
+    }
+}
 
-    ScreenColumn {
+@Composable
+private fun LinkFeedback(link: LinkRuntime, localMessage: String?, localError: String?) {
+    val snapshot = link.state.collectAsStateWithLifecycle()
+    val lastOperation by remember(snapshot) { derivedStateOf { snapshot.value.lastOperation } }
+    val lastOperationError by remember(snapshot) { derivedStateOf { snapshot.value.lastOperationError } }
+    MessageText(localMessage ?: lastOperation)
+    MessageText(localError ?: lastOperationError, isError = true)
+}
+
+@Composable
+private fun NearbyServiceCard(
+    link: LinkRuntime,
+    context: Context,
+    onMessage: (String) -> Unit,
+    onError: (String) -> Unit,
+) {
+    val snapshot = link.state.collectAsStateWithLifecycle()
+    val serviceActive by remember(snapshot) { derivedStateOf { snapshot.value.serviceActive } }
+    val port by remember(snapshot) { derivedStateOf { snapshot.value.port } }
+    val serverError by remember(snapshot) { derivedStateOf { snapshot.value.serverError } }
+    val nsdStatus by remember(snapshot) { derivedStateOf { snapshot.value.nsdStatus } }
+    val identityReady by remember(snapshot) { derivedStateOf { snapshot.value.identityReady } }
+    val localDeviceName by remember(snapshot) { derivedStateOf { snapshot.value.localDeviceName } }
+    val localDeviceId by remember(snapshot) { derivedStateOf { snapshot.value.localDeviceId } }
+    val localFingerprint by remember(snapshot) { derivedStateOf { snapshot.value.localFingerprint } }
+    val localAddresses by remember(snapshot) { derivedStateOf { snapshot.value.localAddresses } }
+
+    SectionCard(
+        title = "Nearby service",
+        subtitle = "Optional foreground service keeps the listener on port $port and advertises " +
+            "${LinkProtocol.MDNS_SERVICE} via mDNS. Only pinned, paired devices can send data.",
+    ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            BrandWordmark()
-            Spacer(Modifier.weight(1f))
-            StatusPill(
-                label = if (state.serviceActive) "LISTENING :${state.port}" else "SERVICE OFF",
-                tone = if (state.serviceActive) PillTone.PRIMARY else PillTone.NEUTRAL,
-            )
-        }
-        ScreenTitle(
-            title = "Link",
-            subtitle = "Phone and PC, one framed protocol over ADB loopback or pinned TLS 1.3 on your LAN.",
-        )
-        MessageText(displayInfo)
-        MessageText(displayError, isError = true)
-
-        SectionCard(
-            title = "Nearby service",
-            subtitle = "Optional foreground service keeps the listener on port ${state.port} and advertises " +
-                "${LinkProtocol.MDNS_SERVICE} via mDNS. Only pinned, paired devices can send data.",
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Button(
-                    onClick = {
-                        localError = null
-                        try {
-                            if (state.serviceActive) {
-                                LinkService.stop(context)
-                            } else {
-                                if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(
-                                        Manifest.permission.POST_NOTIFICATIONS,
-                                    ) != PackageManager.PERMISSION_GRANTED
-                                ) {
-                                    localMessage = "Starting Link service. Allow notifications to see its persistent Stop action."
-                                }
-                                LinkService.start(context)
+            Button(
+                onClick = {
+                    try {
+                        if (serviceActive) {
+                            LinkService.stop(context)
+                        } else {
+                            if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(
+                                    Manifest.permission.POST_NOTIFICATIONS,
+                                ) != PackageManager.PERMISSION_GRANTED
+                            ) {
+                                onMessage("Starting Link service. Allow notifications to see its persistent Stop action.")
                             }
-                        } catch (error: Exception) {
-                            fail("Could not change the Link service: ${error.message ?: error.javaClass.simpleName}")
+                            LinkService.start(context)
                         }
-                    },
-                ) {
-                    Text(if (state.serviceActive) "Stop Link service" else "Start Link service")
-                }
-                Text(
-                    text = if (state.serviceActive) {
-                        "Server running. Keep the service on while the other device connects."
-                    } else {
-                        "Off: no listener, no mDNS, no background network use."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                )
+                    } catch (error: Exception) {
+                        onError("Could not change the Link service: ${error.message ?: error.javaClass.simpleName}")
+                    }
+                },
+            ) {
+                Text(if (serviceActive) "Stop Link service" else "Start Link service")
             }
             Text(
-                text = "Reachability is honest and best-effort: the phone answers while this foreground service runs. " +
-                    "Android battery restrictions or Doze may pause discovery and transfers in the background; " +
-                    "open Clopsie or disable battery optimization for dependable background reachability. " +
-                    "Android 13+ needs notification permission to show the persistent notification.",
+                text = if (serviceActive) {
+                    "Server running. Keep the service on while the other device connects."
+                } else {
+                    "Off: no listener, no mDNS, no background network use."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        Text(
+            text = "Reachability is honest and best-effort: the phone answers while this foreground service runs. " +
+                "Android battery restrictions or Doze may pause discovery and transfers in the background; " +
+                "open Clopsie or disable battery optimization for dependable background reachability. " +
+                "Android 13+ needs notification permission to show the persistent notification.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (serverError != null) {
+            MessageText(serverError, isError = true)
+        }
+        if (nsdStatus != null) {
+            MessageText(nsdStatus)
+        }
+        if (!identityReady) {
+            SkeletonLine(height = 18.dp, widthFraction = 0.6f)
+            SkeletonLine(widthFraction = 0.85f)
+            SkeletonLine(widthFraction = 0.95f)
+            Text(
+                text = "Preparing Link identity off the main thread…",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            if (state.serverError != null) {
-                MessageText(state.serverError, isError = true)
-            }
-            if (state.nsdStatus != null) {
-                MessageText(state.nsdStatus)
-            }
+        } else {
             Text(
-                text = "This device: ${state.localDeviceName}",
+                text = "This device: $localDeviceName",
                 style = MaterialTheme.typography.bodyLarge,
                 fontWeight = FontWeight.SemiBold,
             )
             Text(
-                text = "Device id ${state.localDeviceId}",
+                text = "Device id $localDeviceId",
                 style = MaterialTheme.typography.bodySmall,
                 fontFamily = FontFamily.Monospace,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Text(
-                text = "Certificate fingerprint ${state.localFingerprint}",
+                text = "Certificate fingerprint $localFingerprint",
                 style = MaterialTheme.typography.bodySmall,
                 fontFamily = FontFamily.Monospace,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            if (state.localAddresses.isEmpty()) {
+            if (localAddresses.isEmpty()) {
                 Text(
-                    text = "No LAN IPv4 address detected. Use ADB forward tcp:0 tcp:${state.port} from the PC or check Wi-Fi.",
+                    text = "No LAN IPv4 address detected. Use ADB forward tcp:0 tcp:$port from the PC or check Wi-Fi.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             } else {
-                for (address in state.localAddresses) {
+                for (address in localAddresses) {
                     Text(
-                        text = "LAN $address:${state.port}",
+                        text = "LAN $address:$port",
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = FontFamily.Monospace,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
+        }
+        Text(
+            text = "ADB from a PC: adb forward tcp:0 tcp:$port. " +
+                "Outgoing ADB uses a 127.0.0.1:$port loopback candidate when an adb reverse tunnel is available.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun PairingCard(
+    link: LinkRuntime,
+    scope: kotlinx.coroutines.CoroutineScope,
+    onClearError: () -> Unit,
+) {
+    val snapshot = link.state.collectAsStateWithLifecycle()
+    val pairingCode by remember(snapshot) { derivedStateOf { snapshot.value.pairingCode } }
+    val pairingExpiresAtMs by remember(snapshot) { derivedStateOf { snapshot.value.pairingExpiresAtMs } }
+    val serviceActive by remember(snapshot) { derivedStateOf { snapshot.value.serviceActive } }
+
+    SectionCard(
+        title = "Pair a device",
+        subtitle = "The host shows a one-time code and fingerprint; TLS 1.3 certificates are exchanged and pinned. " +
+            "Unpaired peers are refused before any text or file is accepted.",
+    ) {
+        if (pairingCode != null) {
             Text(
-                text = "ADB from a PC: adb forward tcp:0 tcp:${state.port}. " +
-                    "Outgoing ADB uses a 127.0.0.1:${state.port} loopback candidate when an adb reverse tunnel is available.",
+                text = pairingCode.orEmpty(),
+                style = MaterialTheme.typography.displaySmall,
+                fontWeight = FontWeight.Black,
+                fontFamily = FontFamily.Monospace,
+                letterSpacing = 6.sp,
+            )
+            PairingExpiryText(expiresAtMs = pairingExpiresAtMs)
+        } else {
+            Text(
+                text = "No pairing code active yet.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-
-        SectionCard(
-            title = "Pair a device",
-            subtitle = "The host shows a one-time code and fingerprint; TLS 1.3 certificates are exchanged and pinned. " +
-                "Unpaired peers are refused before any text or file is accepted.",
-        ) {
-            val activeCode = state.pairingCode
-            if (activeCode != null) {
-                Text(
-                    text = activeCode,
-                    style = MaterialTheme.typography.displaySmall,
-                    fontWeight = FontWeight.Black,
-                    fontFamily = FontFamily.Monospace,
-                    letterSpacing = 6.sp,
-                )
-                val remaining = (state.pairingExpiresAtMs - nowMs).coerceAtLeast(0L)
-                Text(
-                    text = if (remaining > 0L) {
-                        "Expires in ${Formats.duration(remaining)} · single use"
-                    } else {
-                        "Code expired · create a new one"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            } else {
-                Text(
-                    text = "No pairing code active yet.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            if (!state.serviceActive) {
-                Text(
-                    text = "Start the Link service so another device can reach this phone and submit the code.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
-            }
-            FilledTonalButton(onClick = {
-                link.createPairingCode()
-                localError = null
-            }) {
-                Text(if (state.pairingCode == null) "Create pairing code" else "New pairing code")
-            }
-        }
-
-        SectionCard(
-            title = "Nearby mDNS peers",
-            subtitle = "Discovered on the local network while the Link service is on. Nothing is sent until you pair.",
-        ) {
-            if (state.discoveredPeers.isEmpty()) {
-                Text(
-                    text = "No Clopsie peers discovered yet. Use ADB or enter host:port manually if mDNS is blocked.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            } else {
-                state.discoveredPeers.forEach { peer ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(peer.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                            Text(
-                                text = "${peer.host}:${peer.port} · fp ${peer.fingerprint.take(16)}…",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontFamily = FontFamily.Monospace,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        TextButton(onClick = {
-                            host = peer.host
-                            portText = peer.port.toString()
-                            expectedFp = peer.fingerprint
-                            localMessage = "Filled pairing fields for ${peer.name}. Enter the code shown on the other device."
-                            localError = null
-                        }) {
-                            Text("Use")
-                        }
-                    }
-                }
-            }
-        }
-
-        SectionCard(
-            title = "Pair manually",
-            subtitle = "Enter the other device's host:port and its one-time code. Fingerprint is optional if mDNS supplied it.",
-        ) {
-            OutlinedTextField(
-                value = host,
-                onValueChange = { host = it },
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("Host or IP") },
-                placeholder = { Text("192.168.1.20 or 127.0.0.1") },
-                singleLine = true,
+        if (!serviceActive) {
+            Text(
+                text = "Start the Link service so another device can reach this phone and submit the code.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedTextField(
-                    value = portText,
-                    onValueChange = { value -> portText = value.filter { it.isDigit() }.take(5) },
-                    modifier = Modifier.weight(1f),
-                    label = { Text("Port") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                )
-                OutlinedTextField(
-                    value = expectedFp,
-                    onValueChange = { expectedFp = it },
-                    modifier = Modifier.weight(2f),
-                    label = { Text("Fingerprint (optional)") },
-                    singleLine = true,
+        }
+        FilledTonalButton(onClick = {
+            onClearError()
+            scope.launch {
+                withContext(Dispatchers.IO) { link.createPairingCode() }
+            }
+        }) {
+            Text(if (pairingCode == null) "Create pairing code" else "New pairing code")
+        }
+    }
+}
+
+/** Isolated once-per-second countdown; only this text recomposes while a code is active. */
+@Composable
+private fun PairingExpiryText(expiresAtMs: Long) {
+    val remaining by produceState(
+        initialValue = (expiresAtMs - System.currentTimeMillis()).coerceAtLeast(0L),
+        expiresAtMs,
+    ) {
+        while (true) {
+            value = (expiresAtMs - System.currentTimeMillis()).coerceAtLeast(0L)
+            if (value <= 0L) break
+            delay(1_000)
+        }
+    }
+    Text(
+        text = if (remaining > 0L) {
+            "Expires in ${Formats.duration(remaining)} · single use"
+        } else {
+            "Code expired · create a new one"
+        },
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+@Composable
+private fun DiscoveredPeerCard(peer: DiscoveredPeer, onUse: () -> Unit) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        ),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(peer.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = "${peer.host}:${peer.port} · fp ${peer.fingerprint.take(16)}…",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+            TextButton(onClick = onUse) {
+                Text("Use")
+            }
+        }
+    }
+}
+
+@Composable
+private fun PairManualCard(
+    form: PairingFormState,
+    busy: Boolean,
+    busyAction: String?,
+    onPair: (String, Int, String, String) -> Unit,
+    onInvalid: (String) -> Unit,
+) {
+    SectionCard(
+        title = "Pair manually",
+        subtitle = "Enter the other device's host:port and its one-time code. Fingerprint is optional if mDNS supplied it.",
+    ) {
+        OutlinedTextField(
+            value = form.host,
+            onValueChange = { form.host = it },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Host or IP") },
+            placeholder = { Text("192.168.1.20 or 127.0.0.1") },
+            singleLine = true,
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             OutlinedTextField(
-                value = code,
-                onValueChange = { value -> code = value.filter { it.isDigit() }.take(8) },
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("Pairing code") },
+                value = form.portText,
+                onValueChange = { value -> form.portText = value.filter { it.isDigit() }.take(5) },
+                modifier = Modifier.weight(1f),
+                label = { Text("Port") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
             )
-            Button(
-                onClick = {
-                    val port = portText.toIntOrNull()
-                    if (host.isBlank() || port == null || port !in 1..65535 || code.isBlank()) {
-                        fail("Enter a host, a valid port, and the pairing code.")
-                    } else {
-                        launchAction("pair") {
-                            val peer = withContext(Dispatchers.IO) {
-                                link.pairPeer(host, port, code, expectedFp.takeIf { it.isNotBlank() })
-                            }
-                            host = ""
-                            code = ""
-                            expectedFp = ""
-                            selectedPeerId = peer.id
-                            localMessage = "Paired with ${peer.name}. Certificate pin saved."
-                        }
-                    }
-                },
-                enabled = !busy,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(if (busyAction == "pair") "Pairing…" else "Pair with code")
-            }
+            OutlinedTextField(
+                value = form.expectedFp,
+                onValueChange = { form.expectedFp = it },
+                modifier = Modifier.weight(2f),
+                label = { Text("Fingerprint (optional)") },
+                singleLine = true,
+            )
         }
-
-        SectionCard(
-            title = "Paired peers",
-            subtitle = "Fingerprints are pinned. Revoking removes the peer and closes its live sessions.",
-        ) {
-            if (state.pairedPeers.isEmpty()) {
-                Text(
-                    text = "No paired devices yet.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            state.pairedPeers.forEach { peer ->
-                val selected = selectedPeer?.id == peer.id
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.large,
-                    colors = CardDefaults.cardColors(
-                        containerColor = if (selected) {
-                            MaterialTheme.colorScheme.secondaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.surfaceContainerHigh
-                        },
-                    ),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = peer.name,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                                Text(
-                                    text = "${peer.platform} ${peer.version} · ${peer.endpointLabel()}" +
-                                        (peer.lastTransport?.let { " · last $it" } ?: ""),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            FilterChip(
-                                selected = selected,
-                                onClick = { selectedPeerId = peer.id },
-                                label = { Text(if (selected) "Selected" else "Select") },
-                            )
-                        }
-                        Text(
-                            text = "Pinned fp ${peer.fingerprint.take(16)}…${peer.fingerprint.takeLast(8)}",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            FilledTonalButton(
-                                onClick = {
-                                    launchAction("measure-${peer.id}") {
-                                        withContext(Dispatchers.IO) { link.measurePeer(peer.id) }
-                                        localMessage = "Measured transports for ${peer.name}."
-                                    }
-                                },
-                                enabled = !busy,
-                            ) {
-                                Text(if (busyAction == "measure-${peer.id}") "Probing…" else "Measure transports")
-                            }
-                            TextButton(
-                                onClick = {
-                                    link.forgetPeer(peer.id)
-                                    if (selectedPeerId == peer.id) selectedPeerId = null
-                                    localMessage = "Removed ${peer.name}."
-                                    localError = null
-                                },
-                                enabled = !busy,
-                            ) {
-                                Text("Remove")
-                            }
-                        }
-                    }
+        OutlinedTextField(
+            value = form.code,
+            onValueChange = { value -> form.code = value.filter { it.isDigit() }.take(8) },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Pairing code") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        )
+        Button(
+            onClick = {
+                val port = form.portText.toIntOrNull()
+                if (form.host.isBlank() || port == null || port !in 1..65535 || form.code.isBlank()) {
+                    onInvalid("Enter a host, a valid port, and the pairing code.")
+                } else {
+                    onPair(form.host, port, form.code, form.expectedFp)
                 }
-            }
-            if (selectedPeer != null && state.measuredPeerId == selectedPeer.id && state.measurements.isNotEmpty()) {
-                Text(
-                    text = "Transport probe for ${selectedPeer.name}",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                state.measurements.forEach { measurement ->
-                    val available = measurement.available
-                    val latency = measurement.latencyMs
+            },
+            enabled = !busy,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(if (busyAction == "pair") "Pairing…" else "Pair with code")
+        }
+    }
+}
+
+@Composable
+private fun PairedPeerCard(
+    peer: PairedPeer,
+    selected: Boolean,
+    busy: Boolean,
+    busyAction: String?,
+    onSelect: () -> Unit,
+    onMeasure: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(
+            containerColor = if (selected) {
+                MaterialTheme.colorScheme.secondaryContainer
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerHigh
+            },
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (available) {
-                            "${measurement.endpoint.kind.id.uppercase()} · ${measurement.endpoint.host}:${measurement.endpoint.port} · " +
-                                "${latency?.toInt() ?: 0} ms · ${measurement.failures} recent failures"
-                        } else {
-                            "${measurement.endpoint.kind.id.uppercase()} · ${measurement.endpoint.host}:${measurement.endpoint.port} · " +
-                                "unavailable (${measurement.error ?: "no route"})"
-                        },
+                        text = peer.name,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "${peer.platform} ${peer.version} · ${peer.endpointLabel()}" +
+                            (peer.lastTransport?.let { " · last $it" } ?: ""),
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (available) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+                FilterChip(
+                    selected = selected,
+                    onClick = onSelect,
+                    label = { Text(if (selected) "Selected" else "Select") },
+                )
             }
-        }
-
-        SectionCard(
-            title = "Send text, file, or recording",
-            subtitle = if (selectedPeer != null) {
-                "Target: ${selectedPeer.name} · transport preference: ${preferenceLabel(preference)}"
-            } else {
-                "Pair a device first, then choose it above."
-            },
-        ) {
-            ChoiceChips(
-                options = LinkPreference.entries.toList(),
-                selected = preference,
-                label = { preferenceLabel(it) },
-                onSelect = { preferenceId = it.id },
-                modifier = Modifier.fillMaxWidth(),
-            )
             Text(
-                text = "Auto scores each candidate: small payloads prefer the lowest latency, files and bundles prefer " +
-                    "throughput and penalize failures in the last 5 minutes; the chosen path is sticky and retries resume " +
-                    "from the receiver's accepted offset on the other transport.",
+                text = "Pinned fp ${peer.fingerprint.take(16)}…${peer.fingerprint.takeLast(8)}",
                 style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Row(
@@ -562,116 +719,214 @@ fun LinkScreen(graph: AppGraph) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 FilledTonalButton(
-                    onClick = {
-                        val peer = selectedPeer
-                        if (peer == null) {
-                            fail("Pair and select a device first.")
-                        } else {
-                            launchAction("send-recording") {
-                                val result = withContext(Dispatchers.IO) {
-                                    link.sendLatestRecording(peer.id, preference)
-                                }
-                                localMessage = "Sent recording bundle via ${result.transport.id} · ${result.reason}"
-                            }
-                        }
-                    },
-                    enabled = selectedPeer != null && !busy && recordings.isNotEmpty(),
+                    onClick = onMeasure,
+                    enabled = !busy,
                 ) {
-                    Text(if (busyAction == "send-recording") "Sending bundle…" else "Send latest recording")
+                    Text(if (busyAction == "measure-${peer.id}") "Probing…" else "Measure transports")
                 }
-                OutlinedButton(
-                    onClick = {
-                        if (selectedPeer == null) fail("Pair and select a device first.") else filePicker.launch(arrayOf("*/*"))
-                    },
-                    enabled = selectedPeer != null && !busy,
+                TextButton(
+                    onClick = onRemove,
+                    enabled = !busy,
                 ) {
-                    Text(if (fileBusy) "Copying file…" else "Send file")
+                    Text("Remove")
                 }
             }
-            if (recordings.isEmpty()) {
+        }
+    }
+}
+
+@Composable
+private fun MeasurementsSection(link: LinkRuntime, peer: PairedPeer) {
+    val snapshot = link.state.collectAsStateWithLifecycle()
+    val measuredPeerId by remember(snapshot) { derivedStateOf { snapshot.value.measuredPeerId } }
+    val measurements by remember(snapshot) { derivedStateOf { snapshot.value.measurements } }
+    if (measuredPeerId == peer.id && measurements.isNotEmpty()) {
+        SectionCard(
+            title = "Transport probe for ${peer.name}",
+            subtitle = "Recent reachability and latency for each candidate route.",
+        ) {
+            measurements.forEach { measurement ->
+                val available = measurement.available
+                val latency = measurement.latencyMs
                 Text(
-                    text = "No recording in Library yet.",
+                    text = if (available) {
+                        "${measurement.endpoint.kind.id.uppercase()} · ${measurement.endpoint.host}:${measurement.endpoint.port} · " +
+                            "${latency?.toInt() ?: 0} ms · ${measurement.failures} recent failures"
+                    } else {
+                        "${measurement.endpoint.kind.id.uppercase()} · ${measurement.endpoint.host}:${measurement.endpoint.port} · " +
+                            "unavailable (${measurement.error ?: "no route"})"
+                    },
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (available) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
                 )
             }
-            OutlinedTextField(
-                value = messageBody,
-                onValueChange = { messageBody = it },
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("Text message") },
-                placeholder = { Text("Short text up to 64 KiB") },
-                singleLine = false,
-            )
-            Button(
+        }
+    }
+}
+
+@Composable
+private fun SendSection(
+    link: LinkRuntime,
+    graph: AppGraph,
+    selectedPeer: PairedPeer?,
+    preference: LinkPreference,
+    onPreferenceChange: (LinkPreference) -> Unit,
+    busy: Boolean,
+    busyAction: String?,
+    fileBusy: Boolean,
+    onLaunchFilePicker: () -> Unit,
+    launchAction: (String, suspend () -> Unit) -> Unit,
+    onFail: (String) -> Unit,
+    onMessage: (String) -> Unit,
+) {
+    val recordings by graph.recordingStore.recordings.collectAsStateWithLifecycle()
+    val recordingsLoaded by graph.recordingStore.loaded.collectAsStateWithLifecycle()
+    var messageBody by rememberSaveable { mutableStateOf("") }
+
+    SectionCard(
+        title = "Send text, file, or recording",
+        subtitle = if (selectedPeer != null) {
+            "Target: ${selectedPeer.name} · transport preference: ${preferenceLabel(preference)}"
+        } else {
+            "Pair a device first, then choose it above."
+        },
+    ) {
+        ChoiceChips(
+            options = LinkPreference.entries.toList(),
+            selected = preference,
+            label = { preferenceLabel(it) },
+            onSelect = onPreferenceChange,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Text(
+            text = "Auto scores each candidate: small payloads prefer the lowest latency, files and bundles prefer " +
+                "throughput and penalize failures in the last 5 minutes; the chosen path is sticky and retries resume " +
+                "from the receiver's accepted offset on the other transport.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            FilledTonalButton(
                 onClick = {
                     val peer = selectedPeer
                     if (peer == null) {
-                        fail("Pair and select a device first.")
-                    } else if (messageBody.isBlank()) {
-                        fail("Type a message first.")
+                        onFail("Pair and select a device first.")
                     } else {
-                        val body = messageBody
-                        launchAction("send-text") {
+                        launchAction("send-recording") {
                             val result = withContext(Dispatchers.IO) {
-                                link.sendText(peer.id, body, preference)
+                                link.sendLatestRecording(peer.id, preference)
                             }
-                            messageBody = ""
-                            localMessage = "Sent text via ${result.transport.id} · ${result.reason}"
+                            onMessage("Sent recording bundle via ${result.transport.id} · ${result.reason}")
                         }
                     }
                 },
-                enabled = selectedPeer != null && !busy && messageBody.isNotBlank(),
-                modifier = Modifier.fillMaxWidth(),
+                enabled = selectedPeer != null && !busy && recordings.isNotEmpty(),
             ) {
-                Text(if (busyAction == "send-text") "Sending text…" else "Send text")
+                Text(if (busyAction == "send-recording") "Sending bundle…" else "Send latest recording")
+            }
+            OutlinedButton(
+                onClick = {
+                    if (selectedPeer == null) onFail("Pair and select a device first.") else onLaunchFilePicker()
+                },
+                enabled = selectedPeer != null && !busy,
+            ) {
+                Text(if (fileBusy) "Copying file…" else "Send file")
             }
         }
-
-        SectionCard(
-            title = "Transfers",
-            subtitle = "Incoming text and files from paired PCs arrive while the Link service is on. Received files are " +
-                "verified by SHA-256, renamed on conflict, and committed from .part files in app storage " +
-                "(link/inbox; bundles/<bundleId>/). PC-initiated pull is not a protocol v1 request type; PCs can push " +
-                "files here and Android can push recordings to a PC listener.",
-        ) {
-            if (state.transfers.isEmpty()) {
-                Text(
-                    text = "No transfers yet.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            state.transfers.take(10).forEach { item ->
-                TransferRow(item)
-            }
+        if (recordingsLoaded && recordings.isEmpty()) {
+            Text(
+                text = "No recording in Library yet.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else if (!recordingsLoaded) {
+            SkeletonLine(widthFraction = 0.5f)
         }
-
-        SectionCard(
-            title = "Messages",
-            subtitle = "Short text exchanged with paired devices.",
-        ) {
-            if (state.messages.isEmpty()) {
-                Text(
-                    text = "No messages yet.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            state.messages.take(20).forEach { message ->
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = "${if (message.direction == "incoming") "From" else "To"} ${message.peerName} · " +
-                            Formats.localDateTime(message.sentAtMs),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        text = message.body,
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
+        OutlinedTextField(
+            value = messageBody,
+            onValueChange = { messageBody = it },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Text message") },
+            placeholder = { Text("Short text up to 64 KiB") },
+            singleLine = false,
+        )
+        Button(
+            onClick = {
+                val peer = selectedPeer
+                if (peer == null) {
+                    onFail("Pair and select a device first.")
+                } else if (messageBody.isBlank()) {
+                    onFail("Type a message first.")
+                } else {
+                    val body = messageBody
+                    launchAction("send-text") {
+                        val result = withContext(Dispatchers.IO) {
+                            link.sendText(peer.id, body, preference)
+                        }
+                        messageBody = ""
+                        onMessage("Sent text via ${result.transport.id} · ${result.reason}")
+                    }
                 }
-            }
+            },
+            enabled = selectedPeer != null && !busy && messageBody.isNotBlank(),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(if (busyAction == "send-text") "Sending text…" else "Send text")
+        }
+    }
+}
+
+@Composable
+private fun TransfersSection(link: LinkRuntime) {
+    val snapshot = link.state.collectAsStateWithLifecycle()
+    val transfers by remember(snapshot) { derivedStateOf { snapshot.value.transfers.take(10) } }
+    SectionCard(
+        title = "Transfers",
+        subtitle = "Incoming text and files from paired PCs arrive while the Link service is on. Received files are " +
+            "verified by SHA-256, renamed on conflict, and committed from .part files in app storage " +
+            "(link/inbox; bundles/<bundleId>/). PC-initiated pull is not a protocol v1 request type; PCs can push " +
+            "files here and Android can push recordings to a PC listener.",
+    ) {
+        if (transfers.isEmpty()) {
+            Text(
+                text = "No transfers yet.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        transfers.forEach { item ->
+            TransferRow(item)
+        }
+    }
+}
+
+@Composable
+private fun MessageCard(message: LinkTextItem) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = "${if (message.direction == "incoming") "From" else "To"} ${message.peerName} · " +
+                    Formats.localDateTime(message.sentAtMs),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = message.body,
+                style = MaterialTheme.typography.bodyMedium,
+            )
         }
     }
 }

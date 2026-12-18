@@ -3,10 +3,15 @@ package org.clopsie.app.privilege
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Handler
+import android.os.Looper
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 import java.io.ByteArrayOutputStream
@@ -39,6 +44,8 @@ data class CommandResult(
  */
 class PrivilegeManager(context: Context) {
     private val appContext = context.applicationContext
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private val binderSeen = AtomicBoolean(false)
 
@@ -51,20 +58,20 @@ class PrivilegeManager(context: Context) {
     private val binderReceivedListener = object : Shizuku.OnBinderReceivedListener {
         override fun onBinderReceived() {
             binderSeen.set(true)
-            refreshShizuku()
+            refreshShizukuAsync()
         }
     }
 
     private val binderDeadListener = object : Shizuku.OnBinderDeadListener {
         override fun onBinderDead() {
             // binderSeen stays true, so the mapping reports NOT_RUNNING.
-            refreshShizuku()
+            refreshShizukuAsync()
         }
     }
 
     private val permissionResultListener = object : Shizuku.OnRequestPermissionResultListener {
         override fun onRequestPermissionResult(requestCode: Int, grantResult: Int) {
-            if (requestCode == REQUEST_PERMISSION_CODE) refreshShizuku()
+            if (requestCode == REQUEST_PERMISSION_CODE) refreshShizukuAsync()
         }
     }
 
@@ -84,7 +91,12 @@ class PrivilegeManager(context: Context) {
         } catch (_: Exception) {
             // ignore
         }
-        refreshShizuku()
+        refreshShizukuAsync()
+    }
+
+    /** Refresh Shizuku status on Dispatchers.IO; safe to call from the main thread. */
+    fun refreshShizukuAsync() {
+        scope.launch { refreshShizuku() }
     }
 
     /** Recompute the Shizuku status from live binder facts. Safe on any thread. */
@@ -127,17 +139,27 @@ class PrivilegeManager(context: Context) {
      * [shizukuStatus]. No-op unless the binder is alive and not pre-v11.
      */
     fun requestShizukuPermission() {
-        refreshShizuku()
-        if (!_shizukuStatus.value.let { it == ShizukuStatus.PERMISSION_NEEDED || it == ShizukuStatus.READY }) {
-            return
-        }
-        try {
-            if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
-                Shizuku.requestPermission(REQUEST_PERMISSION_CODE)
-            }
-        } catch (_: Exception) {
-            // Binder died mid-request; listener/refresh will surface the state.
+        scope.launch {
             refreshShizuku()
+            val status = _shizukuStatus.value
+            if (status != ShizukuStatus.PERMISSION_NEEDED && status != ShizukuStatus.READY) {
+                return@launch
+            }
+            try {
+                if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                    mainHandler.post {
+                        try {
+                            Shizuku.requestPermission(REQUEST_PERMISSION_CODE)
+                        } catch (_: Exception) {
+                            // Binder died mid-request; listener/refresh will surface the state.
+                            refreshShizukuAsync()
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Binder died mid-request; listener/refresh will surface the state.
+                refreshShizuku()
+            }
         }
     }
 

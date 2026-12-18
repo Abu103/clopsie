@@ -2,9 +2,14 @@ package org.clopsie.app.link
 
 import android.content.Context
 import android.os.Build
+import androidx.compose.runtime.Immutable
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import org.clopsie.app.core.Json
 import org.clopsie.app.core.arr
 import org.clopsie.app.core.buildJson
@@ -100,6 +105,7 @@ class LinkIdentityStore(context: Context) {
     }
 }
 
+@Immutable
 data class PairedPeer(
     val id: String,
     val name: String,
@@ -120,11 +126,31 @@ data class PairedPeer(
 
 class LinkPeerStore(context: Context) {
     private val file = File(context.applicationContext.filesDir, "link/peers.json")
-    private val _peers = MutableStateFlow(read())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val loadLock = Any()
+
+    @Volatile
+    private var loadedOnce = false
+
+    private val _peers = MutableStateFlow<List<PairedPeer>>(emptyList())
     val peers: StateFlow<List<PairedPeer>> = _peers.asStateFlow()
+
+    init {
+        scope.launch { ensureLoadedBlocking() }
+    }
+
+    internal fun ensureLoadedBlocking() {
+        if (loadedOnce) return
+        synchronized(loadLock) {
+            if (loadedOnce) return
+            _peers.value = read()
+            loadedOnce = true
+        }
+    }
 
     @Synchronized
     fun upsert(peer: PairedPeer) {
+        ensureLoadedBlocking()
         val normalized = peer.copy(fingerprint = LinkCrypto.normalizeFingerprint(peer.fingerprint))
         val next = _peers.value
             .filterNot { it.fingerprint == normalized.fingerprint || it.id == normalized.id }
@@ -136,6 +162,7 @@ class LinkPeerStore(context: Context) {
 
     @Synchronized
     fun updateEndpoint(peerId: String, host: String, port: Int, transport: String?) {
+        ensureLoadedBlocking()
         val next = _peers.value.map { peer ->
             if (peer.id == peerId) {
                 peer.copy(host = host, port = port, lastTransport = transport ?: peer.lastTransport)
@@ -149,17 +176,22 @@ class LinkPeerStore(context: Context) {
 
     @Synchronized
     fun remove(peerId: String) {
+        ensureLoadedBlocking()
         val next = _peers.value.filterNot { it.id == peerId }
         _peers.value = next
         persist(next)
     }
 
     fun findByFingerprint(fingerprint: String): PairedPeer? {
+        ensureLoadedBlocking()
         val normalized = LinkCrypto.normalizeFingerprint(fingerprint)
         return _peers.value.firstOrNull { it.fingerprint == normalized }
     }
 
-    fun findById(id: String): PairedPeer? = _peers.value.firstOrNull { it.id == id }
+    fun findById(id: String): PairedPeer? {
+        ensureLoadedBlocking()
+        return _peers.value.firstOrNull { it.id == id }
+    }
 
     private fun persist(peers: List<PairedPeer>) {
         try {

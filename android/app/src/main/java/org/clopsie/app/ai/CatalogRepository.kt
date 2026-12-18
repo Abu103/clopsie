@@ -1,14 +1,19 @@
 package org.clopsie.app.ai
 
 import android.content.Context
+import androidx.compose.runtime.Immutable
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
-import kotlin.concurrent.thread
 
 sealed interface RefreshStatus {
     data object Idle : RefreshStatus
@@ -17,6 +22,7 @@ sealed interface RefreshStatus {
     data class Failure(val message: String) : RefreshStatus
 }
 
+@Immutable
 data class CatalogState(
     val loaded: Boolean = false,
     val catalog: Catalog? = null,
@@ -35,6 +41,7 @@ class CatalogRepository(context: Context) {
     private val cacheFile = File(aiDir, "catalog.json")
     private val tempFile = File(aiDir, "catalog.json.tmp")
     private val backupFile = File(aiDir, "catalog.json.bak")
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val _state = MutableStateFlow(CatalogState())
     val state: StateFlow<CatalogState> = _state.asStateFlow()
@@ -42,11 +49,12 @@ class CatalogRepository(context: Context) {
     @Volatile
     private var loadStarted = false
 
+    /** Starts loading the cache/bundled index on Dispatchers.IO; safe on the main thread. */
     @Synchronized
     fun ensureLoaded() {
         if (loadStarted) return
         loadStarted = true
-        thread(name = "clopsie-catalog-load", isDaemon = true) { loadBlocking() }
+        scope.launch { loadBlocking() }
     }
 
     private fun loadBlocking() {
@@ -82,9 +90,7 @@ class CatalogRepository(context: Context) {
         if (_state.value.refresh is RefreshStatus.Refreshing) return
         val previous = _state.value
         _state.value = previous.copy(refresh = RefreshStatus.Refreshing)
-        thread(name = "clopsie-catalog-refresh", isDaemon = true) {
-            refreshBlocking(previous)
-        }
+        scope.launch { refreshBlocking(previous) }
     }
 
     private fun refreshBlocking(previous: CatalogState) {
@@ -195,20 +201,41 @@ class CatalogRepository(context: Context) {
 }
 
 class ProviderConfigStore(context: Context) {
-    private val file = File(context.applicationContext.filesDir, "ai/provider_config.json")
-    private val _config = MutableStateFlow(read())
+    private val appContext = context.applicationContext
+    private val file = File(appContext.filesDir, "ai/provider_config.json")
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lock = Any()
+    private var savedBeforeLoad = false
+
+    private val _config = MutableStateFlow(ProviderConfig())
     val config: StateFlow<ProviderConfig> = _config.asStateFlow()
 
-    @Synchronized
-    fun save(config: ProviderConfig) {
-        file.parentFile?.mkdirs()
-        file.writeText(ProviderConfigCodec.encode(config))
-        _config.value = config
+    private val _loaded = MutableStateFlow(false)
+    val loaded: StateFlow<Boolean> = _loaded.asStateFlow()
+
+    init {
+        scope.launch {
+            val stored = try {
+                if (file.isFile) ProviderConfigCodec.decode(file.readText()) else ProviderConfig()
+            } catch (_: Exception) {
+                ProviderConfig()
+            }
+            synchronized(lock) {
+                if (!savedBeforeLoad) _config.value = stored
+                _loaded.value = true
+            }
+        }
     }
 
-    private fun read(): ProviderConfig = try {
-        if (file.isFile) ProviderConfigCodec.decode(file.readText()) else ProviderConfig()
-    } catch (_: Exception) {
-        ProviderConfig()
+    /** Writes the config on Dispatchers.IO, then publishes it to the StateFlow. */
+    suspend fun save(config: ProviderConfig) {
+        withContext(Dispatchers.IO) {
+            file.parentFile?.mkdirs()
+            file.writeText(ProviderConfigCodec.encode(config))
+        }
+        synchronized(lock) {
+            savedBeforeLoad = true
+            _config.value = config
+        }
     }
 }
