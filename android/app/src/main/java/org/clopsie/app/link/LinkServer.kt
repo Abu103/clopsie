@@ -233,7 +233,11 @@ class LinkServer(
                     version = request.device.version,
                     fingerprint = remoteFingerprint,
                     host = socket.inetAddress?.hostAddress,
-                    port = null,
+                    // The pairing request carries no listen port; the standard
+                    // Link port is the documented default for peer listeners.
+                    // TLS pinning still verifies the peer before any data, and
+                    // ADB remains a candidate when this port does not answer.
+                    port = LinkProtocol.DEFAULT_PORT,
                     pairedAtMs = System.currentTimeMillis(),
                     lastTransport = LinkTransportKind.LAN.id,
                 )
