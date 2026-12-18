@@ -1,0 +1,151 @@
+{
+  "protocol": 1,
+  "failurePenaltyPerFailure": 50,
+  "largePayloadThresholdBytes": 1048576,
+  "cases": [
+    {
+      "name": "small-prefers-lower-latency",
+      "candidates": [
+        {
+          "kind": "lan",
+          "available": true,
+          "latencyMs": 25,
+          "throughputMbps": 450,
+          "recentFailures": 0
+        },
+        {
+          "kind": "adb",
+          "available": true,
+          "latencyMs": 8,
+          "throughputMbps": 120,
+          "recentFailures": 0
+        }
+      ],
+      "payloadBytes": 512,
+      "preference": "auto",
+      "expectedKind": "adb",
+      "expectedReasonContains": "adb best latency"
+    },
+    {
+      "name": "large-prefers-higher-throughput",
+      "candidates": [
+        {
+          "kind": "adb",
+          "available": true,
+          "latencyMs": 8,
+          "throughputMbps": 120,
+          "recentFailures": 0
+        },
+        {
+          "kind": "lan",
+          "available": true,
+          "latencyMs": 25,
+          "throughputMbps": 450,
+          "recentFailures": 0
+        }
+      ],
+      "payloadBytes": 67108864,
+      "preference": "auto",
+      "expectedKind": "lan",
+      "expectedReasonContains": "lan best throughput"
+    },
+    {
+      "name": "failures-penalized",
+      "candidates": [
+        {
+          "kind": "adb",
+          "available": true,
+          "latencyMs": 8,
+          "throughputMbps": 120,
+          "recentFailures": 3
+        },
+        {
+          "kind": "lan",
+          "available": true,
+          "latencyMs": 25,
+          "throughputMbps": 450,
+          "recentFailures": 0
+        }
+      ],
+      "payloadBytes": 67108864,
+      "preference": "auto",
+      "expectedKind": "lan"
+    },
+    {
+      "name": "two-consecutive-failures-deprioritized",
+      "candidates": [
+        {
+          "kind": "adb",
+          "available": true,
+          "latencyMs": 1,
+          "throughputMbps": 1000,
+          "recentFailures": 2
+        },
+        {
+          "kind": "lan",
+          "available": true,
+          "latencyMs": 50,
+          "throughputMbps": 10,
+          "recentFailures": 0
+        }
+      ],
+      "payloadBytes": 2048,
+      "preference": "auto",
+      "expectedKind": "lan"
+    },
+    {
+      "name": "explicit-override",
+      "candidates": [
+        {
+          "kind": "adb",
+          "available": true,
+          "latencyMs": 8,
+          "throughputMbps": 120,
+          "recentFailures": 0
+        },
+        {
+          "kind": "lan",
+          "available": true,
+          "latencyMs": 25,
+          "throughputMbps": 450,
+          "recentFailures": 0
+        }
+      ],
+      "payloadBytes": 512,
+      "preference": "lan",
+      "expectedKind": "lan",
+      "expectedReasonContains": "forced by --transport lan"
+    },
+    {
+      "name": "forced-missing-returns-null",
+      "candidates": [
+        {
+          "kind": "adb",
+          "available": true,
+          "latencyMs": 8,
+          "throughputMbps": 120,
+          "recentFailures": 0
+        }
+      ],
+      "payloadBytes": 512,
+      "preference": "lan",
+      "expectedKind": null
+    },
+    {
+      "name": "all-unavailable-returns-null",
+      "candidates": [
+        {
+          "kind": "adb",
+          "available": false
+        },
+        {
+          "kind": "lan",
+          "available": false
+        }
+      ],
+      "payloadBytes": 100,
+      "preference": "auto",
+      "expectedKind": null
+    }
+  ]
+}
