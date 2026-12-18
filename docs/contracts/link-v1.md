@@ -58,8 +58,23 @@ Every message has a `type` string. IDs are UUID strings unless stated otherwise.
 | --- | --- | --- | --- |
 | `hello` | both | `protocol`, `device{id,name,platform,version}`, `capabilities[]` | Protocol and device handshake. Must be first. |
 | `ping` / `pong` | both | `nonce`, `sentAt` | Health probe used for transport scoring. |
-| `pair.request` | client to host | `code`, `device`, `fingerprint` | Request pairing with the host's one-time code. |
-| `pair.accept` / `pair.reject` | host to client | `device`, `fingerprint`, `reason?` | Pairing result. |
+| `pair.spake2` | client to host | `pA`, `device`, `fingerprint`, `passwordKind?` | Starts SPAKE2 pairing. The password (code or QR secret) is never sent. |
+| `pair.spake2.reply` | host to client | `pB` | Host SPAKE2 share. |
+| `pair.confirm` | client to host | `cA` | Client confirmation MAC. |
+| `pair.accept` / `pair.reject` | host to client | `device`, `fingerprint`, `reason?` | Pairing result. `pair.accept` carries the host confirmation MAC `cB`, which the client verifies before persisting the peer. |
+| `pair.request` | client to host | `code`, `device`, `fingerprint` | Legacy v1 pairing. Rejected by SPAKE2 implementations because it carries the code in plaintext. |
+
+### Pairing protocol
+
+TLS 1.3 with mutual certificates is established first. Pairing then runs RFC 9382 SPAKE2 with the `SPAKE2-P256-SHA256-HKDF-HMAC` ciphersuite:
+
+1. The user enters a one-time numeric code on both devices, or scans a `clopsie://pair/v1` QR payload carrying host, port, certificate fingerprint and a 32-byte secret.
+2. Client sends `pair.spake2`; host replies `pair.spake2.reply`.
+3. Client sends `pair.confirm`; the host verifies it, persists the peer, and replies `pair.accept` with `cB`.
+4. The client verifies `cB` and persists the host.
+
+The password never crosses the wire, so an active man-in-the-middle with a wrong code cannot complete pairing. A numeric SAS can be compared out of band when both screens are visible. Codes are one-time, expire, have attempt limits, and are rate limited. Discovery hints (mDNS TXT, broadcast beacons) are never trusted for identity; certificate pinning and this pairing decide trust.
+
 | `text` | both | `id`, `body`, `sentAt` | Short user-visible text message. Maximum 64 KiB UTF-8. |
 | `offer` | sender | `transferId`, `name`, `size`, `sha256`, `kind`, `bundleId?` | Announce a file (`kind: "file"`) or a recording bundle member (`kind: "bundle-member"`). |
 | `accept` | receiver | `transferId`, `offset` | Accept transfer and resume at `offset`. |

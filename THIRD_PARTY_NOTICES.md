@@ -6,6 +6,7 @@ Clopsie is licensed under Apache-2.0. It depends on and incorporates the followi
 | --- | --- | --- | --- |
 | Clipy Local | Upstream source in this repository | Apache-2.0 | Copyright 2026 Clipy and contributors. See `NOTICE`. |
 | models.dev catalog | Bundled provider and model metadata (`packages/ai-catalog/data/models-dev.catalog.json`) | MIT | Source: https://github.com/anomalyco/models.dev. Copyright its contributors. |
+| @noble/curves 2.5.1 | P-256 point arithmetic for Link SPAKE2 pairing | MIT | Copyright Paul Miller and contributors. Source: https://github.com/paulmillr/noble-curves. |
 | AndroidX, Jetpack Compose, Material Components | Android UI and platform libraries | Apache-2.0 | Copyright The Android Open Source Project. |
 | Kotlin and kotlinx libraries | Android language and runtime libraries | Apache-2.0 | Copyright JetBrains s.r.o. and contributors. |
 | Bun | Windows CLI compile tool and embedded runtime | MIT | Copyright Oven SH and contributors. |
