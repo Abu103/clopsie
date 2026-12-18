@@ -111,10 +111,6 @@ fun buildJson(block: JsonObjectBuilder.() -> Unit): JsonValue.Obj =
 class JsonObjectBuilder {
     private val fields = LinkedHashMap<String, JsonValue>()
 
-    infix fun String.to(value: JsonValue) {
-        fields[this] = value
-    }
-
     fun put(key: String, value: String) { fields[key] = JsonValue.Str(value) }
     fun put(key: String, value: Long) { fields[key] = jsonLong(value) }
     fun put(key: String, value: Int) { fields[key] = jsonInt(value) }

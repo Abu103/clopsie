@@ -102,7 +102,10 @@ object ArecWriter {
             appendLine()
             appendLine("## Summary")
             appendLine()
-            appendLine("- ${input.durationMs / 1000}.${\"%03d\".format(input.durationMs % 1000)} seconds of screen recording ($durationText s), no transcript segments, no extracted frames.")
+            appendLine(
+                "- ${input.durationMs / 1000}.${(input.durationMs % 1000).toString().padStart(3, '0')} seconds of screen recording " +
+                    "($durationText s), no transcript segments, no extracted frames.",
+            )
             appendLine()
             appendLine("## Evidence boundaries")
             appendLine()

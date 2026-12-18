@@ -419,7 +419,7 @@ class ScreenRecordingService : Service() {
         } finally {
             Handler(Looper.getMainLooper()).post {
                 output = null
-                recordingId = null
+                this@ScreenRecordingService.recordingId = null
                 recordingConfig = null
                 try {
                     stopForeground(STOP_FOREGROUND_REMOVE)

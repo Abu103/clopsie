@@ -470,8 +470,8 @@ object LinkFrameCodec {
         writeFrame(output, LinkProtocol.FRAME_BINARY, payload)
     }
 
-    fun writeFrame(output: OutputStream, kind: Byte, payload: ByteArray) {
-        output.write(kind.toInt() and 0xFF)
+    fun writeFrame(output: OutputStream, kind: Int, payload: ByteArray) {
+        output.write(kind and 0xFF)
         val length = payload.size.toLong()
         output.write(((length ushr 24) and 0xFFL).toInt())
         output.write(((length ushr 16) and 0xFFL).toInt())

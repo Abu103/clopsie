@@ -64,7 +64,7 @@ class LinkCryptoTest {
         val pairing = PinnedCertTrustManager(emptySet(), allowUnknownPeer = true)
         pairing.checkClientTrusted(chain, "ECDHE_ECDSA")
         assertThrows(CertificateException::class.java) { pairing.checkServerTrusted(emptyArray(), "ECDHE_ECDSA") }
-        assertEquals(0, pinned.acceptedIssuers.size)
+        assertEquals(0, pinned.getAcceptedIssuers().size)
     }
 
     @Test
