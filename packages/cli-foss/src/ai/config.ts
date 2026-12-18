@@ -1,6 +1,7 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { PROVIDER_PROTOCOLS, type ProviderProtocol } from "@clopsie/ai-catalog";
 import { isSensitiveHeaderName } from "./redact.js";
 import type { Env } from "./keys.js";
 
@@ -135,12 +136,21 @@ export function validateEndpoint(raw: string): string {
   return value;
 }
 
-export function validateProtocol(raw: string): string {
+const PROTOCOL_ALIASES: Record<string, ProviderProtocol> = {
+  "openai": "openai-chat-completions",
+  "openai-compatible": "openai-chat-completions",
+  "anthropic": "anthropic-messages",
+  "gemini": "google-gemini-generate-content",
+  "google": "google-gemini-generate-content",
+};
+
+export function validateProtocol(raw: string): ProviderProtocol {
   const value = raw.trim().toLowerCase();
-  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(value)) {
-    throw new Error("--protocol must be a short identifier such as openai-compatible, anthropic, or gemini");
+  const canonical = PROTOCOL_ALIASES[value] ?? value;
+  if (!(PROVIDER_PROTOCOLS as readonly string[]).includes(canonical)) {
+    throw new Error(`--protocol must be one of: ${PROVIDER_PROTOCOLS.join(", ")}`);
   }
-  return value;
+  return canonical as ProviderProtocol;
 }
 
 export function parseHeaderArgument(raw: string): [string, string] {

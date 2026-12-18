@@ -56,11 +56,15 @@ Usage:
   clopsie ai test [--json]
   clopsie ai analyze <file.arec|text.txt> [--json]
 
+Analysis inputs:
+  .txt files are sent as visible text; .arec files must contain AREC JSON metadata.
+  Video and binary files such as .mp4 are rejected and never uploaded.
+
 Options:
   --search <q>         Filter providers or models by id or name
   --model <id>         Model id from the provider's catalog listing
   --endpoint <url>     Override the provider HTTP(S) endpoint
-  --protocol <p>       Adapter protocol name, for example openai-compatible, anthropic, or gemini
+  --protocol <p>       Adapter protocol: openai-chat-completions, anthropic-messages, or google-gemini-generate-content
   --header name=value  Extra non-secret request header (repeatable)
   --json               Print machine-readable output
 
@@ -73,7 +77,8 @@ API keys:
 Config:
   Stored in %APPDATA%\\Clopsie\\config.json on Windows and
   ~/.config/clopsie/config.json on other platforms.
-  CLOPSIE_CONFIG_DIR overrides the config directory.`;
+  CLOPSIE_CONFIG_DIR overrides the config directory.
+  Protocol defaults from the catalog provider; endpoint defaults to its API URL.`;
 
 const LINK_HELP = `clopsie ${VERSION} link - direct phone-to-PC Link (protocol v1)
 

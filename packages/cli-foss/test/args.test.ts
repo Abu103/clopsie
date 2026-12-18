@@ -73,7 +73,7 @@ describe("parseArgs ai commands", () => {
         "--endpoint",
         "https://api.example.test/v1",
         "--protocol",
-        "anthropic",
+        "anthropic-messages",
         "--header",
         "X-Title=Clopsie",
         "--header",
@@ -85,7 +85,7 @@ describe("parseArgs ai commands", () => {
       provider: "anthropic",
       model: "claude-opus-4-6",
       endpoint: "https://api.example.test/v1",
-      protocol: "anthropic",
+      protocol: "anthropic-messages",
       headers: { "X-Title": "Clopsie", "X-Team": "Local" },
     });
   });

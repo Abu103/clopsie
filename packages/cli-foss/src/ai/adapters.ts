@@ -1,113 +1,114 @@
-import * as aiCatalogModule from "@clopsie/ai-catalog";
-import type { CatalogModel, CatalogProvider } from "@clopsie/ai-catalog";
+import {
+  analyzeInput,
+  createMemorySecretProvider,
+  inferProviderProtocol,
+  testProviderConnection,
+  validateProviderConfig,
+  type AnalysisInput,
+  type AnalysisResult,
+  type ConnectionTestResult,
+  type FetchLike,
+  type ProviderConfig,
+  type ProviderProtocol,
+  type SecretProvider,
+} from "@clopsie/ai-catalog";
+import type { CatalogProvider } from "./catalog.js";
+import { validateEndpoint, validateProtocol, type AiConfig } from "./config.js";
 
-export interface AiAdapterRequest {
-  provider: CatalogProvider;
-  model: CatalogModel;
-  apiKey: string;
-  endpoint?: string;
-  protocol?: string;
-  headers?: Record<string, string>;
+/** Fixed secret reference used inside the host-supplied MemorySecretProvider. */
+export const CLI_SECRET_REF = "CLOPSIE_API_KEY";
+
+export interface CliAdapterRuntimeOptions {
+  fetch?: FetchLike;
+  timeoutMs?: number;
 }
 
-export interface AiConnectionTestResult {
-  ok: boolean;
-  message?: string;
-  latencyMs?: number;
+const DEFAULT_ENDPOINTS: Record<ProviderProtocol, string> = {
+  "openai-chat-completions": "https://api.openai.com/v1",
+  "anthropic-messages": "https://api.anthropic.com",
+  "google-gemini-generate-content": "https://generativelanguage.googleapis.com",
+};
+
+export function defaultEndpointForProtocol(protocol: ProviderProtocol): string {
+  return DEFAULT_ENDPOINTS[protocol];
 }
 
-export interface AiAnalysisRequest extends AiAdapterRequest {
-  filename: string;
-  format: "arec" | "text";
-  content: string;
+/** Resolve the explicit CLI protocol or infer one from the catalog provider entry. */
+export function resolveProviderProtocol(provider: CatalogProvider, configuredProtocol?: string): ProviderProtocol {
+  if (configuredProtocol !== undefined) return validateProtocol(configuredProtocol);
+  return inferProviderProtocol({ id: provider.id, npm: provider.npm });
 }
 
-export interface AiAnalysisResult {
-  text: string;
-  [key: string]: unknown;
-}
-
-export interface AiAdapterOptions {
-  fetch: typeof fetch;
-}
-
-/**
- * Local adapter contract for @clopsie/ai-catalog.
- * TODO(integration): when packages/ai-catalog (issue #2) lands its adapter
- * exports, map them onto this slim interface in loadAiAdapter below. The CLI
- * must not implement provider network protocols itself.
- */
-export interface AiAdapter {
-  testConnection(request: AiAdapterRequest, options: AiAdapterOptions): Promise<AiConnectionTestResult>;
-  analyze(request: AiAnalysisRequest, options: AiAdapterOptions): Promise<AiAnalysisResult>;
-}
-
-export class AiAdapterUnavailableError extends Error {
-  constructor(action: "test" | "analyze", detail: string) {
-    super(
-      `AI provider adapters are not yet available: @clopsie/ai-catalog (${detail}) is required for \`clopsie ai ${action}\`. ` +
-        `Catalog, configuration, and key handling work locally; wire the adapter exports in packages/cli-foss/src/ai/adapters.ts once @clopsie/ai-catalog exposes them.`,
-    );
-    this.name = "AiAdapterUnavailableError";
-  }
-}
-
-type UnknownFunction = (...args: unknown[]) => unknown;
-
-function pickFunction(module: Record<string, unknown>, names: readonly string[]): UnknownFunction | undefined {
-  for (const name of names) {
-    const value = module[name];
-    if (typeof value === "function") return value as UnknownFunction;
-  }
-  return undefined;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function normalizeTestResult(value: unknown): AiConnectionTestResult {
-  if (!isRecord(value) || typeof value.ok !== "boolean") {
-    throw new Error("AI adapter returned an invalid connection test result");
-  }
-  return {
-    ok: value.ok,
-    ...(typeof value.message === "string" ? { message: value.message } : {}),
-    ...(typeof value.latencyMs === "number" ? { latencyMs: value.latencyMs } : {}),
-  };
-}
-
-function normalizeAnalysisResult(value: unknown): AiAnalysisResult {
-  if (!isRecord(value) || typeof value.text !== "string") {
-    throw new Error("AI adapter returned an invalid analysis result; expected { text: string }");
-  }
-  return { ...value, text: value.text };
+export function resolveProviderEndpoint(
+  provider: CatalogProvider,
+  protocol: ProviderProtocol,
+  configuredEndpoint?: string,
+): string {
+  const endpoint = configuredEndpoint ?? provider.api ?? defaultEndpointForProtocol(protocol);
+  return validateEndpoint(endpoint);
 }
 
 /**
- * Feature-detect the adapter API exported by @clopsie/ai-catalog.
- * Expected exports (issue #2):
- *   - testConnection(request, { fetch }) => { ok, message?, latencyMs? }
- *   - analyzeInput(request, { fetch }) => { text, ... }
+ * Map CLI config (provider/model/endpoint/protocol/headers) into the real
+ * @clopsie/ai-catalog ProviderConfig. The API key is never part of this config;
+ * only the secret reference name is included.
  */
-export function loadAiAdapter(moduleOverride?: unknown): AiAdapter | null {
-  const module = (moduleOverride ?? aiCatalogModule) as unknown as Record<string, unknown>;
-  const testFn = pickFunction(module, ["testProviderConnection", "testConnection"]);
-  const analyzeFn = pickFunction(module, ["analyzeTextOrArec", "analyzeInput", "analyzeText", "analyze"]);
-  if (!testFn && !analyzeFn) return null;
+export function buildProviderConfig(
+  provider: CatalogProvider,
+  config: AiConfig,
+  secretRef: string = CLI_SECRET_REF,
+): ProviderConfig {
+  const protocol = resolveProviderProtocol(provider, config.protocol);
+  const endpoint = resolveProviderEndpoint(provider, protocol, config.endpoint);
+  return validateProviderConfig({
+    protocol,
+    endpoint,
+    model: config.model,
+    secretRef,
+    ...(config.headers === undefined ? {} : { headers: config.headers }),
+  });
+}
 
-  return {
-    async testConnection(request: AiAdapterRequest, options: AiAdapterOptions) {
-      if (!testFn) {
-        throw new AiAdapterUnavailableError("test", "missing testConnection export");
-      }
-      return normalizeTestResult(await testFn(request, options));
-    },
-    async analyze(request: AiAnalysisRequest, options: AiAdapterOptions) {
-      if (!analyzeFn) {
-        throw new AiAdapterUnavailableError("analyze", "missing analyzeInput export");
-      }
-      return normalizeAnalysisResult(await analyzeFn(request, options));
-    },
-  };
+/** Create the memory-only secret provider that carries a resolved key to the adapter. */
+export function createCliSecretProvider(apiKey: string): SecretProvider & { clear(): void } {
+  return createMemorySecretProvider({ [CLI_SECRET_REF]: apiKey });
+}
+
+export async function testCliProvider(
+  provider: CatalogProvider,
+  config: AiConfig,
+  apiKey: string,
+  options: CliAdapterRuntimeOptions = {},
+): Promise<ConnectionTestResult> {
+  const providerConfig = buildProviderConfig(provider, config);
+  const secretProvider = createMemorySecretProvider({ [CLI_SECRET_REF]: apiKey });
+  try {
+    return await testProviderConnection(providerConfig, {
+      secretProvider,
+      ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+      ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+    });
+  } finally {
+    secretProvider.clear();
+  }
+}
+
+export async function analyzeCliInput(
+  provider: CatalogProvider,
+  config: AiConfig,
+  apiKey: string,
+  input: AnalysisInput,
+  options: CliAdapterRuntimeOptions = {},
+): Promise<AnalysisResult> {
+  const providerConfig = buildProviderConfig(provider, config);
+  const secretProvider = createMemorySecretProvider({ [CLI_SECRET_REF]: apiKey });
+  try {
+    return await analyzeInput(providerConfig, input, {
+      secretProvider,
+      ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+      ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+    });
+  } finally {
+    secretProvider.clear();
+  }
 }

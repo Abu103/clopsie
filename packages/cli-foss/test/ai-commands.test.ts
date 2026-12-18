@@ -1,18 +1,22 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { FetchLike, FetchLikeResponse } from "@clopsie/ai-catalog";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AiCommand } from "../src/args.js";
-import { clearRememberedSecrets } from "../src/ai/redact.js";
+import { defaultEndpointForProtocol, resolveProviderProtocol } from "../src/ai/adapters.js";
 import { loadCatalog, type CatalogProvider } from "../src/ai/catalog.js";
 import { runAiCommand, type AiCommandContext } from "../src/ai/commands.js";
 import { readConfig, writeConfig } from "../src/ai/config.js";
 import { providerKeyEnvName, type Env } from "../src/ai/keys.js";
+import { clearRememberedSecrets } from "../src/ai/redact.js";
 
 const catalog = loadCatalog();
 const provider: CatalogProvider = catalog.find((item) => item.id === "anthropic") ?? catalog[0];
 const model = provider.models[0];
 const SECRET = "sk-cli-test-secret-0123456789";
+const expectedProtocol = resolveProviderProtocol(provider);
+const expectedEndpoint = provider.api ?? defaultEndpointForProtocol(expectedProtocol);
 
 interface Capture {
   chunks: string[];
@@ -42,6 +46,41 @@ function makeContext(env: Env, extra: Partial<AiCommandContext> = {}): { context
   };
 }
 
+interface CapturedRequest {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: Record<string, unknown>;
+}
+
+function jsonResponse(payload: unknown, status = 200, statusText = status === 200 ? "OK" : "Error"): FetchLikeResponse {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    statusText,
+    text: async () => (typeof payload === "string" ? payload : JSON.stringify(payload)),
+  };
+}
+
+function anthropicReply(text = "OK"): FetchLikeResponse {
+  return jsonResponse({ content: [{ type: "text", text }] });
+}
+
+function recordingFetch(
+  calls: CapturedRequest[],
+  responder: () => FetchLikeResponse = () => anthropicReply(),
+): FetchLike {
+  return async (url, init) => {
+    calls.push({
+      url,
+      method: init.method,
+      headers: init.headers,
+      body: init.body ? (JSON.parse(init.body) as Record<string, unknown>) : {},
+    });
+    return responder();
+  };
+}
+
 const configureCommand: AiCommand = {
   kind: "ai",
   action: "configure",
@@ -49,6 +88,17 @@ const configureCommand: AiCommand = {
   model: model.id,
   headers: {},
 };
+
+const configuredAnthropicCommand: AiCommand = {
+  ...configureCommand,
+  endpoint: "https://api.example.test/v1",
+  protocol: "anthropic-messages",
+  headers: { "X-Title": "Clopsie" },
+};
+
+async function configureForTests(env: Env): Promise<void> {
+  await runAiCommand(configuredAnthropicCommand, makeContext(env).context);
+}
 
 let dir: string;
 beforeEach(async () => {
@@ -71,6 +121,8 @@ describe("ai configure and status", () => {
     const stored = JSON.parse(raw) as Record<string, unknown>;
     expect(stored.provider).toBe(provider.id);
     expect(stored.model).toBe(model.id);
+    expect(stored.protocol).toBe(expectedProtocol);
+    expect(stored.endpoint).toBe(expectedEndpoint);
     expect(raw).not.toContain(SECRET);
     expect(stored.apiKey).toBeUndefined();
     expect(await readConfig(env)).toMatchObject({ provider: provider.id, model: model.id });
@@ -98,23 +150,24 @@ describe("ai configure and status", () => {
   it("stores optional endpoint, protocol, and safe headers", async () => {
     const env = baseEnv(dir);
     const { context, cap } = makeContext(env);
-    await runAiCommand(
-      {
-        ...configureCommand,
-        endpoint: "https://api.example.test/v1",
-        protocol: "anthropic",
-        headers: { "X-Title": "Clopsie" },
-      },
-      context,
-    );
+    await runAiCommand(configuredAnthropicCommand, context);
     expect(cap.output()).toContain(join(dir, "config.json"));
     expect(await readConfig(env)).toMatchObject({
       provider: provider.id,
       model: model.id,
       endpoint: "https://api.example.test/v1",
-      protocol: "anthropic",
+      protocol: "anthropic-messages",
       headers: { "X-Title": "Clopsie" },
     });
+  });
+
+  it("infers protocol and default endpoint when not supplied", async () => {
+    const env = baseEnv(dir);
+    const { context } = makeContext(env);
+    await runAiCommand(configureCommand, context);
+    const config = await readConfig(env);
+    expect(config?.protocol).toBe(expectedProtocol);
+    expect(config?.endpoint).toBe(expectedEndpoint);
   });
 
   it("rejects credential headers and invalid options before writing", async () => {
@@ -127,8 +180,14 @@ describe("ai configure and status", () => {
       "http or https",
     );
     await expect(runAiCommand({ ...configureCommand, protocol: "bad protocol" }, context)).rejects.toThrow(
-      "short identifier",
+      "--protocol must be one of",
     );
+    await expect(
+      runAiCommand(
+        { ...configureCommand, endpoint: "https://api.example.test/v1", headers: { "X-Title": "sk-secret-looking-value" } },
+        context,
+      ),
+    ).rejects.toThrow("must not contain API keys or secret fields");
     expect(await readConfig(env)).toBeNull();
   });
 
@@ -206,26 +265,86 @@ describe("ai providers and models commands", () => {
   });
 });
 
-describe("ai test and analyze integration points", () => {
-  it("fails with an informative message when adapters are not exported yet", async () => {
+describe("ai test with real catalog adapters", () => {
+  it("runs ai test through testProviderConnection with injected fetch", async () => {
     const env = baseEnv(dir, { [providerKeyEnvName(provider.id)]: SECRET });
-    await runAiCommand(configureCommand, makeContext(env).context);
-    let prompted = false;
-    const { context } = makeContext(env, {
-      adapterModule: {},
-      promptSecret: async () => {
-        prompted = true;
-        return "unused";
+    await configureForTests(env);
+    const calls: CapturedRequest[] = [];
+    const { context, cap } = makeContext(env, { fetch: recordingFetch(calls, () => anthropicReply("OK")) });
+    const code = await runAiCommand({ kind: "ai", action: "test", json: true }, context);
+    expect(code).toBe(0);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe("https://api.example.test/v1/messages");
+    expect(calls[0].method).toBe("POST");
+    expect(calls[0].headers["x-api-key"]).toBe(SECRET);
+    expect(calls[0].headers["X-Title"]).toBe("Clopsie");
+    expect(JSON.stringify(calls[0].body)).toContain("Connection test");
+
+    const output = cap.output();
+    expect(output).not.toContain(SECRET);
+    const json = JSON.parse(output) as {
+      ok: boolean;
+      provider: string;
+      model: string;
+      protocol: string;
+      endpoint: string;
+      latencyMs: number;
+      reply: string;
+      responseModel: string;
+    };
+    expect(json.ok).toBe(true);
+    expect(json.provider).toBe(provider.id);
+    expect(json.model).toBe(model.id);
+    expect(json.protocol).toBe("anthropic-messages");
+    expect(json.endpoint).toBe("https://api.example.test/v1/messages");
+    expect(typeof json.latencyMs).toBe("number");
+    expect(json.reply).toBe("OK");
+    expect(json.responseModel).toBe(model.id);
+  });
+
+  it("reports connection failures with exit code 1 and redacted errors", async () => {
+    const env = baseEnv(dir, { [providerKeyEnvName(provider.id)]: SECRET });
+    await configureForTests(env);
+    const calls: CapturedRequest[] = [];
+    const failingFetch = recordingFetch(calls, () =>
+      jsonResponse({ error: { message: `invalid API key ${SECRET}` } }, 401, "Unauthorized"),
+    );
+    const jsonRun = makeContext(env, { fetch: failingFetch });
+    expect(await runAiCommand({ kind: "ai", action: "test", json: true }, jsonRun.context)).toBe(1);
+    const output = jsonRun.cap.output();
+    expect(output).not.toContain(SECRET);
+    const parsed = JSON.parse(output) as { ok: boolean; error: string };
+    expect(parsed.ok).toBe(false);
+    expect(parsed.error).toContain("HTTP 401");
+    expect(parsed.error).toContain("authentication failed");
+
+    const textRun = makeContext(env, { fetch: failingFetch });
+    expect(await runAiCommand({ kind: "ai", action: "test", json: false }, textRun.context)).toBe(1);
+    expect(textRun.cap.output()).toContain("Connection test failed");
+    expect(textRun.cap.output()).not.toContain(SECRET);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("uses a hidden prompt fallback when no env key is present", async () => {
+    const env = baseEnv(dir);
+    await configureForTests(env);
+    const calls: CapturedRequest[] = [];
+    let promptProvider = "";
+    let promptEnv = "";
+    const { context, cap } = makeContext(env, {
+      fetch: recordingFetch(calls),
+      promptSecret: async (id: string, envName: string) => {
+        promptProvider = id;
+        promptEnv = envName;
+        return SECRET;
       },
     });
-    const error = await runAiCommand({ kind: "ai", action: "test", json: true }, context).catch((err: unknown) => err);
-    expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toContain("not yet available");
-    expect((error as Error).message).toContain("ai test");
-    expect((error as Error).message).not.toContain(SECRET);
-    expect(prompted).toBe(false);
-
-    await expect(runAiCommand({ kind: "ai", action: "test", json: false }, context)).rejects.toThrow(/not yet available/);
+    expect(await runAiCommand({ kind: "ai", action: "test", json: false }, context)).toBe(0);
+    expect(promptProvider).toBe(provider.id);
+    expect(promptEnv).toBe(providerKeyEnvName(provider.id));
+    expect(calls[0].headers["x-api-key"]).toBe(SECRET);
+    expect(cap.output()).toContain("Connection test passed");
+    expect(cap.output()).not.toContain(SECRET);
   });
 
   it("requires configuration before running test or analyze", async () => {
@@ -239,102 +358,27 @@ describe("ai test and analyze integration points", () => {
       runAiCommand({ kind: "ai", action: "analyze", file: join(dir, "note.txt"), json: false }, context),
     ).rejects.toThrow("not configured");
   });
+});
 
-  it("calls injected connection-test adapter exports and redacts echoed keys", async () => {
+describe("ai analyze with real catalog adapters", () => {
+  it("sends visible .txt content through analyzeInput with injected fetch", async () => {
     const env = baseEnv(dir, { [providerKeyEnvName(provider.id)]: SECRET });
-    await runAiCommand(
-      { ...configureCommand, endpoint: "https://api.example.test/v1", protocol: "anthropic", headers: { "X-Title": "Clopsie" } },
-      makeContext(env).context,
-    );
-    let receivedKey = "";
-    let receivedOptions: unknown;
-    const adapterModule = {
-      testProviderConnection: async (
-        request: { apiKey: string; provider: { id: string }; endpoint?: string; headers?: Record<string, string> },
-        options: unknown,
-      ) => {
-        receivedKey = request.apiKey;
-        receivedOptions = options;
-        expect(request.provider.id).toBe(provider.id);
-        expect(request.endpoint).toBe("https://api.example.test/v1");
-        expect(request.headers).toEqual({ "X-Title": "Clopsie" });
-        return { ok: true, message: `connected using ${request.apiKey}`, latencyMs: 14 };
-      },
-    };
-    const { context, cap } = makeContext(env, { adapterModule });
-    const code = await runAiCommand({ kind: "ai", action: "test", json: true }, context);
-    expect(code).toBe(0);
-    expect(receivedKey).toBe(SECRET);
-    expect(receivedOptions).toMatchObject({ fetch: expect.any(Function) });
-    const output = cap.output();
-    expect(output).not.toContain(SECRET);
-    const json = JSON.parse(output) as { ok: boolean; provider: string; model: string; message: string; latencyMs: number };
-    expect(json.ok).toBe(true);
-    expect(json.provider).toBe(provider.id);
-    expect(json.model).toBe(model.id);
-    expect(json.latencyMs).toBe(14);
-    expect(json.message).toBe("connected using [REDACTED]");
-  });
-
-  it("returns a failure exit code when a connection test fails", async () => {
-    const env = baseEnv(dir, { CLOPSIE_API_KEY: SECRET });
-    await runAiCommand(configureCommand, makeContext(env).context);
-    const adapterModule = {
-      testConnection: async () => ({ ok: false, message: "provider rejected credentials" }),
-    };
-    const { context, cap } = makeContext(env, { adapterModule });
-    expect(await runAiCommand({ kind: "ai", action: "test", json: false }, context)).toBe(1);
-    expect(cap.output()).toContain("Connection test failed");
-    expect(cap.output()).not.toContain(SECRET);
-  });
-
-  it("uses a hidden prompt fallback when no env key is present", async () => {
-    const env = baseEnv(dir);
-    await runAiCommand(configureCommand, makeContext(env).context);
-    let promptProvider = "";
-    let promptEnv = "";
-    let receivedKey = "";
-    const adapterModule = {
-      testConnection: async (request: { apiKey: string }) => {
-        receivedKey = request.apiKey;
-        return { ok: true, message: "ok" };
-      },
-    };
-    const { context, cap } = makeContext(env, {
-      adapterModule,
-      promptSecret: async (id: string, envName: string) => {
-        promptProvider = id;
-        promptEnv = envName;
-        return SECRET;
-      },
-    });
-    expect(await runAiCommand({ kind: "ai", action: "test", json: false }, context)).toBe(0);
-    expect(promptProvider).toBe(provider.id);
-    expect(promptEnv).toBe(providerKeyEnvName(provider.id));
-    expect(receivedKey).toBe(SECRET);
-    expect(cap.output()).not.toContain(SECRET);
-  });
-
-  it("analyzes .txt and .arec text inputs through adapter exports with redaction", async () => {
-    const env = baseEnv(dir, { [providerKeyEnvName(provider.id)]: SECRET });
-    await runAiCommand(configureCommand, makeContext(env).context);
+    await configureForTests(env);
     const inputPath = join(dir, "note.txt");
-    await writeFile(inputPath, "visible recording notes");
-    let seenRequest: { content?: string; filename?: string; format?: string; apiKey?: string } = {};
-    const adapterModule = {
-      analyzeInput: async (request: { content: string; filename: string; format: string; apiKey: string }) => {
-        seenRequest = request;
-        return { text: `summary of ${request.content}`, meta: { apiKey: request.apiKey } };
-      },
-    };
-    const { context, cap } = makeContext(env, { adapterModule });
-    expect(await runAiCommand({ kind: "ai", action: "analyze", file: inputPath, json: true }, context)).toBe(0);
-    expect(seenRequest).toMatchObject({
-      content: "visible recording notes",
-      filename: "note.txt",
-      format: "text",
-      apiKey: SECRET,
+    const content = "visible recording notes";
+    await writeFile(inputPath, content);
+    const calls: CapturedRequest[] = [];
+    const { context, cap } = makeContext(env, {
+      fetch: recordingFetch(calls, () => anthropicReply("Summary of notes")),
     });
+    expect(await runAiCommand({ kind: "ai", action: "analyze", file: inputPath, json: true }, context)).toBe(0);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe("https://api.example.test/v1/messages");
+    expect(calls[0].headers["x-api-key"]).toBe(SECRET);
+    const bodyText = JSON.stringify(calls[0].body);
+    expect(bodyText).toContain(content);
+    expect(bodyText).toContain('<clopsie-input kind=\\"text\\">');
+
     const output = cap.output();
     expect(output).not.toContain(SECRET);
     const json = JSON.parse(output) as {
@@ -342,33 +386,111 @@ describe("ai test and analyze integration points", () => {
       provider: string;
       model: string;
       filename: string;
-      analysis: { text: string; meta: { apiKey: string } };
+      protocol: string;
+      inputKind: string;
+      inputCharacters: number;
+      text: string;
+      responseModel: string;
     };
     expect(json.ok).toBe(true);
     expect(json.provider).toBe(provider.id);
     expect(json.model).toBe(model.id);
     expect(json.filename).toBe("note.txt");
-    expect(json.analysis.text).toBe("summary of visible recording notes");
-    expect(json.analysis.meta.apiKey).toBe("[REDACTED]");
+    expect(json.protocol).toBe("anthropic-messages");
+    expect(json.inputKind).toBe("text");
+    expect(json.inputCharacters).toBe(content.length);
+    expect(json.text).toBe("Summary of notes");
+    expect(json.responseModel).toBe(model.id);
   });
 
-  it("rejects video inputs and missing files without calling adapters", async () => {
+  it("sends .arec JSON files as arec-metadata and never reads video", async () => {
+    const env = baseEnv(dir, { [providerKeyEnvName(provider.id)]: SECRET });
+    await configureForTests(env);
+    const arecPath = join(dir, "recording.arec");
+    await writeFile(
+      arecPath,
+      JSON.stringify({
+        metadata: { title: "Demo recording", recording_id: "rec-1", duration_ms: 2500 },
+        status: { stage: "ready", message: "Ready" },
+        transcript: { segments: [{ start_ms: 0, text: "hello from transcript" }] },
+      }),
+    );
+    const calls: CapturedRequest[] = [];
+    const { context, cap } = makeContext(env, {
+      fetch: recordingFetch(calls, () => anthropicReply("AREC summary")),
+    });
+    expect(await runAiCommand({ kind: "ai", action: "analyze", file: arecPath, json: true }, context)).toBe(0);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].headers["x-api-key"]).toBe(SECRET);
+    const bodyText = JSON.stringify(calls[0].body);
+    expect(bodyText).toContain("Demo recording");
+    expect(bodyText).toContain("hello from transcript");
+    expect(bodyText).toContain("arec-metadata");
+
+    const json = JSON.parse(cap.output()) as { inputKind: string; text: string; filename: string };
+    expect(json.inputKind).toBe("arec-metadata");
+    expect(json.text).toBe("AREC summary");
+    expect(json.filename).toBe("recording.arec");
+    expect(cap.output()).not.toContain(SECRET);
+  });
+
+  it("rejects non-JSON AREC, binary inputs, video paths, and missing files before fetch", async () => {
     const env = baseEnv(dir, { CLOPSIE_API_KEY: SECRET });
-    await runAiCommand(configureCommand, makeContext(env).context);
-    let called = false;
-    const adapterModule = {
-      analyzeInput: async () => {
-        called = true;
-        return { text: "should not run" };
-      },
-    };
-    const { context } = makeContext(env, { adapterModule });
+    await configureForTests(env);
+    const calls: CapturedRequest[] = [];
+    const context = makeContext(env, { fetch: recordingFetch(calls) }).context;
+
+    const badArec = join(dir, "bad.arec");
+    await writeFile(badArec, "# not json metadata");
+    await expect(
+      runAiCommand({ kind: "ai", action: "analyze", file: badArec, json: false }, context),
+    ).rejects.toThrow("AREC JSON metadata");
+
+    const binaryArec = join(dir, "binary.arec");
+    await writeFile(binaryArec, Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]));
+    await expect(
+      runAiCommand({ kind: "ai", action: "analyze", file: binaryArec, json: false }, context),
+    ).rejects.toThrow("binary or video-like");
+
+    const binaryText = join(dir, "binary.txt");
+    await writeFile(binaryText, Buffer.from([0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x00, 0x77, 0x6f, 0x72, 0x6c, 0x64]));
+    await expect(
+      runAiCommand({ kind: "ai", action: "analyze", file: binaryText, json: false }, context),
+    ).rejects.toThrow("binary or video-like");
+
+    const videoMetadata = join(dir, "video-ref.arec");
+    await writeFile(videoMetadata, JSON.stringify({ title: "Clip", videoPath: "recording.mp4" }));
+    await expect(
+      runAiCommand({ kind: "ai", action: "analyze", file: videoMetadata, json: false }, context),
+    ).rejects.toThrow("MP4/video file paths are not accepted");
+
     await expect(
       runAiCommand({ kind: "ai", action: "analyze", file: join(dir, "clip.mp4"), json: false }, context),
     ).rejects.toThrow("only .arec or .txt");
+
     await expect(
       runAiCommand({ kind: "ai", action: "analyze", file: join(dir, "missing.txt"), json: false }, context),
     ).rejects.toThrow("could not read analysis input");
-    expect(called).toBe(false);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("redacts provider errors from analyzeInput", async () => {
+    const env = baseEnv(dir, { [providerKeyEnvName(provider.id)]: SECRET });
+    await configureForTests(env);
+    const inputPath = join(dir, "note.txt");
+    await writeFile(inputPath, "visible notes");
+    const calls: CapturedRequest[] = [];
+    const failingFetch = recordingFetch(calls, () =>
+      jsonResponse({ error: { message: `server error with ${SECRET}` } }, 500, "Internal Server Error"),
+    );
+    const { context } = makeContext(env, { fetch: failingFetch });
+    const error = await runAiCommand(
+      { kind: "ai", action: "analyze", file: inputPath, json: false },
+      context,
+    ).catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain("HTTP 500");
+    expect((error as Error).message).not.toContain(SECRET);
+    expect(calls).toHaveLength(1);
   });
 });

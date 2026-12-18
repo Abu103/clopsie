@@ -39,7 +39,7 @@ describe("config validation and persistence", () => {
           provider: "anthropic",
           model: "claude-opus-4-6",
           endpoint: "https://api.example.test/v1",
-          protocol: "anthropic",
+          protocol: "anthropic-messages",
           headers: { "X-Title": "Clopsie" },
           updatedAt: "2026-01-02T03:04:05.000Z",
         },
@@ -51,7 +51,7 @@ describe("config validation and persistence", () => {
         provider: "anthropic",
         model: "claude-opus-4-6",
         endpoint: "https://api.example.test/v1",
-        protocol: "anthropic",
+        protocol: "anthropic-messages",
         headers: { "X-Title": "Clopsie" },
         updatedAt: "2026-01-02T03:04:05.000Z",
       });
@@ -110,9 +110,12 @@ describe("option validation", () => {
     expect(() => validateEndpoint("https://example.test/v1?api_key=secret")).toThrow("embed credentials");
   });
 
-  it("validates protocol names", () => {
-    expect(validateProtocol("OpenAI-Compatible")).toBe("openai-compatible");
-    expect(() => validateProtocol("bad protocol")).toThrow("short identifier");
+  it("validates protocol names and aliases", () => {
+    expect(validateProtocol("OpenAI-Compatible")).toBe("openai-chat-completions");
+    expect(validateProtocol("anthropic")).toBe("anthropic-messages");
+    expect(validateProtocol("google-gemini-generate-content")).toBe("google-gemini-generate-content");
+    expect(validateProtocol("gemini")).toBe("google-gemini-generate-content");
+    expect(() => validateProtocol("bad protocol")).toThrow("--protocol must be one of");
   });
 
   it("parses safe headers and rejects credential headers", () => {
