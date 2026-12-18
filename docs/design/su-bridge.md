@@ -630,3 +630,14 @@ Acceptance mapping from #20: section 5.11. Root helper is report-only, clearly l
 - Magisk DenyList and Shamiko roles: Magisk documentation and Android security handbook notes (DenyList mount namespace isolation; no hiding from TEE-signed attestation)
 - Clopsie local contracts and code: `docs/contracts/link-v1.md`, `docs/contracts/agent-bridge-v1.md`, `android/app/src/main/java/org/clopsie/app/privilege/PrivilegeManager.kt`, `PrivilegeModels.kt`, `docs/decisions/android-ui-framework.md`
 - Skills applied: `ui-ux-pro-max` (`data/stacks/jetpack-compose.csv`, `data/ux-guidelines.csv`), `design-taste-frontend`, `ponytail-audit`
+
+## Parent decisions (2026-12-19)
+
+1. Q1 `pm default-state`: probe on the A03 during implementation; if unsupported, save the exact prior enabled state (`pm list packages -d -u`) and restore with `pm enable` / `pm disable-user`.
+2. Q2 `app_process` launch: keep the su shim behind a `BrokerLauncher` interface and probe on the A03. A native launcher or Shizuku `UserService` is a fallback, never a silent shell fallback.
+3. Q3 Shizuku launch: keep the pinned `newProcess` reflection behind the launch interface for the first implementation; evaluate `UserService` later.
+4. Q4 toybox tar flags: probe on the A03; degrade to supported flags and document reduced fidelity instead of guessing.
+5. Q5 privileged recording migration: follow-up, not part of bridge v1.
+6. Q6 navigation: Settings entry with a full-screen Power tools hub, not a sixth tab.
+7. Q7 backup scope: v1 excludes external `/sdcard/Android/data` and APK files.
+8. Q8 audit retention: 2 MiB x 3 JSONL with text export is sufficient.
