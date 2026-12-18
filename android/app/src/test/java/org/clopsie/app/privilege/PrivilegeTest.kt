@@ -38,7 +38,7 @@ class PrivilegeTest {
                 "screenrecord",
                 "--size", "576x1280",
                 "--bit-rate", "5000000",
-                "--time-limit", "0",
+                "--time-limit", "180",
                 "/sdcard/Movies/Clopsie/clopsie-1/recording-part-1.mp4",
             ),
             ScreenrecordCommands.buildArgs(spec),
@@ -63,7 +63,7 @@ class PrivilegeTest {
             outputPath = "/storage/emulated/0/Android/data/org.clopsie.app/files/it's here.mp4",
         )
         assertEquals(
-            "'screenrecord' '--size' '1920x1080' '--bit-rate' '10000000' '--time-limit' '0' " +
+            "'screenrecord' '--size' '1920x1080' '--bit-rate' '10000000' '--time-limit' '180' " +
                 "'/storage/emulated/0/Android/data/org.clopsie.app/files/it'\\''s here.mp4'",
             ScreenrecordCommands.buildShell(spec),
         )

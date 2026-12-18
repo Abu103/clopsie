@@ -205,6 +205,13 @@ object ScreenrecordCommands {
     /** Per-invocation cap many Android builds enforce; chaining kicks in after this. */
     const val SEGMENT_MIN_MS = 60_000L
 
+    /**
+     * Per-invocation time limit in seconds. Android 13 rejects `0` with
+     * "Time limit 0s outside acceptable range [1,180]", so ask for the
+     * documented maximum explicitly and chain segments.
+     */
+    const val SEGMENT_SECONDS = 180
+
     data class Spec(
         val width: Int,
         val height: Int,
@@ -220,7 +227,7 @@ object ScreenrecordCommands {
             "screenrecord",
             "--size", "${spec.width}x${spec.height}",
             "--bit-rate", spec.bitRateBps.toString(),
-            "--time-limit", "0",
+            "--time-limit", SEGMENT_SECONDS.toString(),
             spec.outputPath,
         )
     }
