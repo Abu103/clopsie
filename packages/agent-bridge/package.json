@@ -1,0 +1,37 @@
+{
+  "name": "@clopsie/agent-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "PC-side MCP stdio server and pinned Link-TLS client for the Clopsie Agent Bridge v1 contract.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "clopsie-agent-bridge": "dist/mcp-server.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "README.md"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "start": "node dist/mcp-server.js"
+  },
+  "dependencies": {
+    "@clopsie/link-core": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.6.0",
+    "vitest": "^4.1.4"
+  },
+  "engines": {
+    "node": ">=20.19"
+  }
+}
