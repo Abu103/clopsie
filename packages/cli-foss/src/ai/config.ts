@@ -1,7 +1,7 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { PROVIDER_PROTOCOLS, type ProviderProtocol } from "@clopsie/ai-catalog";
+import { isLoopbackHostname, PROVIDER_PROTOCOLS, type ProviderProtocol } from "@clopsie/ai-catalog";
 import { isSensitiveHeaderName } from "./redact.js";
 import type { Env } from "./keys.js";
 
@@ -124,6 +124,11 @@ export function validateEndpoint(raw: string): string {
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw new Error("--endpoint must use http or https");
+  }
+  if (url.protocol === "http:" && !isLoopbackHostname(url.hostname)) {
+    throw new Error(
+      "--endpoint must use https; plain http is only allowed for loopback hosts (localhost, 127.0.0.1, ::1)",
+    );
   }
   if (url.username || url.password) {
     throw new Error("--endpoint must not contain embedded credentials; API keys are read from environment or hidden prompt");

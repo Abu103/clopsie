@@ -9,6 +9,8 @@ export type ProviderErrorCode =
   | "network-error"
   | "http-error"
   | "invalid-response"
+  | "response-too-large"
+  | "too-many-redirects"
   | "analysis-input-rejected";
 
 export interface ProviderErrorInfo {

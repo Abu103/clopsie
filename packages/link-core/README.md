@@ -60,8 +60,11 @@ and `bundleId` requirements for bundle members.
   file with atomic replacement, keyed by device id with fingerprint/name
   lookup, update, and revocation (`remove`).
 - `PairingManager` creates 4-12 digit numeric one-time codes (default 6 digits,
-  TTL 120 s, 5 attempts), compares them timing-safely, expires them, and
-  consumes a code on first success.
+  TTL 120 s, 5 attempts) plus optional QR secrets, enforces expiry, attempt
+  limits, and sliding-window rate limiting, and tracks SPAKE2 attempts
+  (`beginSpake2Attempt`, `failSpake2Attempt`, `completeSpake2`). Pairing codes
+  and secrets never cross the wire; legacy plaintext code verification was
+  removed.
 
 Pairing flow: the host calls `LinkNode.beginPairing()` (showing `code` and
 `fingerprint`, or a QR payload with `secret`), the client calls
@@ -261,9 +264,11 @@ Methods:
   Start `listen()` so the other device can connect and run SPAKE2 pairing.
 - `pairWithPeer({ code? | qr? | secret?, host?, port?, manual?, tailscale?, serial?, devicePort?, fingerprint?, transport?, timeoutMs?, expectedSas?, onSas? })`
   performs client-side TLS pinning + `hello` + SPAKE2 and persists the host on
-  `pair.accept` with the host confirmation MAC verified. `serial` (or
-  `--transport adb` with an authorized device) pairs through an `adb forward`
-  tunnel instead of `host:port`.
+  `pair.accept` with the host confirmation MAC verified. The host persists
+  the client's observed remote IP (normalizing IPv4-mapped IPv6) with the
+  default Link port so a later host process can initiate `send`/`pull` back
+  to the client. `serial` (or `--transport adb` with an authorized device)
+  pairs through an `adb forward` tunnel instead of `host:port`.
 - `explainDiscovery({ timeoutMs?, manual?, include*? }) -> Promise<DiscoveryReport>`
   returns `{ peers, sources, diagnostics, generatedAt }` for `--explain`.
 - `listen({ host?, port?, mdns? }) -> Promise<{ host, port, close() }>`

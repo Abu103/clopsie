@@ -5,6 +5,8 @@ import {
   createMemorySecretProvider,
   executeProviderRequest,
   inferProviderProtocol,
+  MAX_HTTP_REDIRECTS,
+  MAX_PROVIDER_RESPONSE_BYTES,
   parseAnthropicMessagesResponse,
   parseGeminiGenerateContentResponse,
   parseOpenAiChatResponse,
@@ -26,6 +28,25 @@ function jsonResponse(status: number, body: unknown, statusText = ""): FetchLike
     async text() {
       return text;
     },
+  };
+}
+
+function streamedResponse(
+  chunks: Array<string | Uint8Array>,
+  options: { status?: number; statusText?: string; headers?: Record<string, string> } = {},
+): FetchLikeResponse {
+  const status = options.status ?? 200;
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    statusText: options.statusText ?? "",
+    ...(options.headers === undefined ? {} : { headers: options.headers }),
+    async text() {
+      throw new Error("text() must not be called for a streamed body");
+    },
+    body: (async function* () {
+      for (const chunk of chunks) yield chunk;
+    })(),
   };
 }
 
@@ -222,6 +243,30 @@ describe("provider request builders", () => {
     ).toThrow(/secretRef/);
   });
 
+  it("requires https for provider endpoints except loopback hosts", () => {
+    const base = { protocol: "openai-chat-completions" as const, model: "demo" };
+    expect(() =>
+      validateProviderConfig({ ...base, endpoint: "http://api.example.test/v1" }),
+    ).toThrow(/must use https.*loopback/i);
+    expect(() => validateProviderConfig({ ...base, endpoint: "http://127.0.0.2/v1" })).toThrow(
+      /loopback/i,
+    );
+    expect(() =>
+      validateProviderConfig({ ...base, endpoint: "http://localhost.api.example.test/v1" }),
+    ).toThrow(/loopback/i);
+    expect(() =>
+      validateProviderConfig({ ...base, endpoint: "http://user:pass@localhost:11434/v1" }),
+    ).toThrow(/credentials/);
+    for (const endpoint of [
+      "http://localhost:11434/v1",
+      "http://127.0.0.1:11434/v1",
+      "http://[::1]:11434/v1",
+    ]) {
+      expect(validateProviderConfig({ ...base, endpoint }).endpoint).toBe(endpoint);
+      expect(buildProviderUrl({ ...base, endpoint })).toBe(`${endpoint}/chat/completions`);
+    }
+  });
+
   it("infers a default protocol from catalog metadata", () => {
     expect(inferProviderProtocol({ id: "anthropic" })).toBe("anthropic-messages");
     expect(inferProviderProtocol({ id: "google", npm: "@ai-sdk/google" })).toBe(
@@ -369,6 +414,133 @@ describe("connection test and request execution", () => {
     expect(headers?.Authorization).toBeUndefined();
   });
 
+  it("reads a provider reply from a streamed body without calling text()", async () => {
+    const payload = JSON.stringify({
+      model: "demo-model",
+      choices: [{ message: { content: "streamed OK" }, finish_reason: "stop" }],
+    });
+    const fakeFetch: FetchLike = async () =>
+      streamedResponse([payload.slice(0, 17), Buffer.from(payload.slice(17), "utf8")]);
+    const result = await testProviderConnection(config, {
+      fetch: fakeFetch,
+      secretProvider: createMemorySecretProvider({ DEMO_KEY: API_KEY }),
+    });
+    expect(result.reply).toBe("streamed OK");
+  });
+
+  it("enforces the provider response byte cap on streamed bodies and aborts immediately", async () => {
+    let aborted = false;
+    let cancelled = false;
+    let reads = 0;
+    const chunk = new Uint8Array(64 * 1024);
+    const fakeFetch: FetchLike = async (_url, init) => {
+      init.signal.addEventListener("abort", () => {
+        aborted = true;
+      }, { once: true });
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        async text() {
+          throw new Error("text() must not be called for a streamed body");
+        },
+        body: {
+          getReader() {
+            return {
+              async read() {
+                reads += 1;
+                return { done: false, value: chunk };
+              },
+              cancel() {
+                cancelled = true;
+                return Promise.resolve();
+              },
+              releaseLock() {},
+            };
+          },
+        },
+      };
+    };
+    const error = await testProviderConnection(config, {
+      fetch: fakeFetch,
+      secretProvider: createMemorySecretProvider({ DEMO_KEY: API_KEY }),
+    }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ProviderError);
+    expect(error).toMatchObject({ code: "response-too-large", provider: "openai-chat-completions" });
+    expect((error as Error).message).toContain(`maximum ${MAX_PROVIDER_RESPONSE_BYTES} bytes`);
+    expect(reads).toBe(Math.floor(MAX_PROVIDER_RESPONSE_BYTES / chunk.byteLength) + 1);
+    expect(aborted).toBe(true);
+    expect(cancelled).toBe(true);
+  });
+
+  it("caps provider redirects and refuses plain http redirect targets", async () => {
+    const seen: Array<{ url: string; redirect?: string }> = [];
+    const loopingFetch: FetchLike = async (url, init) => {
+      seen.push({ url, redirect: init.redirect });
+      return {
+        ok: false,
+        status: 302,
+        statusText: "Found",
+        headers: { location: "https://api.example.test/next" },
+        text: async () => "",
+      };
+    };
+    const redirectError = await testProviderConnection(config, {
+      fetch: loopingFetch,
+      secretProvider: createMemorySecretProvider({ DEMO_KEY: API_KEY }),
+    }).catch((caught: unknown) => caught);
+    expect(redirectError).toBeInstanceOf(ProviderError);
+    expect(redirectError).toMatchObject({ code: "too-many-redirects" });
+    expect(seen).toHaveLength(MAX_HTTP_REDIRECTS + 1);
+    expect(seen.every((call) => call.redirect === "manual")).toBe(true);
+
+    let insecureCalls = 0;
+    const insecureFetch: FetchLike = async () => {
+      insecureCalls += 1;
+      return {
+        ok: false,
+        status: 302,
+        statusText: "Found",
+        headers: { location: "http://insecure.example/v1/chat/completions" },
+        text: async () => "",
+      };
+    };
+    await expect(
+      testProviderConnection(config, {
+        fetch: insecureFetch,
+        secretProvider: createMemorySecretProvider({ DEMO_KEY: API_KEY }),
+      }),
+    ).rejects.toMatchObject({ code: "invalid-url" });
+    expect(insecureCalls).toBe(1);
+  });
+
+  it("follows a bounded redirect and strips credential headers across origins", async () => {
+    const calls: Array<{ url: string; method: string; headers: Record<string, string> }> = [];
+    const fakeFetch: FetchLike = async (url, init) => {
+      calls.push({ url, method: init.method, headers: init.headers });
+      if (calls.length === 1) {
+        return {
+          ok: false,
+          status: 307,
+          statusText: "Temporary Redirect",
+          headers: { location: "https://other.example/v1/chat/completions" },
+          text: async () => "",
+        };
+      }
+      return jsonResponse(200, { model: "demo-model", choices: [{ message: { content: "redirected" } }] });
+    };
+    const result = await testProviderConnection(config, {
+      fetch: fakeFetch,
+      secretProvider: createMemorySecretProvider({ DEMO_KEY: API_KEY }),
+    });
+    expect(result.reply).toBe("redirected");
+    expect(calls).toHaveLength(2);
+    expect(calls[0].headers.Authorization).toBe(`Bearer ${API_KEY}`);
+    expect(calls[1].url).toBe("https://other.example/v1/chat/completions");
+    expect(calls[1].method).toBe("POST");
+    expect(calls[1].headers.Authorization).toBeUndefined();
+  });
+
   it("redacts the API key from HTTP error messages", async () => {
     const fakeFetch: FetchLike = async () =>
       jsonResponse(
@@ -451,6 +623,49 @@ describe("connection test and request execution", () => {
     expect(echoed.text).toContain("[REDACTED]");
     expect(echoed.text).not.toContain(API_KEY);
     expect(JSON.stringify(echoed)).not.toContain(API_KEY);
+  });
+
+  it("aborts a streamed provider response when the caller signal is aborted", async () => {
+    const controller = new AbortController();
+    let cancelled = false;
+    const fakeFetch: FetchLike = async (_url, init) => ({
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      async text() {
+        return "";
+      },
+      body: {
+        getReader() {
+          return {
+            read() {
+              return new Promise<{ done: boolean; value?: Uint8Array | string }>((_resolve, reject) => {
+                init.signal.addEventListener(
+                  "abort",
+                  () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+                  { once: true },
+                );
+              });
+            },
+            cancel() {
+              cancelled = true;
+              return Promise.resolve();
+            },
+            releaseLock() {},
+          };
+        },
+      },
+    });
+    const pending = testProviderConnection(config, {
+      fetch: fakeFetch,
+      secretProvider: createMemorySecretProvider({ DEMO_KEY: API_KEY }),
+      signal: controller.signal,
+    }).catch((caught: unknown) => caught);
+    setTimeout(() => controller.abort(), 10);
+    const error = await pending;
+    expect(error).toBeInstanceOf(ProviderError);
+    expect(error).toMatchObject({ code: "aborted", provider: "openai-chat-completions" });
+    expect(cancelled).toBe(true);
   });
 
   it("enforces an explicit timeout, aborts the request, and reports cleanly", async () => {

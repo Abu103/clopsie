@@ -8,6 +8,7 @@ import {
   CATALOG_PROVENANCE_FILE,
   CATALOG_SNAPSHOT_FILE,
   COMPACT_CATALOG_FILE,
+  MAX_HTTP_REDIRECTS,
   modelsDevApiToCatalog,
   parseCatalogSnapshotPayload,
   refreshCatalog,
@@ -318,6 +319,199 @@ describe("catalog refresh", () => {
     const timeoutError = caught as CatalogRefreshError;
     expect(timeoutError.code).toBe("catalog-timeout");
     expect(timeoutError.message).toContain("timed out after 20 ms");
+  });
+
+  it("reassembles streamed catalog responses in chunks", async () => {
+    const dir = await makeTempDir();
+    const parts = [upstreamText.slice(0, 12), Buffer.from(upstreamText.slice(12), "utf8")];
+    const streamedFetch: FetchLike = async () => ({
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      async text() {
+        throw new Error("text() must not be called for a streamed body");
+      },
+      body: (async function* () {
+        for (const part of parts) yield part;
+      })(),
+    });
+    const result = await refreshCatalog({
+      dataDir: dir,
+      fetch: streamedFetch,
+      now: "2026-12-18T12:34:56.000Z",
+      url: "https://models.dev/api.json",
+    });
+    expect(result.stats).toEqual({ providers: 2, models: 3 });
+    expect(await readFile(result.snapshotPath, "utf8")).toBe(upstreamText);
+  });
+
+  it("aborts streamed catalog responses as soon as the byte limit is exceeded", async () => {
+    const dir = await makeTempDir();
+    let aborted = false;
+    let cancelled = false;
+    let reads = 0;
+    const oversizedFetch: FetchLike = async (_url, init) => {
+      init.signal.addEventListener(
+        "abort",
+        () => {
+          aborted = true;
+        },
+        { once: true },
+      );
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        headers: { "content-type": "application/json" },
+        async text() {
+          throw new Error("text() must not be called for a streamed body");
+        },
+        body: {
+          getReader() {
+            return {
+              async read() {
+                reads += 1;
+                return { done: false, value: "x".repeat(64) };
+              },
+              cancel() {
+                cancelled = true;
+                return Promise.resolve();
+              },
+              releaseLock() {},
+            };
+          },
+        },
+      };
+    };
+    await expect(
+      refreshCatalog({ dataDir: dir, fetch: oversizedFetch, maxBytes: 100 }),
+    ).rejects.toMatchObject({ code: "catalog-too-large" });
+    expect(reads).toBe(2);
+    expect(aborted).toBe(true);
+    expect(cancelled).toBe(true);
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it("counts UTF-8 bytes rather than UTF-16 code units for the streamed cap", async () => {
+    const dir = await makeTempDir();
+    const multibyteFetch: FetchLike = async () => ({
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      async text() {
+        return "你好";
+      },
+      body: (async function* () {
+        yield "你好";
+      })(),
+    });
+    // "你好" is 6 UTF-8 bytes but only 2 UTF-16 code units.
+    await expect(
+      refreshCatalog({ dataDir: dir, fetch: multibyteFetch, maxBytes: 5 }),
+    ).rejects.toMatchObject({ code: "catalog-too-large" });
+  });
+
+  it("caps catalog refresh redirects and rejects redirect loops", async () => {
+    const dir = await makeTempDir();
+    const calls: Array<{ url: string; redirect?: string }> = [];
+    const loopingFetch: FetchLike = async (url, init) => {
+      calls.push({ url, redirect: init.redirect });
+      return {
+        ok: false,
+        status: 302,
+        statusText: "Found",
+        headers: { location: `https://models.dev/redirect-${calls.length}` },
+        text: async () => "",
+      };
+    };
+    await expect(refreshCatalog({ dataDir: dir, fetch: loopingFetch })).rejects.toMatchObject({
+      code: "catalog-too-many-redirects",
+    });
+    expect(calls).toHaveLength(MAX_HTTP_REDIRECTS + 1);
+    expect(calls.every((call) => call.redirect === "manual")).toBe(true);
+  });
+
+  it("keeps timeouts working while reading a streamed body", async () => {
+    const dir = await makeTempDir();
+    let aborted = false;
+    const hangingBodyFetch: FetchLike = async (_url, init) => {
+      init.signal.addEventListener(
+        "abort",
+        () => {
+          aborted = true;
+        },
+        { once: true },
+      );
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        async text() {
+          return "";
+        },
+        body: {
+          getReader() {
+            return {
+              read() {
+                return new Promise<{ done: boolean; value?: Uint8Array | string }>((_resolve, reject) => {
+                  init.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+                });
+              },
+              cancel() {
+                return Promise.resolve();
+              },
+              releaseLock() {},
+            };
+          },
+        },
+      };
+    };
+    await expect(
+      refreshCatalog({ dataDir: dir, fetch: hangingBodyFetch, timeoutMs: 25 }),
+    ).rejects.toMatchObject({ code: "catalog-timeout" });
+    expect(aborted).toBe(true);
+  });
+
+  it("aborts a streamed catalog body when the caller signal is aborted", async () => {
+    const dir = await makeTempDir();
+    const controller = new AbortController();
+    let cancelled = false;
+    const hangingBodyFetch: FetchLike = async (_url, init) => {
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        async text() {
+          return "";
+        },
+        body: {
+          getReader() {
+            return {
+              read() {
+                return new Promise<{ done: boolean; value?: Uint8Array | string }>((_resolve, reject) => {
+                  init.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+                });
+              },
+              cancel() {
+                cancelled = true;
+                return Promise.resolve();
+              },
+              releaseLock() {},
+            };
+          },
+        },
+      };
+    };
+    const pending = refreshCatalog({
+      dataDir: dir,
+      fetch: hangingBodyFetch,
+      signal: controller.signal,
+    }).catch((caught: unknown) => caught);
+    setTimeout(() => controller.abort(), 10);
+    const error = await pending;
+    expect(error).toBeInstanceOf(CatalogRefreshError);
+    expect(error).toMatchObject({ code: "catalog-aborted" });
+    expect(cancelled).toBe(true);
   });
 });
 

@@ -6,6 +6,7 @@ import {
   encodePairingQr,
   exchangeHello,
   FrameStream,
+  LINK_DEFAULT_PORT,
   type DiscoveredPeer,
   type LinkDevice,
   type LinkNode,
@@ -89,6 +90,65 @@ describe("LinkNode SPAKE2 pairing and QR", () => {
     expect(hostSas[0]).toBe(clientSas[0]);
     expect(hostSas[0]).toMatch(/^\d{6}$/);
   });
+
+  it("persists the client endpoint on the host so a fresh host process can send to the client", async () => {
+    const root = await makeTempDir();
+    tempDirs.push(root);
+    const hostStateDir = join(root, "host-state");
+    const clientStateDir = join(root, "client-state");
+    const hostOptions: LinkNodeOptions = {
+      device: pcDevice,
+      stateDir: hostStateDir,
+      destinationDir: join(root, "host-dest"),
+      adb: { enabled: false },
+    };
+    const host = await createLinkNode(hostOptions);
+    const client = await createLinkNode({
+      device: phoneDevice,
+      stateDir: clientStateDir,
+      destinationDir: join(root, "client-dest"),
+      adb: { enabled: false },
+    });
+    nodes.push(host, client);
+    const clientTexts: string[] = [];
+    client.on("text", (event: { message: { body: string } }) => clientTexts.push(event.message.body));
+
+    const clientListen = await client.listen({ host: "127.0.0.1", port: LINK_DEFAULT_PORT });
+    expect(clientListen.port).toBe(LINK_DEFAULT_PORT);
+    const hostListen = await host.listen({ host: "127.0.0.1", port: 0 });
+    const invite = host.beginPairing();
+    const paired = await client.pairWithPeer({
+      host: "127.0.0.1",
+      port: hostListen.port,
+      code: invite.code,
+      fingerprint: host.fingerprint,
+    });
+    expect(paired.device.id).toBe(pcDevice.id);
+    const hostPeer = host.peerStore.get(phoneDevice.id);
+    expect(hostPeer?.lastLan).toEqual({ host: "127.0.0.1", port: LINK_DEFAULT_PORT });
+    expect(hostPeer?.endpoints).toEqual([
+      expect.objectContaining({
+        transport: "lan",
+        host: "127.0.0.1",
+        port: LINK_DEFAULT_PORT,
+        source: "pairing",
+      }),
+    ]);
+
+    await host.close();
+    const hostIndex = nodes.indexOf(host);
+    if (hostIndex >= 0) nodes.splice(hostIndex, 1);
+
+    const freshHost = await createLinkNode(hostOptions);
+    nodes.push(freshHost);
+    expect(freshHost.peerStore.get(phoneDevice.id)?.lastLan).toEqual({
+      host: "127.0.0.1",
+      port: LINK_DEFAULT_PORT,
+    });
+    await freshHost.sendText(phoneDevice.id, "host to phone");
+    await waitFor(() => clientTexts.includes("host to phone"));
+    expect(clientTexts).toEqual(["host to phone"]);
+  }, 10_000);
 
   it("rejects a tampered QR fingerprint and persists no peer", async () => {
     const host = await makeNode(phoneDevice);

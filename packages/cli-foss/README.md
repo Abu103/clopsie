@@ -57,7 +57,7 @@ clopsie link text <message> --to <device> [--transport auto|adb|lan]
 
 `ai providers` and `ai models` read the bundled models.dev catalog from `@clopsie/ai-catalog` and support case-insensitive search and `--json` output.
 
-`ai configure` validates the provider and model against the catalog, resolves the protocol (`openai-chat-completions`, `anthropic-messages`, or `google-gemini-generate-content`) from `--protocol` or `inferProviderProtocol`, resolves the endpoint from `--endpoint`, the catalog provider API URL, or the protocol default, and validates optional safe extra headers through the catalog's `validateProviderConfig`. Short aliases such as `anthropic`, `gemini`, and `openai-compatible` are accepted and stored canonically. The selection is written to:
+`ai configure` validates the provider and model against the catalog, resolves the protocol (`openai-chat-completions`, `anthropic-messages`, or `google-gemini-generate-content`) from `--protocol` or `inferProviderProtocol`, resolves the endpoint from `--endpoint`, the catalog provider API URL, or the protocol default, and validates optional safe extra headers through the catalog's `validateProviderConfig`. Endpoints must use `https`, except plain `http` on loopback hosts (`localhost`, `127.0.0.1`, or `::1`). Short aliases such as `anthropic`, `gemini`, and `openai-compatible` are accepted and stored canonically. The selection is written to:
 
 - `%APPDATA%\Clopsie\config.json` on Windows;
 - `~/.config/clopsie/config.json` on other platforms;

@@ -104,7 +104,12 @@ describe("config validation and persistence", () => {
 describe("option validation", () => {
   it("validates endpoints", () => {
     expect(validateEndpoint("https://api.example.test/v1")).toBe("https://api.example.test/v1");
+    expect(validateEndpoint("http://localhost:11434/v1")).toBe("http://localhost:11434/v1");
+    expect(validateEndpoint("http://127.0.0.1:11434/v1")).toBe("http://127.0.0.1:11434/v1");
+    expect(validateEndpoint("http://[::1]:11434/v1")).toBe("http://[::1]:11434/v1");
     expect(() => validateEndpoint("ftp://example.test")).toThrow("http or https");
+    expect(() => validateEndpoint("http://api.example.test/v1")).toThrow("loopback");
+    expect(() => validateEndpoint("http://127.0.0.2/v1")).toThrow("loopback");
     expect(() => validateEndpoint("not a url")).toThrow("valid http(s) URL");
     expect(() => validateEndpoint("https://user:pass@example.test/v1")).toThrow("embedded credentials");
     expect(() => validateEndpoint("https://example.test/v1?api_key=secret")).toThrow("embed credentials");
