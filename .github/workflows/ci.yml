@@ -1,0 +1,166 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  typescript:
+    name: TypeScript packages and license gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build core packages
+        run: pnpm run build:core
+
+      - name: Type-check core packages
+        run: pnpm run typecheck:core
+
+      - name: Test core packages
+        run: pnpm run test:core
+
+      - name: Check workflow action pins
+        run: pnpm run test:workflows
+
+      - name: Check licenses
+        run: pnpm run licenses
+
+  android:
+    name: Android Compose (unit tests, lint, debug APK)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+
+      - name: Install Android SDK 37.1 and build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          sdkmanager_bin="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$sdkmanager_bin" ]; then
+            sdkmanager_bin="$(command -v sdkmanager)"
+          fi
+          yes | "$sdkmanager_bin" --licenses >/dev/null || true
+          "$sdkmanager_bin" "platforms;android-37.1" "build-tools;36.0.0" "platform-tools"
+
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          gradle-version: "9.8.2"
+
+      - name: Run Android checks and assemble debug APK
+        working-directory: android
+        run: gradle --no-daemon --stacktrace :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+
+      - name: Collect APK and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist/clopsie-android-debug.apk
+          cd dist
+          sha256sum clopsie-android-debug.apk > clopsie-android-debug.apk.sha256
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clopsie-android-debug
+          path: dist/
+          if-no-files-found: error
+
+  windows-cli:
+    name: Windows x64 CLI (compile and smoke test)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build CLI dependencies and TypeScript
+        run: pnpm --filter "@clopsie/cli..." build
+
+      - name: Compile Windows executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          bun build packages/cli-foss/src/cli.ts --compile --target=bun-windows-x64 --outfile release/clopsie-windows-x64.exe
+
+      - name: Smoke test executable
+        shell: pwsh
+        run: |
+          $version = (& .\release\clopsie-windows-x64.exe --version) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "clopsie --version failed with exit code $LASTEXITCODE" }
+          if ($version.Trim() -ne "0.1.0") { throw "unexpected version output: $version" }
+          $help = (& .\release\clopsie-windows-x64.exe --help) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "clopsie --help failed with exit code $LASTEXITCODE" }
+          if ($help -notmatch "clopsie record") { throw "help output did not contain clopsie record" }
+          Write-Output "clopsie $($version.Trim()) smoke test passed"
+
+      - name: Package CLI with licenses
+        shell: pwsh
+        run: |
+          $stage = "dist/clopsie-windows-x64"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item release/clopsie-windows-x64.exe $stage
+          Copy-Item LICENSE, NOTICE, THIRD_PARTY_NOTICES.md $stage
+          Copy-Item packages/cli-foss/README.md "$stage/README.md"
+          $exeHash = (Get-FileHash release/clopsie-windows-x64.exe -Algorithm SHA256).Hash.ToLower()
+          "$exeHash  clopsie-windows-x64.exe" | Set-Content "$stage/clopsie-windows-x64.exe.sha256"
+          Compress-Archive -Path "$stage/*" -DestinationPath dist/clopsie-windows-x64.zip -Force
+          $zipHash = (Get-FileHash dist/clopsie-windows-x64.zip -Algorithm SHA256).Hash.ToLower()
+          "$zipHash  clopsie-windows-x64.zip" | Set-Content dist/clopsie-windows-x64.zip.sha256
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clopsie-windows-cli
+          path: |
+            dist/clopsie-windows-x64.zip
+            dist/clopsie-windows-x64.zip.sha256
+          if-no-files-found: error

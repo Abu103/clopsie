@@ -1,0 +1,21 @@
+{
+  "name": "clopsie",
+  "private": true,
+  "description": "Clopsie: local-first screen recorder for Android and Windows, with optional AI providers and direct phone-to-PC Link.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "packageManager": "pnpm@10.18.0",
+  "scripts": {
+    "build:core": "pnpm --filter @clopsie/ai-catalog --filter @clopsie/link-core --filter @clopsie/cli... build",
+    "typecheck:core": "pnpm --filter @clopsie/ai-catalog --filter @clopsie/link-core --filter @clopsie/cli... typecheck",
+    "test:core": "pnpm --filter @clopsie/ai-catalog --filter @clopsie/link-core --filter @clopsie/cli... test",
+    "test:workflows": "node scripts/workflow-pins.test.mjs",
+    "licenses": "node scripts/check-licenses.mjs",
+    "build": "pnpm run build:core",
+    "typecheck": "pnpm run typecheck:core",
+    "test": "pnpm run build:core && pnpm run test:core && pnpm run test:workflows && pnpm run licenses"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}

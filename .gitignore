@@ -1,0 +1,25 @@
+node_modules/
+dist/
+coverage/
+parity-failures/
+
+# Android / Gradle
+android/.gradle/
+android/.kotlin/
+android/local.properties
+android/**/build/
+android/**/*.iml
+.idea/
+*.hprof
+
+# Release outputs
+release/
+*.apk
+*.aab
+*.exe
+!gradle-wrapper.jar
+
+# Local tooling
+.DS_Store
+Thumbs.db
+*.log

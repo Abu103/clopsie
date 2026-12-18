@@ -1,0 +1,16 @@
+# Third-party notices
+
+Clopsie is licensed under Apache-2.0. It depends on and incorporates the following third-party works. Full license texts ship with the relevant dependencies and are reproduced in the Android app's About screen and release archives.
+
+| Component | Use | License | Notes |
+| --- | --- | --- | --- |
+| Clipy Local | Upstream source in this repository | Apache-2.0 | Copyright 2026 Clipy and contributors. See `NOTICE`. |
+| models.dev catalog | Bundled provider and model metadata (`packages/ai-catalog/data/models-dev.catalog.json`) | MIT | Source: https://github.com/anomalyco/models.dev. Copyright its contributors. |
+| AndroidX, Jetpack Compose, Material Components | Android UI and platform libraries | Apache-2.0 | Copyright The Android Open Source Project. |
+| Kotlin and kotlinx libraries | Android language and runtime libraries | Apache-2.0 | Copyright JetBrains s.r.o. and contributors. |
+| Bun | Windows CLI compile tool and embedded runtime | MIT | Copyright Oven SH and contributors. |
+| Node.js, pnpm, TypeScript, Vitest, Zod, seek-bzip | Build and test tooling or shared packages | MIT / ISC / Apache-2.0 | See lockfiles and package license metadata. Not all are shipped in binary artifacts. |
+| FFmpeg | External runtime prerequisite for Windows CLI recording | LGPL-2.1-or-later or GPL-2.0-or-later depending on the build | Not bundled or redistributed by Clopsie. Users install FFmpeg separately. |
+| Native Shell (NSH) | Not used in the base | Apache-2.0 | The pre-base NSH port was removed; see `docs/decisions/android-ui-framework.md`. |
+
+If a dependency is added, update this file and ensure `scripts/check-licenses.mjs` allows its license.

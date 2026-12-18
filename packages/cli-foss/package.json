@@ -1,0 +1,29 @@
+{
+  "name": "@clopsie/cli",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Clopsie: a local-only, account-free screen recorder CLI for Windows 11 and development hosts.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "clopsie": "dist/cli.js"
+  },
+  "main": "dist/cli.js",
+  "files": ["dist", "README.md"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@clipy/capture": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.6.0",
+    "vitest": "^4.1.4"
+  },
+  "engines": {
+    "node": ">=20.19"
+  }
+}
