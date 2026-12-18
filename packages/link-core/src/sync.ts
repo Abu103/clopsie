@@ -193,7 +193,7 @@ export class FrameStream {
     } catch {
       // ignore destroy races
     }
-    if (this.writable !== this.readable) {
+    if ((this.writable as unknown) !== (this.readable as unknown)) {
       try {
         this.writable.destroy(error);
       } catch {

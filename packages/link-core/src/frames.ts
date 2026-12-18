@@ -46,25 +46,28 @@ export function encodeJsonFrame(message: LinkControlMessage | unknown): Buffer {
 
 export function validateBinaryChunk(chunk: BinaryChunk): BinaryChunk {
   if (!chunk || typeof chunk !== "object") throw new ProtocolError("binary chunk must be an object");
-  if (!isUuidString(chunk.transferId)) {
+  const transferId: unknown = (chunk as { transferId?: unknown }).transferId;
+  if (!isUuidString(transferId)) {
     throw new ProtocolError("binary chunk transferId must be a 36-character UUID");
   }
-  if (!Number.isSafeInteger(chunk.offset) || chunk.offset < 0) {
+  const offset: unknown = (chunk as { offset?: unknown }).offset;
+  if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) {
     throw new ProtocolError("binary chunk offset must be a non-negative safe integer");
   }
-  if (!Buffer.isBuffer(chunk.data)) {
-    if (chunk.data instanceof Uint8Array) {
-      return { transferId: chunk.transferId, offset: chunk.offset, data: Buffer.from(chunk.data) };
+  const data: unknown = (chunk as { data?: unknown }).data;
+  if (!Buffer.isBuffer(data)) {
+    if (data instanceof Uint8Array) {
+      return { transferId, offset, data: Buffer.from(data) };
     }
     throw new ProtocolError("binary chunk data must be bytes");
   }
-  if (chunk.data.length > LINK_MAX_BINARY_FRAME - LINK_BINARY_HEADER_BYTES) {
+  if (data.length > LINK_MAX_BINARY_FRAME - LINK_BINARY_HEADER_BYTES) {
     throw new ProtocolError(
-      `binary chunk data ${chunk.data.length} exceeds limit ${LINK_MAX_BINARY_FRAME - LINK_BINARY_HEADER_BYTES}`,
+      `binary chunk data ${data.length} exceeds limit ${LINK_MAX_BINARY_FRAME - LINK_BINARY_HEADER_BYTES}`,
       "frame_too_large",
     );
   }
-  return chunk;
+  return { transferId, offset, data };
 }
 
 /** Encode a binary chunk frame: kind 'B' | length:u32 | uuid[36] | offset:u64 | data. */
