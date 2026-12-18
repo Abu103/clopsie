@@ -11,6 +11,7 @@ Clopsie is licensed under Apache-2.0. It depends on and incorporates the followi
 | Bun | Windows CLI compile tool and embedded runtime | MIT | Copyright Oven SH and contributors. |
 | Node.js, pnpm, TypeScript, Vitest, Zod, seek-bzip | Build and test tooling or shared packages | MIT / ISC / Apache-2.0 | See lockfiles and package license metadata. Not all are shipped in binary artifacts. |
 | FFmpeg | External runtime prerequisite for Windows CLI recording | LGPL-2.1-or-later or GPL-2.0-or-later depending on the build | Not bundled or redistributed by Clopsie. Users install FFmpeg separately. |
+| Android skills (android/skills) | Agent instructions vendored under `.opencode/skills/` | Apache-2.0 | Copyright The Android Open Source Project. Source: https://github.com/android/skills. |
 | Native Shell (NSH) | Not used in the base | Apache-2.0 | The pre-base NSH port was removed; see `docs/decisions/android-ui-framework.md`. |
 
 If a dependency is added, update this file and ensure `scripts/check-licenses.mjs` allows its license.

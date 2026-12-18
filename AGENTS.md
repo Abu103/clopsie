@@ -21,6 +21,11 @@ These rules apply to every session and child session working in this repository.
 - Windows CLI session owns `packages/cli-foss/**` and `scripts/build-windows-cli.sh`.
 - Never edit another session's paths. Request shared-contract changes through the parent.
 
+## Android skills
+
+- The official `android/skills` guidance selected for this project is vendored under `.opencode/skills/` (`adaptive`, `agp-9-upgrade`, `android-cli`, `edge-to-edge`, `navigation-3`, `r8-analyzer`, `styles`, `testing-setup`). Read the relevant `SKILL.md` before Android changes.
+- The `android-skills` MCP server is also registered in the user's OpenCode config. If it is not yet visible in a session, use the vendored skills until OpenCode is restarted.
+
 ## Shared contracts
 
 - Link protocol: `docs/contracts/link-v1.md` (version 1).
