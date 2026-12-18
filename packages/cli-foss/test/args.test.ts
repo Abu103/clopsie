@@ -134,69 +134,219 @@ describe("parseArgs ai commands", () => {
 });
 
 describe("parseArgs link commands", () => {
-  it("parses status and devices with json and transport", () => {
+  const fingerprint = "a".repeat(64);
+
+  it("parses status and devices with json, transport, discovery, and state flags", () => {
     expect(parseArgs(["link", "status"])).toEqual({ kind: "link", action: "status", json: false, transport: "auto" });
-    expect(parseArgs(["link", "status", "--json", "--transport", "lan"])).toEqual({
+    expect(parseArgs(["link", "status", "--json", "--transport", "lan", "--state-dir", "state"])).toEqual({
       kind: "link",
       action: "status",
       json: true,
       transport: "lan",
+      stateDir: "state",
     });
     expect(parseArgs(["link", "devices", "--json"])).toEqual({
       kind: "link",
       action: "devices",
       json: true,
       transport: "auto",
+      manual: [],
+      includeMdns: true,
+      includeAdb: true,
+    });
+    expect(
+      parseArgs([
+        "link",
+        "devices",
+        "--manual",
+        "192.168.1.9:47923",
+        "--manual",
+        "[::1]:47923",
+        "--no-mdns",
+        "--no-adb",
+        "--timeout-ms",
+        "100",
+      ]),
+    ).toEqual({
+      kind: "link",
+      action: "devices",
+      json: false,
+      transport: "auto",
+      manual: ["192.168.1.9:47923", "[::1]:47923"],
+      includeMdns: false,
+      includeAdb: false,
+      timeoutMs: 100,
     });
   });
 
-  it("parses pair and listen ports with the contract default", () => {
-    expect(parseArgs(["link", "pair"])).toEqual({ kind: "link", action: "pair", port: 47923, transport: "auto" });
+  it("parses pair host mode defaults and options", () => {
+    expect(parseArgs(["link", "pair"])).toEqual({
+      kind: "link",
+      action: "pair",
+      mode: "host",
+      port: 47923,
+      transport: "auto",
+    });
+    expect(
+      parseArgs(["link", "pair", "--port", "48000", "--code-length", "8", "--ttl-ms", "60000", "--timeout-ms", "5000"]),
+    ).toEqual({
+      kind: "link",
+      action: "pair",
+      mode: "host",
+      port: 48000,
+      transport: "auto",
+      codeLength: 8,
+      ttlMs: 60000,
+      timeoutMs: 5000,
+    });
+    expect(() => parseArgs(["link", "pair", "--port", "70000"])).toThrow("between 1 and 65535");
+    expect(() => parseArgs(["link", "pair", "--code-length", "3"])).toThrow("between 4 and 12");
+    expect(() => parseArgs(["link", "pair", "--code-length", "13"])).toThrow("between 4 and 12");
+  });
+
+  it("parses pair client mode for host or ADB serial", () => {
+    expect(
+      parseArgs([
+        "link",
+        "pair",
+        "--host",
+        "192.168.1.5",
+        "--port",
+        "47924",
+        "--code",
+        "123456",
+        "--fingerprint",
+        fingerprint,
+        "--timeout-ms",
+        "4000",
+        "--state-dir",
+        "state",
+      ]),
+    ).toEqual({
+      kind: "link",
+      action: "pair",
+      mode: "client",
+      host: "192.168.1.5",
+      port: 47924,
+      code: "123456",
+      fingerprint,
+      timeoutMs: 4000,
+      transport: "auto",
+      stateDir: "state",
+    });
+    expect(parseArgs(["link", "pair", "--serial", "R58M", "--code", "123456", "--transport", "adb"])).toEqual({
+      kind: "link",
+      action: "pair",
+      mode: "client",
+      serial: "R58M",
+      port: 47923,
+      code: "123456",
+      transport: "adb",
+    });
+    expect(() => parseArgs(["link", "pair", "--host", "192.168.1.5"])).toThrow("needs --code");
+    expect(() => parseArgs(["link", "pair", "--code", "123456"])).toThrow("needs --host");
+    expect(() => parseArgs(["link", "pair", "--host", "h", "--serial", "s", "--code", "123456"])).toThrow(
+      "cannot be used together",
+    );
+    expect(() => parseArgs(["link", "pair", "--host", "h", "--code", "123456", "--fingerprint", "bad"])).toThrow(
+      "--fingerprint must be a 64-character hex SHA-256 fingerprint",
+    );
+    expect(() => parseArgs(["link", "pair", "--host", "h", "--code", "123456", "--code-length", "6"])).toThrow(
+      "only valid in host pairing mode",
+    );
+  });
+
+  it("parses listen with port, destination, and timeout", () => {
     expect(parseArgs(["link", "listen", "--port", "50000", "--transport", "adb"])).toEqual({
       kind: "link",
       action: "listen",
       port: 50000,
       transport: "adb",
     });
-    expect(() => parseArgs(["link", "pair", "--port", "70000"])).toThrow("between 1 and 65535");
+    expect(parseArgs(["link", "listen", "--out", "incoming", "--timeout-ms", "250", "--state-dir", "state"])).toEqual({
+      kind: "link",
+      action: "listen",
+      port: 47923,
+      transport: "auto",
+      out: "incoming",
+      timeoutMs: 250,
+      stateDir: "state",
+    });
     expect(() => parseArgs(["link", "listen", "--port", "abc"])).toThrow("between 1 and 65535");
   });
 
-  it("parses watch with adb", () => {
-    expect(parseArgs(["link", "watch", "--adb"])).toEqual({
-      kind: "link",
-      action: "watch",
-      adb: true,
-      transport: "auto",
-    });
+  it("parses watch with adb, interval, once, timeout, and destination", () => {
     expect(parseArgs(["link", "watch"])).toEqual({
       kind: "link",
       action: "watch",
       adb: false,
       transport: "auto",
+      intervalMs: 5000,
+      once: false,
+    });
+    expect(
+      parseArgs(["link", "watch", "--adb", "--interval-ms", "250", "--timeout-ms", "100", "--once", "--out", "in"]),
+    ).toEqual({
+      kind: "link",
+      action: "watch",
+      adb: true,
+      transport: "auto",
+      intervalMs: 250,
+      timeoutMs: 100,
+      once: true,
+      out: "in",
     });
     expect(() => parseArgs(["link", "watch", "--adb", "--transport", "lan"])).toThrow("cannot be combined");
+    expect(() => parseArgs(["link", "watch", "--interval-ms", "0"])).toThrow("positive integer");
   });
 
-  it("parses send, pull, and text with transport validation", () => {
+  it("parses send, pull, and text with transport and bundle validation", () => {
     expect(parseArgs(["link", "send", "C:\\recordings\\clip.mp4", "--to", "pixel-9", "--transport", "adb"])).toEqual({
       kind: "link",
       action: "send",
       path: "C:\\recordings\\clip.mp4",
       to: "pixel-9",
       transport: "adb",
+      bundle: false,
     });
-    expect(parseArgs(["link", "pull"])).toEqual({
+    expect(parseArgs(["link", "send", "bundle-dir", "--to", "pixel-9", "--bundle", "--state-dir", "state"])).toEqual({
+      kind: "link",
+      action: "send",
+      path: "bundle-dir",
+      to: "pixel-9",
+      transport: "auto",
+      bundle: true,
+      stateDir: "state",
+    });
+    expect(parseArgs(["link", "pull", "--to", "pixel-9"])).toEqual({
       kind: "link",
       action: "pull",
+      to: "pixel-9",
       scope: "latest",
       transport: "auto",
     });
-    expect(parseArgs(["link", "pull", "--all", "--transport", "lan"])).toEqual({
+    expect(
+      parseArgs([
+        "link",
+        "pull",
+        "--to",
+        "pixel-9",
+        "--all",
+        "--transport",
+        "lan",
+        "--timeout-ms",
+        "1234",
+        "--out",
+        "incoming",
+      ]),
+    ).toEqual({
       kind: "link",
       action: "pull",
+      to: "pixel-9",
       scope: "all",
       transport: "lan",
+      timeoutMs: 1234,
+      out: "incoming",
     });
     expect(parseArgs(["link", "text", "hello", "phone", "--to", "pixel-9", "--transport", "auto"])).toEqual({
       kind: "link",
@@ -208,13 +358,16 @@ describe("parseArgs link commands", () => {
     expect(() => parseArgs(["link", "send", "clip.mp4", "--to", "pixel-9", "--transport", "usb"])).toThrow(
       "--transport must be one of: auto, adb, lan",
     );
-    expect(() => parseArgs(["link", "pull", "--latest", "--all"])).toThrow("cannot be used together");
+    expect(() => parseArgs(["link", "pull", "--to", "pixel-9", "--latest", "--all"])).toThrow("cannot be used together");
+    expect(() => parseArgs(["link", "pull"])).toThrow("needs --to");
     expect(() => parseArgs(["link", "send", "clip.mp4"])).toThrow("needs --to");
     expect(() => parseArgs(["link", "text", "--to", "pixel-9"])).toThrow("needs a message");
+    expect(() => parseArgs(["link", "text", "hi"])).toThrow("needs --to");
   });
 
   it("rejects unknown link commands and options", () => {
     expect(() => parseArgs(["link", "sync"])).toThrow("unknown link command");
     expect(() => parseArgs(["link", "status", "--json", "--port", "1"])).toThrow("unknown option");
+    expect(() => parseArgs(["link", "devices", "--manual"])).toThrow("needs a value");
   });
 });

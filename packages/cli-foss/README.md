@@ -39,13 +39,15 @@ clopsie ai status [--json]
 clopsie ai test [--json]
 clopsie ai analyze <file.arec|text.txt> [--json]
 
-clopsie link status [--json]
-clopsie link devices [--json]
-clopsie link pair [--port 47923]
-clopsie link listen [--port 47923]
-clopsie link watch [--adb]
-clopsie link send <path> --to <device> [--transport auto|adb|lan]
-clopsie link pull [--latest|--all] [--transport auto|adb|lan]
+clopsie link status [--json] [--state-dir <dir>]
+clopsie link devices [--json] [--manual <host[:port]>]... [--no-mdns] [--no-adb] [--timeout-ms <ms>]
+clopsie link pair [--port 47923] [--code-length <4-12>] [--ttl-ms <ms>] [--timeout-ms <ms>]
+clopsie link pair --host <host> [--port 47923] --code <code> [--fingerprint <sha256>]
+clopsie link pair --serial <adb-serial> --code <code> [--fingerprint <sha256>]
+clopsie link listen [--port 47923] [--out <dir>] [--timeout-ms <ms>]
+clopsie link watch [--adb] [--interval-ms <ms>] [--timeout-ms <ms>] [--once] [--out <dir>]
+clopsie link send <path> --to <device> [--transport auto|adb|lan] [--bundle]
+clopsie link pull --to <device> [--latest|--all] [--transport auto|adb|lan] [--timeout-ms <ms>] [--out <dir>]
 clopsie link text <message> --to <device> [--transport auto|adb|lan]
 ```
 
@@ -67,12 +69,21 @@ API keys are read only from `CLOPSIE_API_KEY_<PROVIDER>` (for example `CLOPSIE_A
 
 ## Link commands
 
-Argument parsing and validation for the Link command group follow `docs/contracts/link-v1.md` and `@clopsie/link-core` constants. Real discovery, pairing, transport selection, and transfers come from the high-level API of `@clopsie/link-core` (issue #3). Until that API lands, every validated Link command returns a clear "Link core not yet available" error without touching the network, devices, or unrelated paths. Do not implement a competing protocol in the CLI.
+`clopsie link` uses the real `LinkNode` API from `@clopsie/link-core` (`createLinkNode`) and keeps `--transport auto|adb|lan`. The CLI default creates the node with mDNS discovery enabled (`MdnsDiscovery`) and no telemetry or hosted service. A stable device identity is stored in `device.json` under the Link state dir (default `CLOPSIE_LINK_STATE_DIR` or `~/.clopsie/link`; override with `--state-dir`). Received files/bundles go to `~/Clopsie/incoming` by default or `--out <dir>`.
+
+- `link status [--json]`: reads node state and reports device/fingerprint, paired peers, listener info, ADB transport availability, chosen transport/reason, last selection (including sticky), and active sessions; closes the node cleanly.
+- `link devices [--json]`: calls `discover({ manual, includeMdns, includeAdb })` and prints LAN, manual, and ADB peers with transport, address, and fingerprint. Supports repeatable `--manual host[:port]`, `--no-mdns`, `--no-adb`, and `--timeout-ms`.
+- `link pair`: host mode calls `beginPairing` + `listen`, prints the pairing code, local fingerprint, and endpoint, waits until paired or timeout (`--timeout-ms`, `--ttl-ms`, `--code-length`), then closes. Client mode uses `pairWithPeer` with `--host` + `--port` or `--serial`, plus `--code` and optional `--fingerprint`.
+- `link listen [--port] [--out]`: runs the TLS listener with auto-accept for files, bundles, and text into the destination dir, prints incoming text/transfer/cancel events, and stays until Ctrl-C/SIGINT or `--timeout-ms`.
+- `link watch [--adb]`: polls discover/ADB, then calls `LinkNode.pull` for paired peers to collect peer-initiated offers/text. Supports `--interval-ms`, `--timeout-ms`, `--once`, and `--out`.
+- `link send <path> --to <device>`: resolves the paired target, uses `sendFile` for a file and `sendBundle` automatically for a directory (or when `--bundle` is set); `--bundle` with a file is rejected.
+- `link pull --to <device> [--latest|--all]`: calls `LinkNode.pull` and prints received texts/transfers. Link v1 has no pull-request control message, so the peer must push offers/text on connect (for example Android pushing new recordings). `--latest`/`--all` cannot request items directly; do not invent wire messages. When nothing is offered, the CLI prints this limitation explicitly.
+- `link text <message> --to <device>`: calls `sendText`.
 
 ## Tests
 
-Vitest tests cover argument parsing for all command groups, help text, config path and validation, key redaction, provider/model lookup, protocol/endpoint/config mapping, and AI command behavior through the real `@clopsie/ai-catalog` adapter contract with injected fetch (no network). Tests run in GitHub Actions only; local heavy builds and test suites are not run on the development laptop.
+Vitest tests cover argument parsing for all command groups, help text, config path and validation, key redaction, provider/model lookup, protocol/endpoint/config mapping, AI command behavior through the real `@clopsie/ai-catalog` adapter contract with injected fetch, and Link commands through an injected fake `LinkNode` factory (no real network, mDNS, ADB, or phone). Tests run in GitHub Actions only; local heavy builds and test suites are not run on the development laptop.
 
 ## Current scope
 
-This CLI records, exposes catalog/config/key handling and real AI provider test/analysis commands, and validates the Link command surface. Transcription and key-moment extraction can reuse the repository's `@clipy/transcribe` and `@clipy/moments` packages once integrated.
+This CLI records, exposes catalog/config/key handling and real AI provider test/analysis commands, and runs real Link pairing/discovery/transfers through `@clopsie/link-core`. Transcription and key-moment extraction can reuse the repository's `@clipy/transcribe` and `@clipy/moments` packages once integrated.

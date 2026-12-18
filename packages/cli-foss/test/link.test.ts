@@ -1,26 +1,756 @@
-import { describe, expect, it } from "vitest";
+import { EventEmitter } from "node:events";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import type {
+  DiscoveredPeer,
+  LinkCancelEvent,
+  LinkDevice,
+  LinkListenHandle,
+  LinkNodeOptions,
+  LinkStatus,
+  LinkTextEvent,
+  LinkTransferEvent,
+  PairedPeerRecord,
+  PairingCode,
+  PairWithPeerOptions,
+  PeerTarget,
+  PullResult,
+  SendBundleOptions,
+  SendBundleResult,
+  SendFileOptions,
+  SendOptions,
+  SendTransferResult,
+  TextMessage,
+} from "@clopsie/link-core";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { LinkCommand } from "../src/args.js";
 import { parseArgs } from "../src/args.js";
-import { runLinkCommand } from "../src/link/commands.js";
+import { runLinkCommand, type LinkCommandContext, type LinkNodeLike } from "../src/link/commands.js";
 
-describe("link command shell", () => {
-  it("validates arguments before reporting the missing link core", async () => {
-    const command = parseArgs(["link", "send", "clip.mp4", "--to", "pixel-9", "--transport", "adb"]);
-    await expect(runLinkCommand(command)).rejects.toThrow("Link core not yet available");
-    await expect(runLinkCommand(command)).rejects.toThrow("no network, device, or filesystem action was performed");
+const fingerprintA = "a".repeat(64);
+const fingerprintB = "b".repeat(64);
+const fingerprintC = "c".repeat(64);
+
+const defaultDevice: LinkDevice = {
+  id: "pc-default",
+  name: "Studio PC",
+  platform: "windows",
+  version: "0.1.0",
+};
+
+function pairedPeer(overrides: Partial<PairedPeerRecord> = {}): PairedPeerRecord {
+  return {
+    device: { id: "phone-1", name: "Pixel 9", platform: "android", version: "0.2.0" },
+    fingerprint: fingerprintB,
+    pairedAt: 1,
+    lastSeenAt: 2,
+    ...overrides,
+  };
+}
+
+class FakeLinkNode extends EventEmitter implements LinkNodeLike {
+  device: LinkDevice = defaultDevice;
+  fingerprint = fingerprintA;
+  stateDir = "";
+  destinationDir = "";
+  closed = false;
+  calls: Array<{ method: string; args: unknown[] }> = [];
+
+  pairingCode: { code: string; expiresAt: number; maxAttempts: number } = {
+    code: "123456",
+    expiresAt: Date.now() + 60_000,
+    maxAttempts: 5,
+  };
+  statusValue: LinkStatus = {
+    device: defaultDevice,
+    fingerprint: fingerprintA,
+    listening: null,
+    pairedPeers: [],
+    chosenTransport: null,
+    reason: null,
+    lastSelection: null,
+    activeClientSessions: 0,
+    activeServerSessions: 0,
+    adbAvailable: null,
+    adbError: null,
+  };
+  discoveredPeers: DiscoveredPeer[] = [];
+  pairResult: PairedPeerRecord = pairedPeer();
+  pullResult: PullResult = { peerId: "phone-1", texts: [], transfers: [] };
+  sentText: TextMessage = { type: "text", id: "text-1", body: "", sentAt: 1 };
+  sendFileResult: SendTransferResult = {
+    transferId: "tr-file",
+    name: "clip.mp4",
+    size: 4,
+    sha256: "e".repeat(64),
+    kind: "file",
+    bytesSent: 4,
+    resumedFrom: 0,
+  };
+  sendBundleResult: SendBundleResult = {
+    bundleId: "bundle-1",
+    directory: "",
+    members: [],
+  };
+  listenHandle: LinkListenHandle = {
+    host: "0.0.0.0",
+    port: 47923,
+    close: async () => {
+      this.calls.push({ method: "listenHandle.close", args: [] });
+    },
+  };
+  onListen?: (node: FakeLinkNode) => void;
+
+  configure(options: LinkNodeOptions): void {
+    this.device = options.device;
+    this.stateDir = options.stateDir ?? "";
+    this.destinationDir = options.destinationDir ?? "";
+    this.statusValue = { ...this.statusValue, device: options.device };
+  }
+
+  beginPairing(options?: { ttlMs?: number; maxAttempts?: number; codeLength?: number }) {
+    this.calls.push({ method: "beginPairing", args: [options] });
+    const code = options?.codeLength ? "1".repeat(options.codeLength) : this.pairingCode.code;
+    return {
+      code,
+      expiresAt: this.pairingCode.expiresAt,
+      maxAttempts: this.pairingCode.maxAttempts,
+      fingerprint: this.fingerprint,
+    } satisfies PairingCode & { fingerprint: string };
+  }
+
+  async listen(options?: { host?: string; port?: number; mdns?: boolean }): Promise<LinkListenHandle> {
+    this.calls.push({ method: "listen", args: [options] });
+    const handle: LinkListenHandle = {
+      ...this.listenHandle,
+      ...(options?.host === undefined ? {} : { host: options.host }),
+      ...(options?.port === undefined ? {} : { port: options.port }),
+    };
+    this.listenHandle = handle;
+    this.onListen?.(this);
+    return handle;
+  }
+
+  async discover(options?: unknown): Promise<DiscoveredPeer[]> {
+    this.calls.push({ method: "discover", args: [options] });
+    return this.discoveredPeers;
+  }
+
+  async pairWithPeer(options: PairWithPeerOptions): Promise<PairedPeerRecord> {
+    this.calls.push({ method: "pairWithPeer", args: [options] });
+    return this.pairResult;
+  }
+
+  async sendText(target: PeerTarget, body: string, options?: SendOptions): Promise<TextMessage> {
+    this.calls.push({ method: "sendText", args: [target, body, options] });
+    return { ...this.sentText, body };
+  }
+
+  async sendFile(target: PeerTarget, filePath: string, options?: SendFileOptions): Promise<SendTransferResult> {
+    this.calls.push({ method: "sendFile", args: [target, filePath, options] });
+    return this.sendFileResult;
+  }
+
+  async sendBundle(target: PeerTarget, directoryPath: string, options?: SendBundleOptions): Promise<SendBundleResult> {
+    this.calls.push({ method: "sendBundle", args: [target, directoryPath, options] });
+    return { ...this.sendBundleResult, directory: directoryPath };
+  }
+
+  async pull(target: PeerTarget, options?: { preference?: string; timeoutMs?: number }): Promise<PullResult> {
+    this.calls.push({ method: "pull", args: [target, options] });
+    return this.pullResult;
+  }
+
+  status(): LinkStatus {
+    this.calls.push({ method: "status", args: [] });
+    return this.statusValue;
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    this.calls.push({ method: "close", args: [] });
+  }
+}
+
+interface Harness {
+  node: FakeLinkNode;
+  options: LinkNodeOptions;
+  context: LinkCommandContext;
+  output: () => string;
+  errors: () => string;
+}
+
+function createHarness(
+  setup: (node: FakeLinkNode) => void = () => {},
+  extra: Partial<LinkCommandContext> = {},
+): Harness {
+  let created: FakeLinkNode | undefined;
+  let receivedOptions: LinkNodeOptions | undefined;
+  const chunks: string[] = [];
+  const errorChunks: string[] = [];
+  const context: LinkCommandContext = {
+    env: {},
+    platform: "linux",
+    write: (text) => chunks.push(text),
+    writeError: (text) => errorChunks.push(text),
+    createNode: async (options) => {
+      receivedOptions = options;
+      created = new FakeLinkNode();
+      created.configure(options);
+      setup(created);
+      return created;
+    },
+    ...extra,
+  };
+  return {
+    get node(): FakeLinkNode {
+      if (!created) throw new Error("fake node was not created");
+      return created;
+    },
+    get options(): LinkNodeOptions {
+      if (!receivedOptions) throw new Error("node options were not created");
+      return receivedOptions;
+    },
+    context,
+    output: () => chunks.join(""),
+    errors: () => errorChunks.join(""),
+  };
+}
+
+function linkCommand(argv: string[]): LinkCommand {
+  return parseArgs(argv) as LinkCommand;
+}
+
+function hasMethodCall(node: FakeLinkNode, method: string): boolean {
+  return node.calls.some((call) => call.method === method);
+}
+
+let dir: string;
+let stateDir: string;
+let outDir: string;
+
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), "clopsie-cli-link-"));
+  stateDir = join(dir, "state");
+  outDir = join(dir, "incoming");
+});
+afterEach(async () => {
+  await rm(dir, { recursive: true, force: true });
+});
+
+describe("link status", () => {
+  it("reports paired peers, transport availability, selection, and listener info as json", async () => {
+    const peer = pairedPeer({ lastLan: { host: "192.168.1.5", port: 47923 } });
+    const harness = createHarness((node) => {
+      node.statusValue = {
+        device: defaultDevice,
+        fingerprint: fingerprintA,
+        listening: { host: "0.0.0.0", port: 47923 },
+        pairedPeers: [peer],
+        chosenTransport: "lan",
+        reason: "lan best latency",
+        lastSelection: { peerId: "phone-1", kind: "lan", reason: "lan best latency", sticky: false },
+        activeClientSessions: 1,
+        activeServerSessions: 2,
+        adbAvailable: true,
+        adbError: null,
+      };
+    });
+    expect(await runLinkCommand(linkCommand(["link", "status", "--json", "--state-dir", stateDir]), harness.context)).toBe(0);
+    const output = JSON.parse(harness.output()) as LinkStatus & {
+      transports: { adb: { available: boolean; error: string | null }; lan: { available: boolean } };
+    };
+    expect(output.pairedPeers).toHaveLength(1);
+    expect(output.pairedPeers[0].device.name).toBe("Pixel 9");
+    expect(output.listening).toEqual({ host: "0.0.0.0", port: 47923 });
+    expect(output.chosenTransport).toBe("lan");
+    expect(output.lastSelection?.kind).toBe("lan");
+    expect(output.adbAvailable).toBe(true);
+    expect(output.transports.adb).toEqual({ available: true, error: null });
+    expect(output.transports.lan.available).toBe(true);
+    expect(harness.options.stateDir).toBe(resolve(stateDir));
+    expect(hasMethodCall(harness.node, "close")).toBe(true);
+    const deviceFile = JSON.parse(await readFile(join(stateDir, "device.json"), "utf8")) as {
+      device: { id: string };
+    };
+    expect(deviceFile.device.id.length).toBeGreaterThan(0);
   });
 
-  it("reports the missing link core for each parsed action", async () => {
-    for (const argv of [
-      ["link", "status"],
-      ["link", "devices", "--json"],
-      ["link", "pair"],
-      ["link", "listen", "--port", "47924"],
-      ["link", "watch", "--adb"],
-      ["link", "pull", "--all"],
-      ["link", "text", "hello", "--to", "pixel-9"],
-    ]) {
-      const command = parseArgs(argv);
-      await expect(runLinkCommand(command)).rejects.toThrow("Link core not yet available");
-    }
+  it("prints a readable status summary", async () => {
+    const peer = pairedPeer({ lastLan: { host: "192.168.1.5", port: 47923 }, adbSerial: "R58M" });
+    const harness = createHarness((node) => {
+      node.statusValue = {
+        ...node.statusValue,
+        listening: { host: "0.0.0.0", port: 47923 },
+        pairedPeers: [peer],
+        chosenTransport: "lan",
+        reason: "lan best latency",
+        lastSelection: { peerId: "phone-1", kind: "lan", reason: "lan best latency", sticky: true },
+        adbAvailable: false,
+        adbError: "adb not found",
+      };
+    });
+    expect(await runLinkCommand(linkCommand(["link", "status", "--state-dir", stateDir]), harness.context)).toBe(0);
+    const output = harness.output();
+    expect(output).toContain("Paired peers (1):");
+    expect(output).toContain("Pixel 9 (phone-1)");
+    expect(output).toContain(`fingerprint=${fingerprintB}`);
+    expect(output).toContain("Listening: 0.0.0.0:47923");
+    expect(output).toContain("Transport availability: adb=unavailable (adb not found)");
+    expect(output).toContain("Chosen transport: lan (lan best latency)");
+    expect(output).toContain("Last selection: phone-1 via lan");
+    expect(output).toContain("(sticky)");
+    expect(hasMethodCall(harness.node, "close")).toBe(true);
+  });
+});
+
+describe("link devices", () => {
+  it("passes discovery options and prints peers with transport and fingerprint", async () => {
+    const peers: DiscoveredPeer[] = [
+      {
+        transport: "lan",
+        id: "phone-1",
+        name: "Pixel 9",
+        host: "192.168.1.5",
+        port: 47923,
+        fingerprint: fingerprintB,
+        protocolVersion: 1,
+        lastSeenAt: 10,
+      },
+      { transport: "lan", host: "10.0.0.2", port: 47924, manual: true, lastSeenAt: 10 },
+      { transport: "adb", serial: "R58M", host: "127.0.0.1", port: 50000, name: "Galaxy A03", lastSeenAt: 10 },
+    ];
+    const jsonHarness = createHarness((node) => {
+      node.discoveredPeers = peers;
+    });
+    const jsonCommand = linkCommand([
+      "link",
+      "devices",
+      "--json",
+      "--manual",
+      "192.168.1.9:47923",
+      "--no-mdns",
+      "--state-dir",
+      stateDir,
+    ]);
+    expect(await runLinkCommand(jsonCommand, jsonHarness.context)).toBe(0);
+    const discoverCall = jsonHarness.node.calls.find((call) => call.method === "discover");
+    expect(discoverCall?.args[0]).toEqual({
+      includeMdns: false,
+      includeAdb: true,
+      manual: ["192.168.1.9:47923"],
+    });
+    expect(JSON.parse(jsonHarness.output())).toEqual(peers);
+    expect(hasMethodCall(jsonHarness.node, "close")).toBe(true);
+
+    const textHarness = createHarness((node) => {
+      node.discoveredPeers = peers;
+    });
+    expect(await runLinkCommand(linkCommand(["link", "devices", "--state-dir", stateDir]), textHarness.context)).toBe(0);
+    const output = textHarness.output();
+    expect(output).toContain(`lan\tPixel 9\t192.168.1.5:47923\tfingerprint=${fingerprintB}`);
+    expect(output).toContain("lan\t10.0.0.2\t10.0.0.2:47924\tfingerprint=(unknown)\tmanual");
+    expect(output).toContain("adb\tGalaxy A03\t127.0.0.1:50000\tfingerprint=(unknown)\tserial=R58M");
+  });
+});
+
+describe("link pair", () => {
+  it("hosts pairing, prints code/fingerprint/endpoint, waits for paired, and closes", async () => {
+    const paired = pairedPeer();
+    const harness = createHarness((node) => {
+      node.onListen = (current) => {
+        current.emit("paired", paired);
+      };
+    });
+    const command = linkCommand([
+      "link",
+      "pair",
+      "--port",
+      "48000",
+      "--code-length",
+      "8",
+      "--timeout-ms",
+      "1000",
+      "--state-dir",
+      stateDir,
+    ]);
+    expect(await runLinkCommand(command, harness.context)).toBe(0);
+    expect(harness.output()).toContain("Pairing code: 11111111");
+    expect(harness.output()).toContain(`Fingerprint: ${fingerprintA}`);
+    expect(harness.output()).toContain("Endpoint: 0.0.0.0:48000");
+    expect(harness.output()).toContain("Paired with Pixel 9 (phone-1)");
+    expect(harness.output()).toContain(`Fingerprint: ${fingerprintB}`);
+    const beginCall = harness.node.calls.find((call) => call.method === "beginPairing");
+    expect(beginCall?.args[0]).toEqual({ codeLength: 8 });
+    const listenCall = harness.node.calls.find((call) => call.method === "listen");
+    expect(listenCall?.args[0]).toEqual({ port: 48000 });
+    expect(hasMethodCall(harness.node, "close")).toBe(true);
+  });
+
+  it("host pairing reports a timeout and still closes", async () => {
+    const harness = createHarness();
+    const command = linkCommand(["link", "pair", "--timeout-ms", "20", "--state-dir", stateDir]);
+    await expect(runLinkCommand(command, harness.context)).rejects.toThrow("pairing timed out after 20 ms");
+    expect(hasMethodCall(harness.node, "close")).toBe(true);
+  });
+
+  it("pairs as client via host/port and via ADB serial", async () => {
+    const hostFingerprint = "d".repeat(64);
+    const hostHarness = createHarness((node) => {
+      node.pairResult = pairedPeer();
+    });
+    const hostCommand = linkCommand([
+      "link",
+      "pair",
+      "--host",
+      "192.168.1.5",
+      "--port",
+      "47924",
+      "--code",
+      "123456",
+      "--fingerprint",
+      hostFingerprint,
+      "--timeout-ms",
+      "2500",
+      "--state-dir",
+      stateDir,
+    ]);
+    expect(await runLinkCommand(hostCommand, hostHarness.context)).toBe(0);
+    expect(hostHarness.node.calls.find((call) => call.method === "pairWithPeer")?.args[0]).toEqual({
+      code: "123456",
+      fingerprint: hostFingerprint,
+      timeoutMs: 2500,
+      host: "192.168.1.5",
+      port: 47924,
+    });
+    expect(hostHarness.output()).toContain("Paired with Pixel 9 (phone-1)");
+    expect(hasMethodCall(hostHarness.node, "close")).toBe(true);
+
+    const serialHarness = createHarness((node) => {
+      node.pairResult = pairedPeer({ adbSerial: "R58M" });
+    });
+    const serialCommand = linkCommand([
+      "link",
+      "pair",
+      "--serial",
+      "R58M",
+      "--code",
+      "654321",
+      "--state-dir",
+      stateDir,
+    ]);
+    expect(await runLinkCommand(serialCommand, serialHarness.context)).toBe(0);
+    expect(serialHarness.node.calls.find((call) => call.method === "pairWithPeer")?.args[0]).toEqual({
+      code: "654321",
+      serial: "R58M",
+      devicePort: 47923,
+    });
+  });
+});
+
+describe("link listen", () => {
+  it("runs the listener, prints incoming text/transfer events, and closes on timeout", async () => {
+    const transferPath = join(outDir, "recording.mp4");
+    const harness = createHarness((node) => {
+      node.onListen = (current) => {
+        queueMicrotask(() => {
+          const textEvent: LinkTextEvent = {
+            message: { type: "text", id: "t1", body: "hello", sentAt: 1 },
+            peerId: "phone-1",
+            transport: "lan",
+            direction: "incoming",
+          };
+          const transferEvent: LinkTransferEvent = {
+            transferId: "tr-1",
+            offer: {
+              type: "offer",
+              transferId: "tr-1",
+              name: "recording.mp4",
+              size: 123,
+              sha256: "e".repeat(64),
+              kind: "file",
+            },
+            path: transferPath,
+            completedAt: 2,
+            peerId: "phone-1",
+            transport: "lan",
+            direction: "incoming",
+          };
+          const cancelEvent: LinkCancelEvent = { transferId: "tr-2", reason: "cancelled by peer" };
+          current.emit("text", textEvent);
+          current.emit("transfer", transferEvent);
+          current.emit("cancel", cancelEvent);
+        });
+      };
+    });
+    const command = linkCommand([
+      "link",
+      "listen",
+      "--port",
+      "48001",
+      "--out",
+      outDir,
+      "--timeout-ms",
+      "30",
+      "--state-dir",
+      stateDir,
+    ]);
+    expect(await runLinkCommand(command, harness.context)).toBe(0);
+    expect(harness.options.destinationDir).toBe(resolve(outDir));
+    expect(harness.node.calls.find((call) => call.method === "listen")?.args[0]).toEqual({ port: 48001 });
+    const output = harness.output();
+    expect(output).toContain("Listening on 0.0.0.0:48001");
+    expect(output).toContain(`destination: ${resolve(outDir)}`);
+    expect(output).toContain("Text from phone-1 via lan: hello");
+    expect(output).toContain(`Received file recording.mp4 (123 bytes) -> ${transferPath}`);
+    expect(output).toContain("Transfer cancelled: tr-2 (cancelled by peer)");
+    expect(output).toContain("Listener stopped (timeout).");
+    expect(hasMethodCall(harness.node, "close")).toBe(true);
+  });
+});
+
+describe("link watch", () => {
+  it("polls discovery once and pulls peer-initiated offers with the requested transport", async () => {
+    const peer = pairedPeer();
+    const harness = createHarness((node) => {
+      node.statusValue = { ...node.statusValue, pairedPeers: [peer], adbAvailable: true };
+      node.pullResult = {
+        peerId: "phone-1",
+        texts: [
+          {
+            message: { type: "text", id: "t1", body: "incoming text", sentAt: 1 },
+            peerId: "phone-1",
+            transport: "adb",
+            direction: "outgoing",
+          },
+        ],
+        transfers: [
+          {
+            transferId: "tr-1",
+            offer: {
+              type: "offer",
+              transferId: "tr-1",
+              name: "recording.arec",
+              size: 10,
+              sha256: "e".repeat(64),
+              kind: "bundle-member",
+              bundleId: "bundle-1",
+            },
+            path: join(outDir, "bundle-1", "recording.arec"),
+            bundleId: "bundle-1",
+            completedAt: 1,
+            peerId: "phone-1",
+            transport: "adb",
+            direction: "outgoing",
+          },
+        ],
+      };
+    });
+    const command = linkCommand([
+      "link",
+      "watch",
+      "--once",
+      "--adb",
+      "--timeout-ms",
+      "50",
+      "--out",
+      outDir,
+      "--state-dir",
+      stateDir,
+    ]);
+    expect(await runLinkCommand(command, harness.context)).toBe(0);
+    expect(harness.options.destinationDir).toBe(resolve(outDir));
+    expect(harness.node.calls.find((call) => call.method === "discover")?.args[0]).toEqual({
+      includeMdns: false,
+      includeAdb: true,
+      timeoutMs: 50,
+    });
+    expect(harness.node.calls.find((call) => call.method === "pull")?.args).toEqual([
+      "phone-1",
+      { preference: "adb", timeoutMs: 50 },
+    ]);
+    const output = harness.output();
+    expect(output).toContain("Text from phone-1 via adb: incoming text");
+    expect(output).toContain("Received bundle member recording.arec (10 bytes)");
+    expect(output).toContain("[bundle bundle-1]");
+    expect(hasMethodCall(harness.node, "close")).toBe(true);
+  });
+});
+
+describe("link send, pull, and text", () => {
+  it("sends a file with sendFile and a directory with sendBundle", async () => {
+    const filePath = join(dir, "clip.mp4");
+    await writeFile(filePath, "data");
+    const fileHarness = createHarness((node) => {
+      node.sendFileResult = {
+        transferId: "tr-file",
+        name: "clip.mp4",
+        size: 4,
+        sha256: "e".repeat(64),
+        kind: "file",
+        bytesSent: 4,
+        resumedFrom: 0,
+      };
+    });
+    expect(
+      await runLinkCommand(
+        linkCommand(["link", "send", filePath, "--to", "phone-1", "--transport", "lan", "--state-dir", stateDir]),
+        fileHarness.context,
+      ),
+    ).toBe(0);
+    expect(fileHarness.node.calls.find((call) => call.method === "sendFile")?.args).toEqual([
+      "phone-1",
+      resolve(filePath),
+      { preference: "lan" },
+    ]);
+    expect(fileHarness.output()).toContain("Sent clip.mp4 (4 bytes, transfer tr-file) to phone-1");
+    expect(hasMethodCall(fileHarness.node, "close")).toBe(true);
+
+    const bundleDir = join(dir, "bundle");
+    await mkdir(bundleDir, { recursive: true });
+    await writeFile(join(bundleDir, "recording.mp4"), "data");
+    const bundleHarness = createHarness((node) => {
+      node.sendBundleResult = {
+        bundleId: "bundle-1",
+        directory: resolve(bundleDir),
+        members: [
+          {
+            transferId: "tr-member",
+            name: "recording.mp4",
+            size: 4,
+            sha256: "e".repeat(64),
+            kind: "bundle-member",
+            bundleId: "bundle-1",
+            bytesSent: 4,
+            resumedFrom: 0,
+          },
+        ],
+      };
+    });
+    expect(
+      await runLinkCommand(
+        linkCommand(["link", "send", bundleDir, "--to", "phone-1", "--bundle", "--state-dir", stateDir]),
+        bundleHarness.context,
+      ),
+    ).toBe(0);
+    expect(bundleHarness.node.calls.find((call) => call.method === "sendBundle")?.args).toEqual([
+      "phone-1",
+      resolve(bundleDir),
+      { preference: "auto" },
+    ]);
+    expect(bundleHarness.output()).toContain("Sent bundle bundle-1 (1 member(s)) to phone-1");
+    expect(bundleHarness.output()).toContain("recording.mp4 (4 bytes, transfer tr-member)");
+
+    const rejectHarness = createHarness();
+    await expect(
+      runLinkCommand(
+        linkCommand(["link", "send", filePath, "--to", "phone-1", "--bundle", "--state-dir", stateDir]),
+        rejectHarness.context,
+      ),
+    ).rejects.toThrow("--bundle requires a directory");
+    expect(hasMethodCall(rejectHarness.node, "close")).toBe(true);
+    await expect(
+      runLinkCommand(
+        linkCommand(["link", "send", join(dir, "missing.mp4"), "--to", "phone-1", "--state-dir", stateDir]),
+        createHarness().context,
+      ),
+    ).rejects.toThrow("path not found");
+  });
+
+  it("pulls peer-initiated texts and transfers and explains the Link v1 limitation", async () => {
+    const peer = pairedPeer();
+    const harness = createHarness((node) => {
+      node.pullResult = {
+        peerId: "phone-1",
+        texts: [
+          {
+            message: { type: "text", id: "t1", body: "hello", sentAt: 1 },
+            peerId: "phone-1",
+            transport: "adb",
+            direction: "outgoing",
+          },
+        ],
+        transfers: [
+          {
+            transferId: "tr-1",
+            offer: {
+              type: "offer",
+              transferId: "tr-1",
+              name: "recording.mp4",
+              size: 42,
+              sha256: "e".repeat(64),
+              kind: "file",
+            },
+            path: join(outDir, "recording.mp4"),
+            completedAt: 1,
+            peerId: "phone-1",
+            transport: "adb",
+            direction: "outgoing",
+          },
+        ],
+      };
+    });
+    const command = linkCommand([
+      "link",
+      "pull",
+      "--to",
+      "phone-1",
+      "--all",
+      "--transport",
+      "adb",
+      "--timeout-ms",
+      "1234",
+      "--out",
+      outDir,
+      "--state-dir",
+      stateDir,
+    ]);
+    expect(await runLinkCommand(command, harness.context)).toBe(0);
+    expect(harness.options.destinationDir).toBe(resolve(outDir));
+    expect(harness.node.calls.find((call) => call.method === "pull")?.args).toEqual([
+      "phone-1",
+      { preference: "adb", timeoutMs: 1234 },
+    ]);
+    expect(harness.output()).toContain("Pulled 1 text(s) and 1 transfer(s) from phone-1");
+    expect(harness.output()).toContain("peer-initiated; Link v1 has no pull-request message");
+    expect(harness.output()).toContain("Text from phone-1 via adb: hello");
+    expect(harness.output()).toContain("Received file recording.mp4 (42 bytes)");
+    expect(hasMethodCall(harness.node, "close")).toBe(true);
+
+    const emptyHarness = createHarness();
+    expect(
+      await runLinkCommand(
+        linkCommand([
+          "link",
+          "pull",
+          "--to",
+          "phone-1",
+          "--latest",
+          "--timeout-ms",
+          "10",
+          "--state-dir",
+          stateDir,
+        ]),
+        emptyHarness.context,
+      ),
+    ).toBe(0);
+    expect(emptyHarness.output()).toContain("Link v1 has no pull-request message");
+    expect(emptyHarness.output()).toContain("peer must push offers on connect");
+    expect(emptyHarness.output()).toContain("10 ms");
+    expect(peer.device.id).toBe("phone-1");
+  });
+
+  it("sends text through sendText", async () => {
+    const harness = createHarness();
+    const command = linkCommand(["link", "text", "hello", "world", "--to", "phone-1", "--state-dir", stateDir]);
+    expect(await runLinkCommand(command, harness.context)).toBe(0);
+    expect(harness.node.calls.find((call) => call.method === "sendText")?.args).toEqual([
+      "phone-1",
+      "hello world",
+      { preference: "auto" },
+    ]);
+    expect(harness.output()).toContain("Sent text to phone-1: hello world");
+    expect(hasMethodCall(harness.node, "close")).toBe(true);
   });
 });
