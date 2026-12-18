@@ -11,6 +11,10 @@
     "test:core": "pnpm --filter @clopsie/ai-catalog --filter @clopsie/link-core --filter @clopsie/cli... test",
     "test:workflows": "node scripts/workflow-pins.test.mjs",
     "licenses": "node scripts/check-licenses.mjs",
+    "catalog:update": "pnpm --filter @clopsie/ai-catalog catalog:update",
+    "catalog:build": "pnpm --filter @clopsie/ai-catalog catalog:build",
+    "catalog:verify": "pnpm --filter @clopsie/ai-catalog catalog:verify",
+    "catalog:test": "pnpm --filter @clopsie/ai-catalog catalog:test",
     "build": "pnpm run build:core",
     "typecheck": "pnpm run typecheck:core",
     "test": "pnpm run build:core && pnpm run test:core && pnpm run test:workflows && pnpm run licenses"

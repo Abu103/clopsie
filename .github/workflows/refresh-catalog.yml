@@ -1,0 +1,73 @@
+name: Refresh models.dev catalog
+
+on:
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: refresh-catalog
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    name: Refresh and validate models.dev catalog
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Fetch and validate models.dev catalog
+        run: pnpm run catalog:update
+
+      - name: Sync bundled catalog into the Android app
+        shell: bash
+        run: cp packages/ai-catalog/data/models-dev.catalog.json android/app/src/main/assets/models-dev.catalog.json
+
+      - name: Verify catalog artifacts and core packages
+        run: |
+          set -euo pipefail
+          pnpm run catalog:verify
+          pnpm run build:core
+          pnpm run test:core
+          pnpm run licenses
+
+      - name: Open or update catalog refresh pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git add packages/ai-catalog/data android/app/src/main/assets/models-dev.catalog.json
+          if git diff --cached --quiet; then
+            echo "Catalog is unchanged; no pull request needed."
+            exit 0
+          fi
+          branch="chore/refresh-models-dev-catalog"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git commit -m "chore: refresh models.dev catalog"
+          git push --force origin "$branch"
+          existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            echo "Updated existing pull request #$existing"
+          else
+            gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
+              --title "chore: refresh models.dev catalog" \
+              --body "Automated models.dev catalog refresh. The snapshot was validated and the compact Android and CLI catalog index was regenerated. CI must pass before merging."
+          fi
