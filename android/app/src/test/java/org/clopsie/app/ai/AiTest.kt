@@ -198,7 +198,10 @@ class AiTest {
         val headers = parseHeaderLines("X-One: 1\n# comment\n\nHTTP-Referer: https://example.test")
         assertEquals(2, headers.size)
         assertEquals(HeaderEntry("X-One", "1"), headers[0])
-        assertEquals("HTTP-Referer: https://example.test", formatHeaderLines(headers))
+        assertEquals(
+            "X-One: 1\nHTTP-Referer: https://example.test",
+            formatHeaderLines(headers),
+        )
         assertThrows(IllegalArgumentException::class.java) { parseHeaderLines("MissingColon") }
         assertThrows(IllegalArgumentException::class.java) { parseHeaderLines("Bad Name: value") }
     }

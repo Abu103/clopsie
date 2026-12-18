@@ -91,7 +91,7 @@ class LinkCryptoTest {
 
         val executor = Executors.newSingleThreadExecutor()
         val serverSawFingerprint = CompletableFuture<String>()
-        val serverTask = executor.submit {
+        val serverTask = executor.submit(Runnable {
             try {
                 (serverSocket.accept() as SSLSocket).use { socket ->
                     socket.soTimeout = 5_000
@@ -106,7 +106,7 @@ class LinkCryptoTest {
             } catch (error: Throwable) {
                 serverSawFingerprint.completeExceptionally(error)
             }
-        }
+        })
 
         try {
             val connection = LinkConnection.connectTls(
@@ -153,7 +153,7 @@ class LinkCryptoTest {
         serverSocket.bind(InetSocketAddress("127.0.0.1", 0))
         val port = serverSocket.localPort
         val executor = Executors.newSingleThreadExecutor()
-        val serverTask = executor.submit {
+        val serverTask = executor.submit(Runnable {
             try {
                 (serverSocket.accept() as SSLSocket).use { socket ->
                     socket.soTimeout = 2_000
@@ -162,7 +162,7 @@ class LinkCryptoTest {
             } catch (_: Throwable) {
                 // expected: client aborts the handshake
             }
-        }
+        })
         try {
             assertThrows(Exception::class.java) {
                 LinkConnection.connectTls(
