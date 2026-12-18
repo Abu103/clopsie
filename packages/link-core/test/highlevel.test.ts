@@ -576,7 +576,7 @@ describe("LinkNode pull", () => {
     );
     expect(result.peerId).toBe(phoneDevice.id);
     expect(result.texts).toHaveLength(1);
-    expect(result.texts[0].message.body).toBe("pulled");
+    expect(result.texts[0].message.body).toBe("pushed to pull");
     expect(result.texts[0].direction).toBe("outgoing");
     expect(result.transfers).toHaveLength(1);
     expect(result.transfers[0].path).toBe(join(client.destinationDir, "pulled.txt"));

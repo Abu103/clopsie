@@ -69,6 +69,8 @@ describe("ADB device discovery", () => {
       return ok("List of devices attached\nR58M123 device usb:1-1\n");
     });
     expect(await isAdbAvailable(available)).toBe(true);
+    expect(available.calls).toEqual([["version"]]);
+    available.calls.length = 0;
     const probe = await probeAdb(available);
     expect(probe.adbAvailable).toBe(true);
     expect(probe.devices).toHaveLength(1);
