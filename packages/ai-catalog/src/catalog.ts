@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import bundledCatalog from "../data/models-dev.catalog.json" with { type: "json" };
 
 /** A model offering in the compact models.dev index. */
 export interface CatalogModel {
@@ -111,8 +111,8 @@ export function validateCatalog(input: unknown): Catalog {
 
 /** Load and validate the catalog bundled in this package. */
 export function loadBundledCatalog(): Catalog {
-  const raw = readFileSync(new URL("../data/models-dev.catalog.json", import.meta.url), "utf8");
-  return validateCatalog(JSON.parse(raw) as unknown);
+  // A static JSON import lets Bun embed the catalog in the compiled Windows executable.
+  return validateCatalog(structuredClone(bundledCatalog) as unknown);
 }
 
 export function catalogStats(catalog: Catalog): CatalogStats {

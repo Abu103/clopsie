@@ -141,7 +141,14 @@ jobs:
           $help = (& .\release\clopsie-windows-x64.exe --help) -join "`n"
           if ($LASTEXITCODE -ne 0) { throw "clopsie --help failed with exit code $LASTEXITCODE" }
           if ($help -notmatch "clopsie record") { throw "help output did not contain clopsie record" }
-          Write-Output "clopsie $($version.Trim()) smoke test passed"
+          $providersJson = (& .\release\clopsie-windows-x64.exe ai providers --search openai --json) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "clopsie ai providers failed with exit code $LASTEXITCODE" }
+          $providers = $providersJson | ConvertFrom-Json
+          if (-not ($providers | Where-Object { $_.id -eq "openai" })) { throw "bundled catalog missing openai provider in compiled executable" }
+          $linkHelp = (& .\release\clopsie-windows-x64.exe link --help) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "clopsie link --help failed with exit code $LASTEXITCODE" }
+          if ($linkHelp -notmatch "clopsie link pair") { throw "Link help output missing link pair" }
+          Write-Output "clopsie $($version.Trim()) smoke test passed (record, catalog, Link help)"
 
       - name: Package CLI with licenses
         shell: pwsh
