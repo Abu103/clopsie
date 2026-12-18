@@ -408,7 +408,16 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
                 val file = File(sidecarDir, name)
                 BundleMember(name, PayloadSource(file.length()) { file.inputStream() })
             }
-            listOf(BundleMember("recording.mp4", mp4)) + sidecars
+            // Privileged recordings may chain extra screenrecord segments;
+            // include them after part 1 (sent as recording.mp4) in order.
+            val segments = entry.segmentFiles.map { path ->
+                val file = File(path)
+                if (!file.isFile) {
+                    throw java.io.IOException("Recording segment ${file.name} is missing.")
+                }
+                BundleMember(file.name, PayloadSource(file.length()) { file.inputStream() })
+            }
+            listOf(BundleMember("recording.mp4", mp4)) + segments + sidecars
         } catch (error: Exception) {
             failOperation(error.message ?: "Recording video is missing.")
         }

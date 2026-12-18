@@ -15,6 +15,13 @@ data class CaptureEvent(
     val detail: String,
 )
 
+/** One video segment of a (possibly chained) recording, in bundle order. */
+data class RecordingSegmentInfo(
+    val fileName: String,
+    val index: Int,
+    val sizeBytes: Long = 0L,
+)
+
 /** Inputs for the AREC document and its JSON sidecars. */
 data class RecordingSidecarInput(
     val recordingId: String,
@@ -31,7 +38,13 @@ data class RecordingSidecarInput(
     val events: List<CaptureEvent> = emptyList(),
     val warnings: List<String> = emptyList(),
     val appVersion: String = "0.1.0",
-)
+    /** Effective backend id: "media_projection", "shizuku" or "root". */
+    val backendId: String = "media_projection",
+    /** Segment files in bundle order; empty for the single-file MediaProjection flow. */
+    val segments: List<RecordingSegmentInfo> = emptyList(),
+) {
+    val isPrivileged: Boolean get() = backendId == "shizuku" || backendId == "root"
+}
 
 /**
  * Writes the recording bundle sidecars: recording.arec, interactions.json and
@@ -45,6 +58,8 @@ object ArecWriter {
     fun arec(input: RecordingSidecarInput): String {
         val audioLine = if (input.hasAudio) {
             "Audio: [recording.mp4](recording.mp4) includes AAC microphone audio at ${RecordingProfile.AUDIO_SAMPLE_RATE} Hz mono"
+        } else if (input.isPrivileged) {
+            "Audio: none (privileged screenrecord capture has no microphone track)"
         } else if (input.microphoneRequested) {
             "Audio: none (microphone was requested but no audio track was recorded)"
         } else {
@@ -52,6 +67,19 @@ object ArecWriter {
         }
         val gaps = ArrayList<String>()
         gaps.add(INTERACTIONS_GAP)
+        if (input.isPrivileged) {
+            gaps.add(
+                "Privileged screenrecord capture cannot record the microphone, so this " +
+                    "recording has no audio track by design, ${if (input.microphoneRequested) "even though microphone audio was requested" else "regardless of the microphone setting"}.",
+            )
+        }
+        if (input.segments.size > 1) {
+            gaps.add(
+                "The video is split into ${input.segments.size} screenrecord segments " +
+                    "(" + input.segments.joinToString(", ") { it.fileName } + ") because a single " +
+                    "screenrecord invocation ended on its own; play the segments in order.",
+            )
+        }
         if (!input.hasAudio) {
             gaps.add("The recording has no audio track, so there is no spoken transcript.")
         } else {
@@ -87,9 +115,19 @@ object ArecWriter {
             appendLine("- Recording id: ${input.recordingId}")
             appendLine("- Created: ${Formats.isoUtc(input.createdAtMs)}")
             appendLine("- Duration: ${input.durationMs} ms (${Formats.preciseDuration(input.durationMs)})")
-            appendLine("- Source: screen capture (Android MediaProjection)")
+            appendLine(
+                when (input.backendId) {
+                    "shizuku" -> "- Source: screen capture (privileged screenrecord via Shizuku/Sui or a compatible fork; no microphone track)"
+                    "root" -> "- Source: screen capture (privileged screenrecord via root shell; no microphone track)"
+                    else -> "- Source: screen capture (Android MediaProjection)"
+                },
+            )
+            appendLine("- Backend: ${input.backendId}")
             appendLine("- Access: local file, no hosted URL")
             appendLine("- Video: [recording.mp4](recording.mp4) (${input.videoWidth}x${input.videoHeight}, ${input.profile.fps} fps, ${input.profile.label} profile)")
+            if (input.segments.size > 1) {
+                appendLine("- Segments: ${input.segments.size} files in order — " + input.segments.joinToString(", ") { "[${it.fileName}](${it.fileName})" })
+            }
             appendLine("- $audioLine")
             appendLine("- Moment selection: none (Android capture does not include input or visual moment analysis)")
             appendLine("- Interaction sidecar: [interactions.json](interactions.json), 0 events")
@@ -174,8 +212,16 @@ object ArecWriter {
             put("created_at_ms", jsonLong(input.createdAtMs))
             put("duration_ms", jsonLong(input.durationMs))
             put("profile", input.profile.id)
+            put("backend", input.backendId)
             put("microphone_requested", input.microphoneRequested)
             put("has_audio", input.hasAudio)
+            put("segments", jsonArr(input.segments.map { segment ->
+                jsonObj(
+                    "file" to jsonString(segment.fileName),
+                    "index" to jsonLong(segment.index.toLong()),
+                    "size_bytes" to jsonLong(segment.sizeBytes),
+                )
+            }))
             put("screen", buildJson {
                 put("width", input.screenWidth)
                 put("height", input.screenHeight)
@@ -189,7 +235,15 @@ object ArecWriter {
                 put("codec", "h264")
                 put("container", "mp4")
             })
-            if (audio != null) put("audio", audio) else putNull("audio")
+            // Privileged screenrecord has no microphone track at all; say so with an
+            // explicit false instead of the MediaProjection flow's null audio object.
+            if (audio != null) {
+                put("audio", audio)
+            } else if (input.isPrivileged) {
+                put("audio", false)
+            } else {
+                putNull("audio")
+            }
             put("events", jsonArr(input.events.map { event ->
                 jsonObj(
                     "kind" to jsonString(event.kind),

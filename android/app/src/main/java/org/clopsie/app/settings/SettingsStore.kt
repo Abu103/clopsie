@@ -4,6 +4,7 @@ import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.clopsie.app.privilege.RecordingBackendPreference
 import org.clopsie.app.recording.RecordingProfile
 
 enum class ThemeMode(val id: String, val label: String) {
@@ -21,6 +22,7 @@ data class AppSettings(
     val dynamicColor: Boolean = true,
     val reducedMotion: Boolean = false,
     val defaultProfile: RecordingProfile = RecordingProfile.BALANCED,
+    val recordingBackend: RecordingBackendPreference = RecordingBackendPreference.AUTO,
 )
 
 class SettingsStore(context: Context) {
@@ -32,6 +34,8 @@ class SettingsStore(context: Context) {
     fun setDynamicColor(enabled: Boolean) = mutate { it.copy(dynamicColor = enabled) }
     fun setReducedMotion(enabled: Boolean) = mutate { it.copy(reducedMotion = enabled) }
     fun setDefaultProfile(profile: RecordingProfile) = mutate { it.copy(defaultProfile = profile) }
+    fun setRecordingBackend(preference: RecordingBackendPreference) =
+        mutate { it.copy(recordingBackend = preference) }
 
     private fun mutate(transform: (AppSettings) -> AppSettings) {
         val next = transform(_settings.value)
@@ -40,6 +44,7 @@ class SettingsStore(context: Context) {
             .putBoolean(KEY_DYNAMIC, next.dynamicColor)
             .putBoolean(KEY_REDUCED, next.reducedMotion)
             .putString(KEY_PROFILE, next.defaultProfile.id)
+            .putString(KEY_BACKEND, next.recordingBackend.id)
             .apply()
         _settings.value = next
     }
@@ -49,6 +54,7 @@ class SettingsStore(context: Context) {
         dynamicColor = prefs.getBoolean(KEY_DYNAMIC, true),
         reducedMotion = prefs.getBoolean(KEY_REDUCED, false),
         defaultProfile = RecordingProfile.fromId(prefs.getString(KEY_PROFILE, null)),
+        recordingBackend = RecordingBackendPreference.fromId(prefs.getString(KEY_BACKEND, null)),
     )
 
     companion object {
@@ -57,5 +63,6 @@ class SettingsStore(context: Context) {
         private const val KEY_DYNAMIC = "dynamic_color"
         private const val KEY_REDUCED = "reduced_motion"
         private const val KEY_PROFILE = "default_profile"
+        private const val KEY_BACKEND = "recording_backend"
     }
 }

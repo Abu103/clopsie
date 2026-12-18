@@ -3,11 +3,13 @@ package org.clopsie.app.recording
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.clopsie.app.privilege.EffectiveBackend
 
 /** Configuration chosen on the Record screen for one take. */
 data class RecordingConfig(
     val profile: RecordingProfile,
     val microphone: Boolean,
+    val backend: EffectiveBackend = EffectiveBackend.MEDIA_PROJECTION,
 )
 
 /** A finished recording in the local library index. */
@@ -26,6 +28,13 @@ data class RecordingEntry(
     val sidecarDir: String,
     val sha256: String,
     val warnings: List<String> = emptyList(),
+    /** Effective backend id ("media_projection", "shizuku" or "root"). */
+    val backendId: String = EffectiveBackend.MEDIA_PROJECTION.id,
+    /**
+     * Absolute paths of chained segment files beyond part 1, in bundle order.
+     * Part 1 is [filePath] (or the MediaStore item when [filePath] is null).
+     */
+    val segmentFiles: List<String> = emptyList(),
 )
 
 sealed interface RecordingUiState {
