@@ -1,0 +1,707 @@
+package org.clopsie.app.link
+
+import android.content.Context
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.clopsie.app.recording.RecordingStore
+import org.clopsie.app.recording.recordingVideoPayload
+import java.io.File
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Collections
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+data class LinkTransferItem(
+    val id: String,
+    val direction: String,
+    val name: String,
+    val bytesDone: Long,
+    val totalBytes: Long,
+    val status: String,
+    val transport: String? = null,
+    val message: String? = null,
+    val updatedAtMs: Long = 0L,
+)
+
+data class LinkTextItem(
+    val id: String,
+    val direction: String,
+    val peerName: String,
+    val body: String,
+    val sentAtMs: Long,
+)
+
+data class LinkUiState(
+    val serviceActive: Boolean = false,
+    val serverRunning: Boolean = false,
+    val port: Int = LinkProtocol.DEFAULT_PORT,
+    val localDeviceId: String = "",
+    val localDeviceName: String = "",
+    val localFingerprint: String = "",
+    val localAddresses: List<String> = emptyList(),
+    val pairingCode: String? = null,
+    val pairingExpiresAtMs: Long = 0L,
+    val pairedPeers: List<PairedPeer> = emptyList(),
+    val discoveredPeers: List<DiscoveredPeer> = emptyList(),
+    val transfers: List<LinkTransferItem> = emptyList(),
+    val messages: List<LinkTextItem> = emptyList(),
+    val nsdStatus: String? = null,
+    val serverError: String? = null,
+    val lastOperation: String? = null,
+    val lastOperationError: String? = null,
+    val measuredPeerId: String? = null,
+    val measurements: List<CandidateMeasurement> = emptyList(),
+)
+
+/**
+ * Process-wide Link coordinator shared by the Compose UI and LinkService.
+ * Network operations block; call them off the main thread.
+ */
+class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, LinkNsdCallbacks {
+    private val appContext = context.applicationContext
+    private val identityStore = LinkIdentityStore(appContext)
+    private val peerStore = LinkPeerStore(appContext)
+    private val recordingStore = RecordingStore.get(appContext)
+
+    private val localIdentity: LocalLinkIdentity? = try {
+        identityStore.loadOrCreate()
+    } catch (_: Exception) {
+        null
+    }
+    private val client: LinkClient? = localIdentity?.let { LinkClient(it, peerStore) }
+
+    private val stateLock = Any()
+    private val _state = MutableStateFlow(LinkUiState())
+    val state: StateFlow<LinkUiState> = _state.asStateFlow()
+
+    private val pairingLock = Any()
+    private var pendingPairing: PendingPairing? = null
+
+    private val discovered = ConcurrentHashMap<String, DiscoveredPeer>()
+
+    @Volatile
+    private var serverActive = false
+    private var server: LinkServer? = null
+    private var nsd: LinkNsdDiscovery? = null
+
+    private data class PendingPairing(
+        val code: String,
+        val expiresAtMs: Long,
+        var attempts: Int = 0,
+    )
+
+    init {
+        val identity = localIdentity
+        _state.value = LinkUiState(
+            port = LinkProtocol.DEFAULT_PORT,
+            localDeviceId = identity?.deviceId.orEmpty(),
+            localDeviceName = identity?.deviceName.orEmpty(),
+            localFingerprint = identity?.identity?.fingerprint.orEmpty(),
+            localAddresses = localIpv4Addresses(),
+            pairedPeers = peerStore.peers.value,
+            serverError = if (identity == null) "Could not initialize the Link device identity." else null,
+        )
+    }
+
+    private fun updateState(transform: (LinkUiState) -> LinkUiState) {
+        synchronized(stateLock) {
+            _state.value = transform(_state.value)
+        }
+    }
+
+    @Synchronized
+    fun startEngine(): Boolean {
+        if (serverActive) return true
+        val identity = localIdentity ?: run {
+            updateState {
+                it.copy(
+                    serverRunning = false,
+                    serviceActive = false,
+                    serverError = "Could not initialize the Link device identity.",
+                )
+            }
+            return false
+        }
+        return try {
+            val incomingRoot = File(appContext.filesDir, "link/inbox")
+            val newServer = LinkServer(identity, peerStore, incomingRoot, this)
+            newServer.start(LinkProtocol.DEFAULT_PORT)
+            server = newServer
+            serverActive = true
+            val addresses = localIpv4Addresses()
+            discovered.clear()
+            updateState {
+                it.copy(
+                    serviceActive = true,
+                    serverRunning = true,
+                    port = LinkProtocol.DEFAULT_PORT,
+                    localAddresses = addresses,
+                    serverError = null,
+                    nsdStatus = null,
+                    discoveredPeers = emptyList(),
+                )
+            }
+            val discovery = LinkNsdDiscovery(appContext, this)
+            nsd = discovery
+            discovery.start(
+                deviceId = identity.deviceId,
+                deviceName = identity.deviceName,
+                port = LinkProtocol.DEFAULT_PORT,
+                fingerprint = identity.identity.fingerprint,
+            )
+            true
+        } catch (error: Exception) {
+            try {
+                server?.stop()
+            } catch (_: Exception) {
+                // ignore
+            }
+            server = null
+            serverActive = false
+            updateState {
+                it.copy(
+                    serviceActive = false,
+                    serverRunning = false,
+                    serverError = "Could not start Link on port ${LinkProtocol.DEFAULT_PORT}: " +
+                        (error.message ?: error.javaClass.simpleName),
+                )
+            }
+            false
+        }
+    }
+
+    @Synchronized
+    fun stopEngine() {
+        try {
+            nsd?.stop()
+        } catch (_: Exception) {
+            // ignore
+        }
+        nsd = null
+        try {
+            server?.stop()
+        } catch (_: Exception) {
+            // ignore
+        }
+        server = null
+        serverActive = false
+        discovered.clear()
+        synchronized(pairingLock) { pendingPairing = null }
+        updateState {
+            it.copy(
+                serviceActive = false,
+                serverRunning = false,
+                discoveredPeers = emptyList(),
+                pairingCode = null,
+                pairingExpiresAtMs = 0L,
+                nsdStatus = null,
+            )
+        }
+    }
+
+    fun isServerActive(): Boolean = serverActive
+
+    fun notificationText(): String =
+        if (serverActive) {
+            "Listening on port ${LinkProtocol.DEFAULT_PORT} · only paired devices can send text and files"
+        } else {
+            "Starting Link listener on port ${LinkProtocol.DEFAULT_PORT}"
+        }
+
+    // ---------------------------------------------------------------------
+    // Pairing codes
+    // ---------------------------------------------------------------------
+
+    fun createPairingCode(): String {
+        val code = (100_000 + SecureRandom().nextInt(900_000)).toString()
+        val expiresAt = System.currentTimeMillis() + PAIRING_CODE_VALIDITY_MS
+        synchronized(pairingLock) {
+            pendingPairing = PendingPairing(code, expiresAt)
+        }
+        updateState {
+            it.copy(
+                pairingCode = code,
+                pairingExpiresAtMs = expiresAt,
+                lastOperationError = null,
+            )
+        }
+        return code
+    }
+
+    private fun consumePairingCode(input: String): Boolean {
+        val now = System.currentTimeMillis()
+        synchronized(pairingLock) {
+            val pending = pendingPairing ?: return false
+            if (now > pending.expiresAtMs) {
+                pendingPairing = null
+                updateState { it.copy(pairingCode = null, pairingExpiresAtMs = 0L) }
+                return false
+            }
+            val match = MessageDigest.isEqual(
+                pending.code.toByteArray(Charsets.UTF_8),
+                input.trim().toByteArray(Charsets.UTF_8),
+            )
+            if (match) {
+                pendingPairing = null
+                updateState { it.copy(pairingCode = null, pairingExpiresAtMs = 0L) }
+                return true
+            }
+            pending.attempts += 1
+            if (pending.attempts >= MAX_PAIRING_ATTEMPTS) {
+                pendingPairing = null
+                updateState { it.copy(pairingCode = null, pairingExpiresAtMs = 0L) }
+            }
+            return false
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // User actions
+    // ---------------------------------------------------------------------
+
+    private fun requireClient(): LinkClient =
+        client ?: throw LinkOperationException("Link identity is unavailable on this device.")
+
+    private fun requirePeer(peerId: String): PairedPeer =
+        peerStore.findById(peerId) ?: throw LinkOperationException("That peer is no longer paired.")
+
+    private fun failOperation(message: String): Nothing {
+        updateState { it.copy(lastOperationError = message) }
+        throw LinkOperationException(message)
+    }
+
+    private fun refreshPeers() {
+        val peers = peerStore.peers.value
+        updateState { it.copy(pairedPeers = peers) }
+    }
+
+    fun pairPeer(
+        host: String,
+        port: Int,
+        code: String,
+        expectedFingerprint: String? = null,
+    ): PairedPeer {
+        return try {
+            val peer = requireClient().pair(host, port, code, expectedFingerprint)
+            refreshPeers()
+            updateState {
+                it.copy(
+                    lastOperation = "Paired with ${peer.name}",
+                    lastOperationError = null,
+                )
+            }
+            peer
+        } catch (error: Exception) {
+            updateState { it.copy(lastOperationError = error.message ?: error.javaClass.simpleName) }
+            throw error
+        }
+    }
+
+    fun forgetPeer(peerId: String) {
+        val peer = peerStore.findById(peerId)
+        peerStore.remove(peerId)
+        if (peer != null) {
+            server?.closePeerConnections(peer.fingerprint)
+        }
+        refreshPeers()
+        updateState {
+            it.copy(
+                lastOperation = "Removed ${peer?.name ?: "peer"}",
+                lastOperationError = null,
+                measurements = if (it.measuredPeerId == peerId) emptyList() else it.measurements,
+                measuredPeerId = if (it.measuredPeerId == peerId) null else it.measuredPeerId,
+            )
+        }
+    }
+
+    fun sendText(peerId: String, body: String, preference: LinkPreference = LinkPreference.AUTO): LinkSendResult {
+        val peer = requirePeer(peerId)
+        if (body.isBlank()) failOperation("Type a message to send.")
+        return try {
+            val result = requireClient().sendText(peer, body, preference)
+            appendMessage("outgoing", peer.name, body, System.currentTimeMillis(), UUID.randomUUID().toString())
+            updateState {
+                it.copy(
+                    lastOperation = "Sent text via ${result.transport.id} · ${result.reason}",
+                    lastOperationError = null,
+                )
+            }
+            result
+        } catch (error: Exception) {
+            updateState { it.copy(lastOperationError = error.message ?: error.javaClass.simpleName) }
+            throw error
+        }
+    }
+
+    fun sendFile(
+        peerId: String,
+        fileName: String,
+        file: File,
+        preference: LinkPreference = LinkPreference.AUTO,
+    ): LinkSendResult {
+        val peer = requirePeer(peerId)
+        val itemId = "out-${UUID.randomUUID()}"
+        val total = file.length()
+        upsertTransfer(
+            LinkTransferItem(
+                id = itemId,
+                direction = "outgoing",
+                name = fileName,
+                bytesDone = 0L,
+                totalBytes = total,
+                status = "active",
+                message = "Preparing checksum…",
+                updatedAtMs = System.currentTimeMillis(),
+            ),
+        )
+        return try {
+            val source = PayloadSource(total) { file.inputStream() }
+            val result = requireClient().sendFile(
+                peer = peer,
+                fileName = fileName,
+                source = source,
+                preference = preference,
+                onProgress = { done, memberTotal -> updateTransferProgress(itemId, done, memberTotal) },
+            )
+            completeTransfer(
+                id = itemId,
+                total = total,
+                transport = result.transport.id,
+                message = "Sent via ${result.transport.id} · ${result.reason}",
+            )
+            updateState {
+                it.copy(
+                    lastOperation = "Sent $fileName via ${result.transport.id}",
+                    lastOperationError = null,
+                )
+            }
+            result
+        } catch (error: Exception) {
+            failTransfer(itemId, error.message ?: error.javaClass.simpleName)
+            updateState { it.copy(lastOperationError = error.message ?: error.javaClass.simpleName) }
+            throw error
+        }
+    }
+
+    fun sendLatestRecording(
+        peerId: String,
+        preference: LinkPreference = LinkPreference.AUTO,
+    ): LinkSendResult {
+        val peer = requirePeer(peerId)
+        val entry = recordingStore.latest()
+            ?: failOperation("No recordings in Library yet.")
+        val sidecarDir = File(entry.sidecarDir)
+        val requiredNames = listOf("recording.arec", "interactions.json", "capture.json")
+        for (name in requiredNames) {
+            if (!File(sidecarDir, name).isFile) {
+                failOperation("Recording sidecar $name is missing.")
+            }
+        }
+        val itemId = "bundle-${UUID.randomUUID()}"
+        val members = try {
+            val mp4 = recordingVideoPayload(appContext, entry)
+            val sidecars = requiredNames.map { name ->
+                val file = File(sidecarDir, name)
+                BundleMember(name, PayloadSource(file.length()) { file.inputStream() })
+            }
+            listOf(BundleMember("recording.mp4", mp4)) + sidecars
+        } catch (error: Exception) {
+            failOperation(error.message ?: "Recording video is missing.")
+        }
+        val total = members.sumOf { it.source.size }
+        upsertTransfer(
+            LinkTransferItem(
+                id = itemId,
+                direction = "outgoing",
+                name = "Recording ${entry.displayName}",
+                bytesDone = 0L,
+                totalBytes = total,
+                status = "active",
+                message = "Preparing bundle checksums…",
+                updatedAtMs = System.currentTimeMillis(),
+            ),
+        )
+        return try {
+            val result = requireClient().sendBundle(
+                peer = peer,
+                members = members,
+                preference = preference,
+                onProgress = { done, _ -> updateTransferProgress(itemId, done, total) },
+            )
+            completeTransfer(
+                id = itemId,
+                total = total,
+                transport = result.transport.id,
+                message = "Sent ${result.membersSent} bundle files via ${result.transport.id} · ${result.reason}",
+            )
+            updateState {
+                it.copy(
+                    lastOperation = "Sent ${entry.displayName} bundle via ${result.transport.id}",
+                    lastOperationError = null,
+                )
+            }
+            result
+        } catch (error: Exception) {
+            failTransfer(itemId, error.message ?: error.javaClass.simpleName)
+            updateState { it.copy(lastOperationError = error.message ?: error.javaClass.simpleName) }
+            throw error
+        }
+    }
+
+    fun measurePeer(peerId: String): List<CandidateMeasurement> {
+        val peer = requirePeer(peerId)
+        return try {
+            val result = requireClient().measurePeer(peer)
+            val summary = result.joinToString(" · ") { measurement ->
+                val label = measurement.endpoint.kind.id
+                if (measurement.available) {
+                    "$label ${measurement.latencyMs?.let { "${it.toInt()} ms" } ?: "ready"}"
+                } else {
+                    "$label unavailable"
+                }
+            }
+            updateState {
+                it.copy(
+                    measuredPeerId = peerId,
+                    measurements = result,
+                    lastOperation = "Measured transports: $summary",
+                    lastOperationError = null,
+                )
+            }
+            result
+        } catch (error: Exception) {
+            updateState { it.copy(lastOperationError = error.message ?: error.javaClass.simpleName) }
+            throw error
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Server callbacks
+    // ---------------------------------------------------------------------
+
+    override fun verifyPairingCode(code: String): Boolean = consumePairingCode(code)
+
+    override fun onPeerPaired(peer: PairedPeer) {
+        refreshPeers()
+        updateState {
+            it.copy(
+                lastOperation = "Paired with ${peer.name}",
+                lastOperationError = null,
+            )
+        }
+    }
+
+    override fun onTextMessage(peer: PairedPeer, message: TextMessage) {
+        appendMessage("incoming", peer.name, message.body, message.sentAt, message.id)
+        updateState {
+            it.copy(
+                lastOperation = "Received text from ${peer.name}",
+                lastOperationError = null,
+            )
+        }
+    }
+
+    override fun onTransferStarted(peer: PairedPeer, offer: OfferMessage) {
+        upsertTransfer(
+            LinkTransferItem(
+                id = offer.transferId,
+                direction = "incoming",
+                name = offer.name,
+                bytesDone = 0L,
+                totalBytes = offer.size,
+                status = "active",
+                transport = "incoming",
+                message = "Receiving from ${peer.name}…",
+                updatedAtMs = System.currentTimeMillis(),
+            ),
+        )
+    }
+
+    override fun onTransferProgress(peer: PairedPeer, transferId: String, written: Long, total: Long) {
+        updateTransferProgress(transferId, written, total)
+    }
+
+    override fun onTransferCompleted(
+        peer: PairedPeer,
+        completed: CompletedTransfer,
+        offer: OfferMessage?,
+    ) {
+        completeTransfer(
+            id = completed.transferId,
+            total = completed.size,
+            transport = "incoming",
+            message = "Saved to ${completed.relativePath}",
+        )
+        updateState {
+            it.copy(
+                lastOperation = "Received ${completed.relativePath} from ${peer.name}",
+                lastOperationError = null,
+            )
+        }
+    }
+
+    override fun onTransferFailed(peer: PairedPeer?, transferId: String?, reason: String) {
+        if (transferId != null) {
+            failTransfer(transferId, reason)
+        }
+        updateState { it.copy(lastOperationError = reason) }
+    }
+
+    override fun onServerError(message: String) {
+        updateState { it.copy(serverError = message) }
+    }
+
+    override fun onServerListening(port: Int) {
+        updateState {
+            it.copy(
+                serverRunning = true,
+                port = port,
+                serverError = null,
+            )
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // NSD callbacks
+    // ---------------------------------------------------------------------
+
+    override fun onPeerDiscovered(peer: DiscoveredPeer) {
+        discovered[peer.serviceName] = peer
+        val list = discovered.values.sortedBy { it.name.lowercase() }
+        updateState { it.copy(discoveredPeers = list) }
+    }
+
+    override fun onPeerLost(serviceName: String) {
+        discovered.remove(serviceName)
+        val list = discovered.values.sortedBy { it.name.lowercase() }
+        updateState { it.copy(discoveredPeers = list) }
+    }
+
+    override fun onNsdIssue(message: String) {
+        updateState { it.copy(nsdStatus = message) }
+    }
+
+    // ---------------------------------------------------------------------
+    // State helpers
+    // ---------------------------------------------------------------------
+
+    private fun appendMessage(
+        direction: String,
+        peerName: String,
+        body: String,
+        sentAtMs: Long,
+        id: String,
+    ) {
+        val item = LinkTextItem(id, direction, peerName, body, sentAtMs)
+        updateState { state ->
+            state.copy(messages = (listOf(item) + state.messages.filterNot { it.id == id }).take(MAX_MESSAGES))
+        }
+    }
+
+    private fun upsertTransfer(item: LinkTransferItem) {
+        updateState { state ->
+            state.copy(
+                transfers = (listOf(item) + state.transfers.filterNot { it.id == item.id }).take(MAX_TRANSFERS),
+            )
+        }
+    }
+
+    private fun updateTransferProgress(id: String, done: Long, total: Long) {
+        val now = System.currentTimeMillis()
+        updateState { state ->
+            state.copy(
+                transfers = state.transfers.map { item ->
+                    if (item.id == id) {
+                        item.copy(
+                            bytesDone = done.coerceAtLeast(0L),
+                            totalBytes = if (total > 0L) total else item.totalBytes,
+                            updatedAtMs = now,
+                        )
+                    } else {
+                        item
+                    }
+                },
+            )
+        }
+    }
+
+    private fun completeTransfer(id: String, total: Long, transport: String, message: String) {
+        val now = System.currentTimeMillis()
+        updateState { state ->
+            val existing = state.transfers.firstOrNull { it.id == id }
+            val updated = (existing ?: LinkTransferItem(
+                id = id,
+                direction = "incoming",
+                name = "Transfer",
+                bytesDone = 0L,
+                totalBytes = total,
+                status = "active",
+            )).copy(
+                bytesDone = total,
+                totalBytes = total,
+                status = "completed",
+                transport = transport,
+                message = message,
+                updatedAtMs = now,
+            )
+            state.copy(transfers = listOf(updated) + state.transfers.filterNot { it.id == id })
+        }
+    }
+
+    private fun failTransfer(id: String, reason: String) {
+        val now = System.currentTimeMillis()
+        updateState { state ->
+            state.copy(
+                transfers = state.transfers.map { item ->
+                    if (item.id == id) {
+                        item.copy(
+                            status = "failed",
+                            message = reason,
+                            updatedAtMs = now,
+                        )
+                    } else {
+                        item
+                    }
+                },
+            )
+        }
+    }
+
+    private fun localIpv4Addresses(): List<String> {
+        return try {
+            val result = ArrayList<String>()
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
+            for (network in Collections.list(interfaces)) {
+                if (!network.isUp || network.isLoopback) continue
+                for (address in Collections.list(network.inetAddresses)) {
+                    if (address is Inet4Address && !address.isLoopbackAddress && !address.isLinkLocalAddress) {
+                        val host = address.hostAddress ?: continue
+                        if (host !in result) result.add(host)
+                    }
+                }
+            }
+            result
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    companion object {
+        private const val PAIRING_CODE_VALIDITY_MS = 10 * 60 * 1000L
+        private const val MAX_PAIRING_ATTEMPTS = 5
+        private const val MAX_MESSAGES = 100
+        private const val MAX_TRANSFERS = 100
+
+        @Volatile
+        private var instance: LinkRuntime? = null
+
+        fun get(context: Context): LinkRuntime =
+            instance ?: synchronized(this) {
+                instance ?: LinkRuntime(context.applicationContext).also { instance = it }
+            }
+    }
+}

@@ -1,0 +1,632 @@
+package org.clopsie.app.link
+
+import java.io.IOException
+import java.net.SocketTimeoutException
+import java.util.ArrayDeque
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.max
+import kotlin.math.roundToLong
+
+data class TransportEndpoint(
+    val kind: LinkTransportKind,
+    val host: String,
+    val port: Int,
+)
+
+data class LinkSendResult(
+    val transport: LinkTransportKind,
+    val endpoint: TransportEndpoint,
+    val reason: String,
+    val transferredBytes: Long,
+    val elapsedMs: Long,
+    val membersSent: Int = 1,
+)
+
+data class CandidateMeasurement(
+    val endpoint: TransportEndpoint,
+    val available: Boolean,
+    val latencyMs: Double?,
+    val failures: Int,
+    val error: String?,
+)
+
+data class BundleMember(
+    val name: String,
+    val source: PayloadSource,
+)
+
+/**
+ * Outgoing Link operations: pairing, text, single file and recording bundles.
+ * Collects ADB loopback and LAN candidates, probes each with a TLS handshake
+ * and ping, scores them for the payload, keeps the session sticky for the
+ * operation, and fails over to the other candidate on connection failures.
+ */
+class LinkClient(
+    private val localIdentity: LocalLinkIdentity,
+    private val peerStore: LinkPeerStore,
+    private val clock: () -> Long = System::currentTimeMillis,
+    private val nanoClock: () -> Long = System::nanoTime,
+) {
+    private data class EndpointMetrics(
+        var throughputMbps: Double? = null,
+        val failureTimesMs: ArrayDeque<Long> = ArrayDeque(),
+    )
+
+    private data class ProbedSession(
+        val endpoint: TransportEndpoint,
+        val session: LinkSession,
+        val latencyMs: Double,
+    )
+
+    private data class Chosen(
+        val endpoint: TransportEndpoint,
+        val session: LinkSession,
+        val reason: String,
+    )
+
+    private data class SingleOutcome(
+        val transport: LinkTransportKind,
+        val endpoint: TransportEndpoint,
+        val reason: String,
+        val path: String?,
+        val elapsedMs: Long,
+    )
+
+    private val metrics = ConcurrentHashMap<String, EndpointMetrics>()
+
+    private fun endpointKey(endpoint: TransportEndpoint): String = "${endpoint.kind.id}://${endpoint.host}:${endpoint.port}"
+
+    private fun metricsFor(endpoint: TransportEndpoint): EndpointMetrics =
+        metrics.computeIfAbsent(endpointKey(endpoint)) { EndpointMetrics() }
+
+    private fun recentFailures(endpoint: TransportEndpoint): Int {
+        val entry = metricsFor(endpoint)
+        synchronized(entry) {
+            val cutoff = clock() - FAILURE_WINDOW_MS
+            while (entry.failureTimesMs.isNotEmpty() && entry.failureTimesMs.peekFirst() < cutoff) {
+                entry.failureTimesMs.removeFirst()
+            }
+            return entry.failureTimesMs.size
+        }
+    }
+
+    private fun recordFailure(endpoint: TransportEndpoint) {
+        val entry = metricsFor(endpoint)
+        synchronized(entry) {
+            entry.failureTimesMs.addLast(clock())
+            while (entry.failureTimesMs.size > 32) entry.failureTimesMs.removeFirst()
+        }
+    }
+
+    private fun recordThroughput(endpoint: TransportEndpoint, bytes: Long, elapsedMs: Long) {
+        if (bytes <= 0 || elapsedMs <= 0) return
+        val mbps = (bytes.toDouble() * 8.0 / 1_000_000.0) / (elapsedMs.toDouble() / 1000.0)
+        if (!mbps.isFinite() || mbps <= 0.0) return
+        val entry = metricsFor(endpoint)
+        synchronized(entry) {
+            entry.throughputMbps = mbps
+        }
+    }
+
+    private fun throughputFor(endpoint: TransportEndpoint): Double? {
+        val entry = metricsFor(endpoint)
+        return synchronized(entry) { entry.throughputMbps }
+    }
+
+    fun endpointsFor(
+        peer: PairedPeer,
+        preference: LinkPreference = LinkPreference.AUTO,
+        extraEndpoints: List<TransportEndpoint> = emptyList(),
+    ): List<TransportEndpoint> {
+        val endpoints = ArrayList<TransportEndpoint>()
+        val adb = TransportEndpoint(LinkTransportKind.ADB, "127.0.0.1", LinkProtocol.DEFAULT_PORT)
+        val lan = if (!peer.host.isNullOrBlank() && peer.port != null) {
+            TransportEndpoint(LinkTransportKind.LAN, peer.host.trim(), peer.port)
+        } else {
+            null
+        }
+        when (preference) {
+            LinkPreference.ADB -> endpoints.add(adb)
+            LinkPreference.LAN -> if (lan != null) endpoints.add(lan)
+            LinkPreference.AUTO -> {
+                endpoints.add(adb)
+                if (lan != null && !sameEndpoint(adb, lan)) endpoints.add(lan)
+            }
+        }
+        for (extra in extraEndpoints) {
+            if (endpoints.none { sameEndpoint(it, extra) }) endpoints.add(extra)
+        }
+        return endpoints
+    }
+
+    private fun sameEndpoint(a: TransportEndpoint, b: TransportEndpoint): Boolean =
+        a.kind == b.kind && a.host == b.host && a.port == b.port
+
+    private fun probeEndpoint(
+        peer: PairedPeer,
+        endpoint: TransportEndpoint,
+        timeoutMs: Int = PROBE_TIMEOUT_MS,
+    ): ProbedSession {
+        val started = nanoClock()
+        val session = LinkSession.openClient(
+            host = endpoint.host,
+            port = endpoint.port,
+            localDevice = localIdentity.toDevice(),
+            identity = localIdentity.identity,
+            expectedServerFingerprints = setOf(peer.fingerprint),
+            allowUnknownServer = false,
+            handshakeTimeoutMs = timeoutMs,
+        )
+        try {
+            val ping = session.ping(timeoutMs)
+            val handshakeMs = (nanoClock() - started) / 1_000_000.0 - ping
+            val latency = max(1.0, ping + max(0.0, handshakeMs) * 0.25)
+            if (session.remoteDevice.id != peer.id) {
+                throw LinkProtocolException("Peer device id does not match the paired device")
+            }
+            session.setReadTimeout(0)
+            return ProbedSession(endpoint, session, latency)
+        } catch (error: Exception) {
+            session.close()
+            throw error
+        }
+    }
+
+    private fun probeAll(
+        peer: PairedPeer,
+        preference: LinkPreference,
+        extraEndpoints: List<TransportEndpoint>,
+        excluded: Set<String>,
+    ): List<ProbedSession> {
+        val endpoints = endpointsFor(peer, preference, extraEndpoints).filter { endpointKey(it) !in excluded }
+        val probed = ArrayList<ProbedSession>()
+        for (endpoint in endpoints) {
+            try {
+                probed.add(probeEndpoint(peer, endpoint))
+            } catch (_: Exception) {
+                recordFailure(endpoint)
+            }
+        }
+        return probed
+    }
+
+    private fun openChosen(
+        peer: PairedPeer,
+        payloadBytes: Long,
+        preference: LinkPreference,
+        extraEndpoints: List<TransportEndpoint>,
+        excluded: Set<String>,
+    ): Chosen {
+        val probed = probeAll(peer, preference, extraEndpoints, excluded)
+        if (probed.isEmpty()) {
+            throw LinkOperationException("No reachable transport for ${peer.name}. Pair first or check that Link is reachable.")
+        }
+        val candidates = probed.map { sample ->
+            TransportCandidate(
+                kind = sample.endpoint.kind,
+                available = true,
+                latencyMs = sample.latencyMs,
+                throughputMbps = throughputFor(sample.endpoint),
+                recentFailures = recentFailures(sample.endpoint),
+            )
+        }
+        val selection = LinkScoring.chooseTransport(candidates, payloadBytes, preference)
+        if (selection == null) {
+            probed.forEach { it.session.close() }
+            throw LinkOperationException("No transport matches the requested preference (${preference.id}).")
+        }
+        var bestIndex = -1
+        var bestScore = Double.NEGATIVE_INFINITY
+        for (index in candidates.indices) {
+            if (preference != LinkPreference.AUTO && candidates[index].kind != selection.kind) continue
+            val score = LinkScoring.scoreCandidate(candidates[index], payloadBytes)
+            if (!score.isFinite()) continue
+            if (bestIndex < 0 || score > bestScore) {
+                bestIndex = index
+                bestScore = score
+            }
+        }
+        if (bestIndex < 0) {
+            probed.forEach { it.session.close() }
+            throw LinkOperationException("No transport matches the requested preference (${preference.id}).")
+        }
+        for (index in probed.indices) {
+            if (index != bestIndex) probed[index].session.close()
+        }
+        val chosen = probed[bestIndex]
+        return Chosen(chosen.endpoint, chosen.session, selection.reason)
+    }
+
+    private fun <T> withBestSession(
+        peer: PairedPeer,
+        payloadBytes: Long,
+        preference: LinkPreference,
+        extraEndpoints: List<TransportEndpoint>,
+        operation: (Chosen) -> T,
+    ): T {
+        val excluded = HashSet<String>()
+        var lastError: Exception? = null
+        while (true) {
+            val chosen = try {
+                openChosen(peer, payloadBytes, preference, extraEndpoints, excluded)
+            } catch (error: LinkOperationException) {
+                throw lastError ?: error
+            }
+            try {
+                return operation(chosen)
+            } catch (error: TransferRejectedException) {
+                throw error
+            } catch (error: Exception) {
+                recordFailure(chosen.endpoint)
+                excluded.add(endpointKey(chosen.endpoint))
+                lastError = error
+            } finally {
+                try {
+                    chosen.session.close()
+                } catch (_: Exception) {
+                    // ignore
+                }
+            }
+        }
+    }
+
+    fun pair(
+        host: String,
+        port: Int,
+        code: String,
+        expectedFingerprint: String? = null,
+    ): PairedPeer {
+        val cleanHost = host.trim()
+        if (cleanHost.isBlank()) throw LinkOperationException("Enter the host address to pair with.")
+        if (port !in 1..65535) throw LinkOperationException("Port must be between 1 and 65535.")
+        val cleanCode = code.trim()
+        if (cleanCode.isBlank()) throw LinkOperationException("Enter the pairing code shown on the other device.")
+        val pins = expectedFingerprint?.let { LinkCrypto.normalizeFingerprint(it) }
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { setOf(it) }
+            ?: emptySet()
+        val allowUnknown = pins.isEmpty()
+        val session = LinkSession.openClient(
+            host = cleanHost,
+            port = port,
+            localDevice = localIdentity.toDevice(),
+            identity = localIdentity.identity,
+            expectedServerFingerprints = pins,
+            allowUnknownServer = allowUnknown,
+            handshakeTimeoutMs = 10_000,
+        )
+        try {
+            session.setReadTimeout(12_000)
+            session.send(
+                PairRequestMessage(
+                    code = cleanCode,
+                    device = localIdentity.toDevice(),
+                    fingerprint = localIdentity.identity.fingerprint,
+                ),
+            )
+            val response = awaitPairResponse(session)
+            return when (response) {
+                is PairAcceptMessage -> {
+                    if (LinkCrypto.normalizeFingerprint(response.fingerprint) !=
+                        LinkCrypto.normalizeFingerprint(session.remoteFingerprint)
+                    ) {
+                        throw LinkOperationException("The server fingerprint did not match its TLS certificate.")
+                    }
+                    val peer = PairedPeer(
+                        id = response.device.id,
+                        name = response.device.name,
+                        platform = response.device.platform,
+                        version = response.device.version,
+                        fingerprint = session.remoteFingerprint,
+                        host = cleanHost,
+                        port = port,
+                        pairedAtMs = clock(),
+                        lastTransport = LinkTransportKind.LAN.id,
+                    )
+                    peerStore.upsert(peer)
+                    peer
+                }
+                is PairRejectMessage -> throw LinkOperationException(
+                    "Pairing rejected: ${response.reason ?: "invalid or expired code"}",
+                )
+                else -> throw LinkOperationException("Unexpected pairing response from host.")
+            }
+        } finally {
+            session.close()
+        }
+    }
+
+    private fun awaitPairResponse(session: LinkSession): LinkMessage {
+        while (true) {
+            val frame = try {
+                session.read()
+            } catch (error: SocketTimeoutException) {
+                throw LinkOperationException("Timed out waiting for the pairing response.")
+            } catch (error: IOException) {
+                throw LinkOperationException("Connection failed while pairing: ${error.message ?: error.javaClass.simpleName}")
+            } ?: throw LinkOperationException("Host closed the connection while pairing.")
+            if (frame !is LinkFrame.Json) throw LinkProtocolException("Unexpected binary frame while pairing")
+            when (val message = frame.message) {
+                is PairAcceptMessage -> return message
+                is PairRejectMessage -> return message
+                is ErrorMessage -> throw LinkOperationException("${message.code}: ${message.message}")
+                is PingMessage -> session.send(PongMessage(message.nonce, clock()))
+                else -> Unit
+            }
+        }
+        throw IllegalStateException("unreachable")
+    }
+
+    fun sendText(
+        peer: PairedPeer,
+        body: String,
+        preference: LinkPreference = LinkPreference.AUTO,
+        extraEndpoints: List<TransportEndpoint> = emptyList(),
+    ): LinkSendResult {
+        val bytes = body.toByteArray(Charsets.UTF_8)
+        if (bytes.size > LinkProtocol.MAX_TEXT_BYTES) {
+            throw LinkOperationException("Text message exceeds 64 KiB.")
+        }
+        val id = UUID.randomUUID().toString()
+        val started = nanoClock()
+        return withBestSession(peer, bytes.size.toLong(), preference, extraEndpoints) { chosen ->
+            chosen.session.send(TextMessage(id, body, clock()))
+            val elapsed = max(1L, ((nanoClock() - started) / 1_000_000L))
+            recordThroughput(chosen.endpoint, bytes.size.toLong(), elapsed)
+            LinkSendResult(
+                transport = chosen.endpoint.kind,
+                endpoint = chosen.endpoint,
+                reason = chosen.reason,
+                transferredBytes = bytes.size.toLong(),
+                elapsedMs = elapsed,
+                membersSent = 1,
+            )
+        }
+    }
+
+    fun sendFile(
+        peer: PairedPeer,
+        fileName: String,
+        source: PayloadSource,
+        preference: LinkPreference = LinkPreference.AUTO,
+        extraEndpoints: List<TransportEndpoint> = emptyList(),
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+    ): LinkSendResult {
+        val cleanName = try {
+            LinkPaths.sanitizeFileName(fileName)
+        } catch (error: TransferPathException) {
+            throw LinkOperationException(error.message ?: "Invalid file name")
+        }
+        val outcome = sendTransfer(
+            peer = peer,
+            name = cleanName,
+            source = source,
+            kind = "file",
+            bundleId = null,
+            preference = preference,
+            extraEndpoints = extraEndpoints,
+            transferId = UUID.randomUUID().toString(),
+            onProgress = onProgress,
+        )
+        return LinkSendResult(
+            transport = outcome.transport,
+            endpoint = outcome.endpoint,
+            reason = outcome.reason,
+            transferredBytes = source.size,
+            elapsedMs = outcome.elapsedMs,
+            membersSent = 1,
+        )
+    }
+
+    fun sendBundle(
+        peer: PairedPeer,
+        members: List<BundleMember>,
+        preference: LinkPreference = LinkPreference.AUTO,
+        extraEndpoints: List<TransportEndpoint> = emptyList(),
+        bundleId: String = UUID.randomUUID().toString(),
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+    ): LinkSendResult {
+        if (members.isEmpty()) throw LinkOperationException("Bundle has no members to send.")
+        val totalBytes = members.sumOf { it.source.size }
+        var sentBefore = 0L
+        var lastOutcome: SingleOutcome? = null
+        var elapsedTotal = 0L
+        for (member in members) {
+            val cleanName = try {
+                LinkPaths.validateBundleMemberName(member.name)
+            } catch (error: TransferPathException) {
+                throw LinkOperationException(error.message ?: "Invalid bundle member name")
+            }
+            val completedBefore = sentBefore
+            val outcome = sendTransfer(
+                peer = peer,
+                name = cleanName,
+                source = member.source,
+                kind = "bundle-member",
+                bundleId = bundleId,
+                preference = preference,
+                extraEndpoints = extraEndpoints,
+                transferId = UUID.randomUUID().toString(),
+                onProgress = { written, _ -> onProgress(completedBefore + written, totalBytes) },
+            )
+            sentBefore += member.source.size
+            elapsedTotal += outcome.elapsedMs
+            lastOutcome = outcome
+        }
+        val finalOutcome = lastOutcome ?: throw LinkOperationException("Bundle has no members to send.")
+        return LinkSendResult(
+            transport = finalOutcome.transport,
+            endpoint = finalOutcome.endpoint,
+            reason = finalOutcome.reason,
+            transferredBytes = totalBytes,
+            elapsedMs = elapsedTotal,
+            membersSent = members.size,
+        )
+    }
+
+    private fun sendTransfer(
+        peer: PairedPeer,
+        name: String,
+        source: PayloadSource,
+        kind: String,
+        bundleId: String?,
+        preference: LinkPreference,
+        extraEndpoints: List<TransportEndpoint>,
+        transferId: String,
+        onProgress: (Long, Long) -> Unit,
+    ): SingleOutcome {
+        val sha256 = LinkTransferSender.sha256(source)
+        val offer = OfferMessage(
+            transferId = transferId,
+            name = name,
+            size = source.size,
+            sha256 = sha256,
+            kind = kind,
+            bundleId = bundleId,
+        )
+        val excluded = HashSet<String>()
+        var lastError: Exception? = null
+        while (true) {
+            val chosen = try {
+                openChosen(peer, source.size, preference, extraEndpoints, excluded)
+            } catch (error: LinkOperationException) {
+                throw lastError ?: error
+            }
+            try {
+                val started = nanoClock()
+                chosen.session.send(offer)
+                val response = awaitTransferResponse(chosen.session)
+                val accept = response as? AcceptMessage
+                    ?: throw LinkProtocolException("Expected accept for $transferId")
+                if (accept.transferId != transferId) {
+                    throw LinkProtocolException("accept transferId mismatch")
+                }
+                if (accept.offset < 0 || accept.offset > offer.size) {
+                    throw LinkProtocolException("accept offset ${accept.offset} is outside offered size ${offer.size}")
+                }
+                onProgress(accept.offset, offer.size)
+                LinkTransferSender.sendChunks(offer, source, accept.offset) { offset, data ->
+                    chosen.session.sendBinary(transferId, offset, data)
+                    onProgress(offset + data.size, offer.size)
+                }
+                chosen.session.send(CompleteMessage(transferId, sha256))
+                val done = awaitDone(chosen.session, transferId)
+                val elapsed = max(1L, (nanoClock() - started) / 1_000_000L)
+                recordThroughput(chosen.endpoint, source.size, elapsed)
+                return SingleOutcome(
+                    transport = chosen.endpoint.kind,
+                    endpoint = chosen.endpoint,
+                    reason = chosen.reason,
+                    path = done.path,
+                    elapsedMs = elapsed,
+                )
+            } catch (error: TransferRejectedException) {
+                throw error
+            } catch (error: Exception) {
+                recordFailure(chosen.endpoint)
+                excluded.add(endpointKey(chosen.endpoint))
+                lastError = error
+            } finally {
+                try {
+                    chosen.session.close()
+                } catch (_: Exception) {
+                    // ignore
+                }
+            }
+        }
+    }
+
+    private fun awaitTransferResponse(session: LinkSession): LinkMessage {
+        session.setReadTimeout(OPERATION_TIMEOUT_MS)
+        try {
+            while (true) {
+                val frame = session.read() ?: throw IOException("Connection closed while waiting for transfer response")
+                when (frame) {
+                    is LinkFrame.Binary -> throw LinkProtocolException("Unexpected binary frame before accept")
+                    is LinkFrame.Json -> when (val message = frame.message) {
+                        is AcceptMessage -> return message
+                        is RejectMessage -> throw TransferRejectedException("Transfer rejected: ${message.reason}")
+                        is CancelMessage -> throw TransferRejectedException("Transfer cancelled: ${message.reason}")
+                        is ErrorMessage -> throw TransferRejectedException("${message.code}: ${message.message}")
+                        is PingMessage -> session.send(PongMessage(message.nonce, clock()))
+                        is PongMessage -> Unit
+                        else -> Unit
+                    }
+                }
+            }
+            throw IllegalStateException("unreachable")
+        } finally {
+            session.setReadTimeout(0)
+        }
+    }
+
+    private fun awaitDone(session: LinkSession, transferId: String): DoneMessage {
+        session.setReadTimeout(OPERATION_TIMEOUT_MS)
+        try {
+            while (true) {
+                val frame = session.read() ?: throw IOException("Connection closed before transfer completed")
+                when (frame) {
+                    is LinkFrame.Binary -> throw LinkProtocolException("Unexpected binary frame after complete")
+                    is LinkFrame.Json -> when (val message = frame.message) {
+                        is DoneMessage -> {
+                            if (message.transferId == transferId) return message
+                        }
+                        is CancelMessage -> if (message.transferId == transferId) {
+                            throw TransferRejectedException("Receiver cancelled transfer: ${message.reason}")
+                        }
+                        is ErrorMessage -> throw TransferRejectedException("${message.code}: ${message.message}")
+                        is PingMessage -> session.send(PongMessage(message.nonce, clock()))
+                        is PongMessage -> Unit
+                        else -> Unit
+                    }
+                }
+            }
+            throw IllegalStateException("unreachable")
+        } finally {
+            session.setReadTimeout(0)
+        }
+    }
+
+    fun measurePeer(
+        peer: PairedPeer,
+        extraEndpoints: List<TransportEndpoint> = emptyList(),
+    ): List<CandidateMeasurement> {
+        val results = ArrayList<CandidateMeasurement>()
+        val open = ArrayList<ProbedSession>()
+        for (endpoint in endpointsFor(peer, LinkPreference.AUTO, extraEndpoints)) {
+            try {
+                val probed = probeEndpoint(peer, endpoint)
+                open.add(probed)
+                results.add(
+                    CandidateMeasurement(
+                        endpoint = endpoint,
+                        available = true,
+                        latencyMs = probed.latencyMs,
+                        failures = recentFailures(endpoint),
+                        error = null,
+                    ),
+                )
+            } catch (error: Exception) {
+                recordFailure(endpoint)
+                results.add(
+                    CandidateMeasurement(
+                        endpoint = endpoint,
+                        available = false,
+                        latencyMs = null,
+                        failures = recentFailures(endpoint),
+                        error = error.message ?: error.javaClass.simpleName,
+                    ),
+                )
+            }
+        }
+        open.forEach { it.session.close() }
+        return results
+    }
+
+    companion object {
+        private const val FAILURE_WINDOW_MS = 5 * 60 * 1000L
+        private const val PROBE_TIMEOUT_MS = 4_000
+        private const val OPERATION_TIMEOUT_MS = 60_000
+    }
+}

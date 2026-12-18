@@ -1,0 +1,158 @@
+package org.clopsie.app.recording
+
+import android.content.Context
+import android.net.Uri
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.clopsie.app.core.Json
+import org.clopsie.app.core.arr
+import org.clopsie.app.core.buildJson
+import org.clopsie.app.core.jsonArr
+import org.clopsie.app.core.jsonLong
+import org.clopsie.app.core.jsonString
+import org.clopsie.app.core.obj
+import org.clopsie.app.core.optBoolean
+import org.clopsie.app.core.optLong
+import org.clopsie.app.core.optString
+import org.clopsie.app.core.requireLong
+import org.clopsie.app.core.requireString
+import org.clopsie.app.core.strings
+import org.clopsie.app.link.PayloadSource
+import java.io.File
+import java.io.IOException
+
+class RecordingStore(context: Context) {
+    private val appContext = context.applicationContext
+    private val indexFile = File(appContext.filesDir, "recordings/library.json")
+    private val _recordings = MutableStateFlow(readIndex())
+    val recordings: StateFlow<List<RecordingEntry>> = _recordings.asStateFlow()
+
+    @Synchronized
+    fun add(entry: RecordingEntry) {
+        val next = (_recordings.value.filterNot { it.id == entry.id } + entry)
+            .sortedByDescending { it.createdAtMs }
+        _recordings.value = next
+        persist(next)
+    }
+
+    @Synchronized
+    fun delete(entry: RecordingEntry) {
+        try {
+            val path = entry.filePath
+            if (!path.isNullOrBlank()) {
+                File(path).delete()
+            } else if (entry.mediaUri.startsWith("content://")) {
+                appContext.contentResolver.delete(Uri.parse(entry.mediaUri), null, null)
+            }
+        } catch (_: Exception) {
+            // The library entry still gets removed even if provider deletion fails.
+        }
+        try {
+            File(entry.sidecarDir).deleteRecursively()
+        } catch (_: Exception) {
+            // ignore
+        }
+        val next = _recordings.value.filterNot { it.id == entry.id }
+        _recordings.value = next
+        persist(next)
+    }
+
+    fun latest(): RecordingEntry? = _recordings.value.firstOrNull()
+
+    fun findById(id: String): RecordingEntry? = _recordings.value.firstOrNull { it.id == id }
+
+    fun sidecarFile(entry: RecordingEntry, name: String): File = File(entry.sidecarDir, name)
+
+    fun readArec(entry: RecordingEntry): String? = try {
+        val file = sidecarFile(entry, "recording.arec")
+        if (file.isFile) file.readText() else null
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun persist(entries: List<RecordingEntry>) {
+        try {
+            indexFile.parentFile?.mkdirs()
+            val array = jsonArr(entries.map { entry ->
+                buildJson {
+                    put("id", entry.id)
+                    put("display_name", entry.displayName)
+                    put("created_at_ms", jsonLong(entry.createdAtMs))
+                    put("duration_ms", jsonLong(entry.durationMs))
+                    put("size_bytes", jsonLong(entry.sizeBytes))
+                    put("width", entry.width)
+                    put("height", entry.height)
+                    put("profile", entry.profile)
+                    put("has_audio", entry.hasAudio)
+                    put("media_uri", entry.mediaUri)
+                    entry.filePath?.let { put("file_path", it) }
+                    put("sidecar_dir", entry.sidecarDir)
+                    put("sha256", entry.sha256)
+                    put("warnings", jsonArr(entry.warnings.map { jsonString(it) }))
+                }
+            })
+            indexFile.writeText(Json.stringify(array, pretty = true))
+        } catch (_: Exception) {
+            // Keep the in-memory library usable.
+        }
+    }
+
+    private fun readIndex(): List<RecordingEntry> = try {
+        if (!indexFile.isFile) {
+            emptyList()
+        } else {
+            Json.parse(indexFile.readText()).arr("recordings").items.map { item ->
+                val obj = item.obj("recording")
+                RecordingEntry(
+                    id = obj.requireString("id"),
+                    displayName = obj.requireString("display_name"),
+                    createdAtMs = obj.requireLong("created_at_ms"),
+                    durationMs = obj.requireLong("duration_ms"),
+                    sizeBytes = obj.requireLong("size_bytes"),
+                    width = (obj.optLong("width") ?: 0L).toInt(),
+                    height = (obj.optLong("height") ?: 0L).toInt(),
+                    profile = obj.optString("profile") ?: RecordingProfile.BALANCED.id,
+                    hasAudio = obj.optBoolean("has_audio") ?: false,
+                    mediaUri = obj.requireString("media_uri"),
+                    filePath = obj.optString("file_path"),
+                    sidecarDir = obj.requireString("sidecar_dir"),
+                    sha256 = obj.optString("sha256").orEmpty(),
+                    warnings = obj.fields["warnings"]?.let { value ->
+                        (value as? org.clopsie.app.core.JsonValue.Arr)?.strings("warnings") ?: emptyList()
+                    } ?: emptyList(),
+                )
+            }.sortedByDescending { it.createdAtMs }
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    companion object {
+        @Volatile
+        private var instance: RecordingStore? = null
+
+        fun get(context: Context): RecordingStore =
+            instance ?: synchronized(this) {
+                instance ?: RecordingStore(context.applicationContext).also { instance = it }
+            }
+    }
+}
+
+/**
+ * Random-access payload for a recording's video: MediaStore content URI on
+ * Android 10+, app-owned file on older releases.
+ */
+fun recordingVideoPayload(context: Context, entry: RecordingEntry): PayloadSource {
+    val path = entry.filePath
+    if (!path.isNullOrBlank()) {
+        val file = File(path)
+        if (!file.isFile) throw IOException("Recording video file is missing.")
+        return PayloadSource(file.length()) { file.inputStream() }
+    }
+    val uri = Uri.parse(entry.mediaUri)
+    val resolver = context.applicationContext.contentResolver
+    return PayloadSource(entry.sizeBytes) {
+        resolver.openInputStream(uri) ?: throw IOException("Recording video is no longer available in MediaStore.")
+    }
+}
