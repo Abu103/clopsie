@@ -16,7 +16,9 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@clipy/capture": "workspace:*"
+    "@clipy/capture": "workspace:*",
+    "@clopsie/ai-catalog": "workspace:*",
+    "@clopsie/link-core": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
