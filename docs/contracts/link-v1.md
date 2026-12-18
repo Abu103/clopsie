@@ -102,4 +102,6 @@ clopsie link pull [--latest|--all] [--transport auto|adb|lan]
 clopsie link text <message> --to <device>
 ```
 
+**Known v1 limitation:** protocol version 1 has sender-initiated `offer` messages only; there is no `pull.request` or directory-list verb. `clopsie link pull` therefore connects to a paired peer and collects text/offers that the peer initiates during the wait window. True PC-initiated pull (asking Android for "latest recording" on demand) requires a future control message and matching Android and CLI support; v1 implementations must not invent an unknown message type. Android-to-PC transfer works today by pushing from Android to a listening PC (`clopsie link listen`) or by having Android send a file/bundle/text to a paired peer.
+
 Android exposes the same capabilities in its Link tab and an optional foreground "available nearby" service with a persistent notification. Background reachability is best-effort and must be shown honestly in the UI.
