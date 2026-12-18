@@ -370,4 +370,93 @@ describe("parseArgs link commands", () => {
     expect(() => parseArgs(["link", "status", "--json", "--port", "1"])).toThrow("unknown option");
     expect(() => parseArgs(["link", "devices", "--manual"])).toThrow("needs a value");
   });
+
+  it("parses discovery diagnostics, QR, SAS, manual, and Tailscale pairing flags", () => {
+    expect(
+      parseArgs([
+        "link",
+        "devices",
+        "--explain",
+        "--no-broadcast",
+        "--no-sweep",
+        "--no-tailscale",
+        "--cidr",
+        "192.168.1.0/24",
+      ]),
+    ).toEqual({
+      kind: "link",
+      action: "devices",
+      json: false,
+      transport: "auto",
+      manual: [],
+      includeMdns: true,
+      includeAdb: true,
+      includeBroadcast: false,
+      includeSweep: false,
+      includeTailscale: false,
+      explain: true,
+      cidr: "192.168.1.0/24",
+    });
+
+    expect(parseArgs(["link", "pair", "--qr", "--sas"])).toEqual({
+      kind: "link",
+      action: "pair",
+      mode: "host",
+      port: 47923,
+      transport: "auto",
+      qr: true,
+      sas: true,
+    });
+
+    expect(
+      parseArgs([
+        "link",
+        "pair",
+        "--manual",
+        "192.168.1.9:47924",
+        "--code",
+        "123456",
+        "--transport",
+        "lan",
+        "--sas",
+      ]),
+    ).toMatchObject({
+      kind: "link",
+      action: "pair",
+      mode: "client",
+      host: "192.168.1.9",
+      port: 47924,
+      manual: "192.168.1.9:47924",
+      code: "123456",
+      transport: "lan",
+      sas: true,
+    });
+
+    expect(
+      parseArgs(["link", "pair", "--tailscale", "pixel.tailnet.ts.net", "--code", "123456"]),
+    ).toEqual({
+      kind: "link",
+      action: "pair",
+      mode: "client",
+      port: 47923,
+      transport: "auto",
+      tailscale: "pixel.tailnet.ts.net",
+      code: "123456",
+    });
+
+    const qr = "clopsie://pair/v1?host=192.168.1.5&port=47923&fp=" + fingerprint + "&secret=" + "a".repeat(32);
+    expect(parseArgs(["link", "pair", "--qr", qr])).toEqual({
+      kind: "link",
+      action: "pair",
+      mode: "client",
+      port: 47923,
+      transport: "auto",
+      qr,
+    });
+    expect(parseArgs(["link", "pair", "--qr=" + qr])).toMatchObject({ mode: "client", qr });
+    expect(() => parseArgs(["link", "pair", "--manual", "bad host", "--code", "123456"])).toThrow("--manual");
+    expect(() => parseArgs(["link", "pair", "--manual", "192.168.1.9:47924", "--tailscale", "x", "--code", "123456"])).toThrow(
+      "cannot be used together",
+    );
+  });
 });

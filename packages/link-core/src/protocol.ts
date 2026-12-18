@@ -6,6 +6,7 @@
 export const LINK_PROTOCOL_VERSION = 1 as const;
 export const LINK_DEFAULT_PORT = 47923;
 export const LINK_MDNS_SERVICE = "_clopsie-link._tcp";
+export const LINK_UDP_BEACON_PORT = 47923;
 export const LINK_MAX_CONTROL_FRAME = 1024 * 1024;
 export const LINK_MAX_BINARY_FRAME = 1024 * 1024;
 export const LINK_DEFAULT_CHUNK_SIZE = 256 * 1024;
@@ -53,11 +54,45 @@ export interface PairRequestMessage {
   fingerprint: string;
 }
 
+export type PairingPasswordKind = "code" | "secret";
+
+/**
+ * SPAKE2 (RFC 9382) client-to-host first message. The pairing code or QR
+ * secret never appears on the wire; only the blinded public value pA does.
+ */
+export interface PairSpake2Message {
+  type: "pair.spake2";
+  device: LinkDevice;
+  fingerprint: string;
+  /** Uncompressed SEC1 P-256 point, 130 lowercase hex characters. */
+  message: string;
+  /** Which local secret the client used to derive w; default "code". */
+  passwordKind?: PairingPasswordKind;
+}
+
+/** SPAKE2 host-to-client response carrying pB. */
+export interface PairSpake2ReplyMessage {
+  type: "pair.spake2.reply";
+  device: LinkDevice;
+  fingerprint: string;
+  /** Uncompressed SEC1 P-256 point, 130 lowercase hex characters. */
+  message: string;
+}
+
+/** SPAKE2 client key confirmation MAC cA. */
+export interface PairConfirmMessage {
+  type: "pair.confirm";
+  /** HMAC-SHA256 confirmation MAC, 64 lowercase hex characters. */
+  mac: string;
+}
+
 export interface PairAcceptMessage {
   type: "pair.accept";
   device: LinkDevice;
   fingerprint: string;
   reason?: string;
+  /** SPAKE2 host key confirmation MAC cB (required for SPAKE2 pairing). */
+  mac?: string;
 }
 
 export interface PairRejectMessage {
@@ -126,6 +161,9 @@ export type LinkControlMessage =
   | PingMessage
   | PongMessage
   | PairRequestMessage
+  | PairSpake2Message
+  | PairSpake2ReplyMessage
+  | PairConfirmMessage
   | PairAcceptMessage
   | PairRejectMessage
   | TextMessage

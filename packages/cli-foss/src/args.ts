@@ -1,4 +1,4 @@
-import { LINK_DEFAULT_PORT, isValidFingerprint, type TransportPreference } from "@clopsie/link-core";
+import { LINK_DEFAULT_PORT, isValidFingerprint, parseManualEndpoint, type TransportPreference } from "@clopsie/link-core";
 import { parseHeaderArgument } from "./ai/config.js";
 import { analysisFormatForPath, ANALYSIS_FORMAT_ERROR } from "./ai/input.js";
 
@@ -49,6 +49,11 @@ export type LinkCommand =
       manual: string[];
       includeMdns: boolean;
       includeAdb: boolean;
+      includeBroadcast?: boolean;
+      includeSweep?: boolean;
+      includeTailscale?: boolean;
+      explain?: boolean;
+      cidr?: string;
       timeoutMs?: number;
     }
   | {
@@ -61,6 +66,8 @@ export type LinkCommand =
       codeLength?: number;
       ttlMs?: number;
       timeoutMs?: number;
+      qr?: boolean;
+      sas?: boolean;
     }
   | {
       kind: "link";
@@ -71,9 +78,13 @@ export type LinkCommand =
       stateDir?: string;
       host?: string;
       serial?: string;
-      code: string;
+      manual?: string;
+      tailscale?: string;
+      qr?: string;
+      code?: string;
       fingerprint?: string;
       timeoutMs?: number;
+      sas?: boolean;
     }
   | {
       kind: "link";
@@ -343,8 +354,29 @@ function optionalTimeout(scanned: ScannedLinkArgs): number | undefined {
 }
 
 function parsePairArgs(rest: string[]): Command {
+  const normalized: string[] = [];
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i];
+    if (arg === "--qr") {
+      const next = rest[i + 1];
+      if (
+        next !== undefined &&
+        !next.startsWith("-") &&
+        (next.includes("://") || next.startsWith("{") || next.startsWith("clopsie"))
+      ) {
+        normalized.push("--qr-payload", next);
+        i += 1;
+      } else {
+        normalized.push("--qr");
+      }
+    } else if (arg.startsWith("--qr=")) {
+      normalized.push("--qr-payload", arg.slice("--qr=".length));
+    } else {
+      normalized.push(arg);
+    }
+  }
   const scanned = scanLinkArgs(
-    rest,
+    normalized,
     [
       "--port",
       "--state-dir",
@@ -354,10 +386,13 @@ function parsePairArgs(rest: string[]): Command {
       "--timeout-ms",
       "--host",
       "--serial",
+      "--manual",
+      "--tailscale",
+      "--qr-payload",
       "--code",
       "--fingerprint",
     ],
-    [],
+    ["--qr", "--sas"],
   );
   requireNoPositionals(scanned, "pair");
   const portRaw = lastValue(scanned, "--port");
@@ -369,36 +404,76 @@ function parsePairArgs(rest: string[]): Command {
   const ttlRaw = lastValue(scanned, "--ttl-ms");
   const host = lastValue(scanned, "--host");
   const serial = lastValue(scanned, "--serial");
+  const manual = lastValue(scanned, "--manual");
+  const tailscale = lastValue(scanned, "--tailscale");
+  const qrPayload = lastValue(scanned, "--qr-payload");
+  const qrFlag = scanned.flags.has("--qr");
+  const sas = scanned.flags.has("--sas");
   const code = lastValue(scanned, "--code");
   const fingerprint = lastValue(scanned, "--fingerprint");
-  const clientMode = host !== undefined || serial !== undefined || code !== undefined || fingerprint !== undefined;
+  const clientMode =
+    host !== undefined ||
+    serial !== undefined ||
+    manual !== undefined ||
+    tailscale !== undefined ||
+    qrPayload !== undefined ||
+    code !== undefined ||
+    fingerprint !== undefined;
 
   if (clientMode) {
     if (codeLengthRaw !== undefined || ttlRaw !== undefined) {
       throw new Error("--code-length and --ttl-ms are only valid in host pairing mode");
     }
-    if (host !== undefined && serial !== undefined) {
-      throw new Error("--host and --serial cannot be used together");
+    const endpointSources = [
+      host !== undefined ? "--host" : undefined,
+      serial !== undefined ? "--serial" : undefined,
+      manual !== undefined ? "--manual" : undefined,
+      tailscale !== undefined ? "--tailscale" : undefined,
+      qrPayload !== undefined ? "--qr" : undefined,
+    ].filter((entry): entry is string => entry !== undefined);
+    if (endpointSources.length > 1) {
+      if (host !== undefined && serial !== undefined) {
+        throw new Error("--host and --serial cannot be used together");
+      }
+      throw new Error(`${endpointSources[0]} and ${endpointSources[1]} cannot be used together`);
     }
-    if (code === undefined) throw new Error("clopsie link pair client mode needs --code <code>");
-    if (host === undefined && serial === undefined) {
-      throw new Error("clopsie link pair client mode needs --host <host> or --serial <adb-serial>");
+    if (code === undefined && qrPayload === undefined) {
+      throw new Error("clopsie link pair client mode needs --code <code> or --qr <payload>");
+    }
+    if (host === undefined && serial === undefined && manual === undefined && tailscale === undefined && qrPayload === undefined) {
+      throw new Error("clopsie link pair client mode needs --host <host>, --serial <adb-serial>, --manual <host:port>, --tailscale <name>, or --qr <payload>");
     }
     if (fingerprint !== undefined && !isValidFingerprint(fingerprint)) {
       throw new Error("--fingerprint must be a 64-character hex SHA-256 fingerprint");
+    }
+    let resolvedHost = host;
+    let resolvedPort = port;
+    if (manual !== undefined) {
+      let parsed: { host: string; port: number };
+      try {
+        parsed = parseManualEndpoint(manual, port);
+      } catch (error) {
+        throw new Error(`--manual must be host:port: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      resolvedHost = parsed.host;
+      resolvedPort = parsed.port;
     }
     return {
       kind: "link",
       action: "pair",
       mode: "client",
-      port,
+      port: resolvedPort,
       transport,
       ...(stateDir === undefined ? {} : { stateDir }),
-      ...(host === undefined ? {} : { host }),
+      ...(resolvedHost === undefined ? {} : { host: resolvedHost }),
       ...(serial === undefined ? {} : { serial }),
-      code,
+      ...(manual === undefined ? {} : { manual }),
+      ...(tailscale === undefined ? {} : { tailscale }),
+      ...(qrPayload === undefined ? {} : { qr: qrPayload }),
+      ...(code === undefined ? {} : { code }),
       ...(fingerprint === undefined ? {} : { fingerprint }),
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      ...(sas ? { sas: true } : {}),
     };
   }
 
@@ -417,6 +492,8 @@ function parsePairArgs(rest: string[]): Command {
     ...(codeLength === undefined ? {} : { codeLength }),
     ...(ttlMs === undefined ? {} : { ttlMs }),
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    ...(qrFlag ? { qr: true } : {}),
+    ...(sas ? { sas: true } : {}),
   };
 }
 
@@ -442,21 +519,30 @@ function parseLinkArgs(args: string[]): Command {
   if (action === "devices") {
     const scanned = scanLinkArgs(
       rest,
-      ["--state-dir", "--transport", "--manual", "--timeout-ms"],
-      ["--json", "--no-mdns", "--no-adb"],
+      ["--state-dir", "--transport", "--manual", "--timeout-ms", "--cidr", "--tailscale"],
+      ["--json", "--no-mdns", "--no-adb", "--no-broadcast", "--no-sweep", "--no-tailscale", "--explain"],
     );
     requireNoPositionals(scanned, "devices");
     const stateDir = lastValue(scanned, "--state-dir");
     const timeoutMs = optionalTimeout(scanned);
+    const cidr = lastValue(scanned, "--cidr");
+    const manual = allValues(scanned, "--manual");
+    const tailscale = lastValue(scanned, "--tailscale");
+    if (tailscale !== undefined) manual.push(tailscale);
     return {
       kind: "link",
       action: "devices",
       json: scanned.flags.has("--json"),
       transport: transportFrom(scanned),
       ...(stateDir === undefined ? {} : { stateDir }),
-      manual: allValues(scanned, "--manual"),
+      manual,
       includeMdns: !scanned.flags.has("--no-mdns"),
       includeAdb: !scanned.flags.has("--no-adb"),
+      ...(scanned.flags.has("--no-broadcast") ? { includeBroadcast: false } : {}),
+      ...(scanned.flags.has("--no-sweep") ? { includeSweep: false } : {}),
+      ...(scanned.flags.has("--no-tailscale") ? { includeTailscale: false } : {}),
+      ...(scanned.flags.has("--explain") ? { explain: true } : {}),
+      ...(cidr === undefined ? {} : { cidr }),
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
     };
   }

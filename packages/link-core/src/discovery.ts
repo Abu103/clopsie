@@ -4,6 +4,17 @@ import { LinkError } from "./errors.js";
 import { isValidFingerprint, normalizeFingerprint } from "./fingerprint.js";
 import { LINK_DEFAULT_PORT } from "./protocol.js";
 
+export type DiscoverySource = "mdns" | "broadcast" | "subnet-sweep" | "adb" | "tailscale" | "manual";
+
+export interface LocalInterfaceInfo {
+  name: string;
+  address: string;
+  netmask?: string;
+  family?: string;
+  internal?: boolean;
+  mac?: string;
+}
+
 export interface DiscoveredPeer {
   transport: "adb" | "lan";
   id?: string;
@@ -15,6 +26,20 @@ export interface DiscoveredPeer {
   serial?: string;
   manual?: boolean;
   lastSeenAt: number;
+  /** Primary discovery source label. */
+  source?: DiscoverySource;
+  /** All discovery sources that reported this endpoint (after ladder merge). */
+  sources?: DiscoverySource[];
+  /** Measured connection/TLS probe latency when available. */
+  latencyMs?: number;
+  /** Recent transport failures used for ordering candidates. */
+  recentFailures?: number;
+  /** True only after TLS certificate pinning + hello/pairing confirmed identity. */
+  identityVerified?: boolean;
+  /** Discovery records are untrusted hints until pinned pairing/hello succeeds. */
+  hint?: boolean;
+  /** Tailscale MagicDNS name when discovered through Tailscale. */
+  tailscaleName?: string;
 }
 
 export interface ManualPeerInput {

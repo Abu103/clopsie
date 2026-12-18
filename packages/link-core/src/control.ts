@@ -87,6 +87,20 @@ function requireSha256(obj: Record<string, unknown>, key: string): string {
   return value;
 }
 
+function requireHex(obj: Record<string, unknown>, key: string, chars: number): string {
+  const value = obj[key];
+  if (typeof value !== "string" || !new RegExp(`^[0-9a-fA-F]{${chars}}$`).test(value)) {
+    fail(`${key} must be ${chars} hex characters`);
+  }
+  return (value as string).toLowerCase();
+}
+
+function requireSpake2Point(obj: Record<string, unknown>, key: string): string {
+  const value = requireHex(obj, key, 130);
+  if (!value.startsWith("04")) fail(`${key} must be an uncompressed SEC1 P-256 point (0x04 prefix)`);
+  return value;
+}
+
 export function validateLinkDevice(value: unknown): LinkDevice {
   const obj = requireRecord(value, "device");
   const id = requireString(obj, "id", { maxChars: 128 });
@@ -142,16 +156,51 @@ export function validateControlMessage(value: unknown): LinkControlMessage {
       const fingerprint = requireFingerprint(obj, "fingerprint");
       return { type: "pair.request", code, device, fingerprint };
     }
+    case "pair.spake2": {
+      const device = validateLinkDevice(obj.device);
+      const fingerprint = requireFingerprint(obj, "fingerprint");
+      const message = requireSpake2Point(obj, "message");
+      const passwordKind = obj.passwordKind;
+      if (passwordKind !== undefined && passwordKind !== "code" && passwordKind !== "secret") {
+        fail("passwordKind must be code or secret");
+      }
+      return {
+        type: "pair.spake2",
+        device,
+        fingerprint,
+        message,
+        ...(passwordKind !== undefined ? { passwordKind } : {}),
+      };
+    }
+    case "pair.spake2.reply": {
+      const device = validateLinkDevice(obj.device);
+      const fingerprint = requireFingerprint(obj, "fingerprint");
+      const message = requireSpake2Point(obj, "message");
+      return { type: "pair.spake2.reply", device, fingerprint, message };
+    }
+    case "pair.confirm": {
+      const mac = requireHex(obj, "mac", 64);
+      return { type: "pair.confirm", mac };
+    }
     case "pair.accept":
     case "pair.reject": {
       const device = validateLinkDevice(obj.device);
       const fingerprint = requireFingerprint(obj, "fingerprint");
       const reason = optionalString(obj, "reason", MAX_REASON_CHARS);
-      const message: LinkControlMessage =
-        type === "pair.accept"
-          ? { type: "pair.accept", device, fingerprint, ...(reason !== undefined ? { reason } : {}) }
-          : { type: "pair.reject", device, fingerprint, ...(reason !== undefined ? { reason } : {}) };
-      return message;
+      if (type === "pair.accept") {
+        const macValue = obj.mac;
+        if (macValue !== undefined && (typeof macValue !== "string" || !/^[0-9a-fA-F]{64}$/.test(macValue))) {
+          fail("mac must be 64 hex characters");
+        }
+        return {
+          type: "pair.accept",
+          device,
+          fingerprint,
+          ...(reason !== undefined ? { reason } : {}),
+          ...(macValue !== undefined ? { mac: (macValue as string).toLowerCase() } : {}),
+        };
+      }
+      return { type: "pair.reject", device, fingerprint, ...(reason !== undefined ? { reason } : {}) };
     }
     case "text": {
       const id = requireUuid(obj, "id");

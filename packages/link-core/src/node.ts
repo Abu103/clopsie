@@ -8,27 +8,68 @@ import { basename, join, resolve } from "node:path";
 import type { TLSSocket } from "node:tls";
 import { AdbTunnelManager, NodeAdbRunner, probeAdb, type AdbRunner, type AdbTunnel } from "./adb.js";
 import { withTimeout } from "./async.js";
+import {
+  BroadcastBeaconDiscovery,
+  type BroadcastTransport,
+} from "./beacon.js";
 import { loadOrCreateIdentity, type DeviceIdentity } from "./cert.js";
 import { isUuidString } from "./control.js";
-import { manualPeersFromSpecs, type DiscoveredPeer, type ManualPeerInput } from "./discovery.js";
+import {
+  diagnoseDiscovery,
+  inspectWindowsFirewall,
+  type DiagnosticCommandRunner,
+  type WindowsFirewallInspection,
+} from "./diagnostics.js";
+import {
+  manualPeersFromSpecs,
+  parseManualEndpoint,
+  type DiscoveredPeer,
+  type DiscoverySource,
+  type LocalInterfaceInfo,
+  type ManualPeerInput,
+} from "./discovery.js";
 import { ConnectionError, LinkError, PairingError } from "./errors.js";
 import type { LinkFrame } from "./frames.js";
 import { fingerprintMatches, normalizeFingerprint } from "./fingerprint.js";
 import { measureThroughputMbps, StickyTransportSelector, TransportHealthTracker } from "./health.js";
+import {
+  mergeAndOrderPeers,
+  type DiscoveryDiagnostic,
+  type DiscoveryReport,
+  type DiscoverySourceResult,
+} from "./ladder.js";
 import type { MdnsDiscoveryService } from "./mdns.js";
+import { listLocalInterfaces } from "./network.js";
 import { resolvePathWithin, validateBundleMemberName } from "./paths.js";
-import { FilePairedPeerStore, PairingManager, type PairedPeerRecord, type PairingCode } from "./pairing.js";
+import {
+  FilePairedPeerStore,
+  PairingManager,
+  type PairedPeerEndpoint,
+  type PairedPeerRecord,
+  type PairingCode,
+} from "./pairing.js";
 import {
   LINK_DEFAULT_PORT,
   type LinkDevice,
   type OfferMessage,
+  type PairConfirmMessage,
   type PairRequestMessage,
+  type PairSpake2Message,
+  type PairSpake2ReplyMessage,
+  type PairingPasswordKind,
   type TextMessage,
   type TransportCandidate,
   type TransportKind,
   type TransportPreference,
   type TransportSelection,
 } from "./protocol.js";
+import {
+  createPairingSecret,
+  encodePairingQr,
+  parsePairingQr,
+  type PairingQrPayload,
+} from "./qr.js";
+import { Spake2Session } from "./spake2.js";
 import {
   exchangeHello,
   FrameStream,
@@ -39,6 +80,16 @@ import {
   type CompletedTransferEvent,
   type SendTransferResult,
 } from "./sync.js";
+import {
+  SubnetSweepDiscovery,
+  type SubnetSweepOptions,
+} from "./sweep.js";
+import {
+  NodeTailscaleRunner,
+  TailscaleDiscovery,
+  resolveTailscaleName,
+  type TailscaleRunner,
+} from "./tailscale.js";
 import { connectTlsPinned, createLinkTlsServer, peerFingerprintOfSocket } from "./tls.js";
 
 export const LINK_RECORDING_BUNDLE_FILES = [
@@ -59,12 +110,19 @@ export type PeerTarget =
       fingerprint?: string;
     };
 
+export interface LinkPairingSasEvent {
+  sas: string;
+  peerId?: string;
+  fingerprint?: string;
+}
+
 export interface LinkNodeCallbacks {
   onText?: (event: LinkTextEvent) => void;
   onTransfer?: (event: LinkTransferEvent) => void;
   onCancel?: (event: LinkCancelEvent) => void;
   onError?: (error: Error, context?: { peerId?: string; transport?: TransportKind }) => void;
   onPaired?: (peer: PairedPeerRecord) => void;
+  onPairingSas?: (event: LinkPairingSasEvent) => void;
 }
 
 export interface LinkTextEvent {
@@ -86,6 +144,23 @@ export interface LinkCancelEvent extends CancelEvent {
   direction: "incoming" | "outgoing";
 }
 
+export interface LinkDiscoveryDiagnosticsOptions {
+  platform?: NodeJS.Platform;
+  interfaces?: () => LocalInterfaceInfo[];
+  firewall?: WindowsFirewallInspection | null;
+  firewallCheck?: () => Promise<WindowsFirewallInspection | null> | WindowsFirewallInspection | null;
+  firewallRunner?: DiagnosticCommandRunner;
+}
+
+export interface LinkDiscoveryOptions {
+  broadcast?: BroadcastBeaconDiscovery | false;
+  sweep?: SubnetSweepDiscovery | false;
+  tailscale?: TailscaleDiscovery | false;
+  diagnostics?: LinkDiscoveryDiagnosticsOptions;
+  /** Optional custom Tailscale runner used to resolve `--tailscale` names. */
+  tailscaleRunner?: TailscaleRunner;
+}
+
 export interface LinkNodeOptions {
   device: LinkDevice;
   stateDir?: string;
@@ -96,6 +171,8 @@ export interface LinkNodeOptions {
   pairingManager?: PairingManager;
   mdns?: MdnsDiscoveryService;
   adb?: { runner?: AdbRunner; devicePort?: number; enabled?: boolean };
+  discovery?: LinkDiscoveryOptions;
+  tailscale?: { runner?: TailscaleRunner };
   autoAccept?: boolean | ((offer: OfferMessage, remoteDevice?: LinkDevice) => boolean | Promise<boolean>);
   maxTransferBytes?: number;
   ledger?: TransferLedger;
@@ -109,6 +186,7 @@ export interface LinkNodeOptions {
   onCancel?: (event: LinkCancelEvent) => void;
   onError?: (error: Error, context?: { peerId?: string; transport?: TransportKind }) => void;
   onPaired?: (peer: PairedPeerRecord) => void;
+  onPairingSas?: (event: LinkPairingSasEvent) => void;
 }
 
 export interface LinkNodeResolvedOptions extends LinkNodeOptions {
@@ -133,13 +211,27 @@ export interface LinkListenHandle {
 }
 
 export interface PairWithPeerOptions {
-  code: string;
+  code?: string;
+  /** High-entropy secret from a QR payload (alternative to numeric code). */
+  secret?: string;
+  /** Pairing QR URI/JSON emitted by the host; supplies host, port, fingerprint, and secret. */
+  qr?: string | PairingQrPayload;
+  /** Manual host:port fallback. */
+  manual?: string;
+  /** Tailscale MagicDNS name resolved via `tailscale status --json`. */
+  tailscale?: string;
   host?: string;
   port?: number;
   serial?: string;
   devicePort?: number;
   fingerprint?: string;
   timeoutMs?: number;
+  /** Transport preference for the pairing endpoint (auto|adb|lan). */
+  transport?: TransportPreference;
+  /** Optional expected numeric SAS; mismatch aborts before persisting. */
+  expectedSas?: string;
+  /** Receives the derived numeric SAS for out-of-band comparison. */
+  onSas?: (sas: string) => void;
 }
 
 export interface DiscoverOptions {
@@ -147,7 +239,17 @@ export interface DiscoverOptions {
   manual?: (string | ManualPeerInput)[];
   includeMdns?: boolean;
   includeAdb?: boolean;
+  includeBroadcast?: boolean;
+  includeSweep?: boolean;
+  includeTailscale?: boolean;
+  /** When true, discover() also computes --explain diagnostics. */
+  explain?: boolean;
 }
+
+export type LinkPairingInvite = PairingCode & {
+  fingerprint: string;
+  qr?: string;
+};
 
 export interface SendOptions {
   preference?: TransportPreference;
@@ -203,6 +305,12 @@ export interface LinkStatus {
   activeServerSessions: number;
   adbAvailable: boolean | null;
   adbError: string | null;
+  discoverySources?: DiscoverySourceResult[];
+  lastDiscovery?: {
+    at: number;
+    peerCount: number;
+    sources: DiscoverySourceResult[];
+  } | null;
 }
 
 interface Endpoint {
@@ -238,6 +346,10 @@ interface ClientSessionHandle {
 
 function toError(value: unknown): Error {
   return value instanceof Error ? value : new LinkError("unknown_error", String(value));
+}
+
+function pairingAad(clientFingerprint: string, hostFingerprint: string): string {
+  return `clopsie-link/spake2/pairing/v1\u0000${normalizeFingerprint(clientFingerprint)}\u0000${normalizeFingerprint(hostFingerprint)}`;
 }
 
 function isBenignClose(error: Error): boolean {
@@ -288,6 +400,11 @@ export class LinkNode extends EventEmitter {
   private readonly adbRunner: AdbRunner;
   private readonly adbEnabled: boolean;
   private readonly mdns?: MdnsDiscoveryService;
+  private readonly broadcast?: BroadcastBeaconDiscovery;
+  private readonly sweep?: SubnetSweepDiscovery;
+  private readonly tailscaleDiscovery?: TailscaleDiscovery;
+  private readonly tailscaleRunner: TailscaleRunner;
+  private readonly discoveryDiagnostics?: LinkDiscoveryDiagnosticsOptions;
   private readonly autoAccept: boolean | ((offer: OfferMessage, remoteDevice?: LinkDevice) => boolean | Promise<boolean>);
   private readonly maxTransferBytes?: number;
   private readonly chunkSize?: number;
@@ -306,6 +423,7 @@ export class LinkNode extends EventEmitter {
   private lastSelection: LinkSelectionStatus | null = null;
   private lastAdbAvailable: boolean | null = null;
   private lastAdbError: string | null = null;
+  private lastDiscoveryReport: DiscoveryReport | null = null;
 
   constructor(options: LinkNodeResolvedOptions) {
     super();
@@ -318,6 +436,17 @@ export class LinkNode extends EventEmitter {
     this.pairingManager = options.pairingManager;
     this.ledger = options.ledger;
     this.mdns = options.mdns;
+    const discovery = options.discovery;
+    const broadcastOption = discovery?.broadcast;
+    const sweepOption = discovery?.sweep;
+    const tailscaleOption = discovery?.tailscale;
+    this.broadcast = broadcastOption === false || broadcastOption === undefined ? undefined : broadcastOption;
+    this.sweep = sweepOption === false || sweepOption === undefined ? undefined : sweepOption;
+    this.tailscaleDiscovery =
+      tailscaleOption === false || tailscaleOption === undefined ? undefined : tailscaleOption;
+    this.tailscaleRunner =
+      discovery?.tailscaleRunner ?? options.tailscale?.runner ?? new NodeTailscaleRunner();
+    this.discoveryDiagnostics = discovery?.diagnostics;
     this.adbRunner = options.adb?.runner ?? new NodeAdbRunner();
     this.adbEnabled = options.adb?.enabled !== false;
     this.adbManager = new AdbTunnelManager(this.adbRunner, options.adb?.devicePort ?? LINK_DEFAULT_PORT);
@@ -335,25 +464,60 @@ export class LinkNode extends EventEmitter {
       ...(options.onCancel ? { onCancel: options.onCancel } : {}),
       ...(options.onError ? { onError: options.onError } : {}),
       ...(options.onPaired ? { onPaired: options.onPaired } : {}),
+      ...(options.onPairingSas ? { onPairingSas: options.onPairingSas } : {}),
     };
   }
 
-  /** Generate a one-time pairing code for a host-side pairing session. */
-  beginPairing(options: { ttlMs?: number; maxAttempts?: number; codeLength?: number } = {}): PairingCode & {
-    fingerprint: string;
-  } {
+  private defaultLanHost(): string {
+    const interfaces =
+      (this.discoveryDiagnostics?.interfaces ?? listLocalInterfaces)();
+    for (const entry of interfaces) {
+      if (!entry.internal && entry.family !== "IPv6" && entry.address.includes(".")) return entry.address;
+    }
+    if (this.listenHandle && this.listenHandle.host !== "0.0.0.0" && this.listenHandle.host !== "::") {
+      return this.listenHandle.host;
+    }
+    return "127.0.0.1";
+  }
+
+  /**
+   * Generate a one-time pairing code for a host-side pairing session. With
+   * `qr: true` (or `{ host, port }`), a high-entropy SPAKE2 secret and QR
+   * payload URI are also generated.
+   */
+  beginPairing(
+    options: {
+      ttlMs?: number;
+      maxAttempts?: number;
+      codeLength?: number;
+      qr?: boolean | { host?: string; port?: number };
+      secret?: string;
+    } = {},
+  ): LinkPairingInvite {
+    const secret =
+      options.secret ?? (options.qr ? createPairingSecret() : undefined);
     if (options.ttlMs !== undefined || options.maxAttempts !== undefined || options.codeLength !== undefined) {
       const manager = new PairingManager({
         ...(options.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {}),
         ...(options.maxAttempts !== undefined ? { maxAttempts: options.maxAttempts } : {}),
         ...(options.codeLength !== undefined ? { codeLength: options.codeLength } : {}),
       });
-      const code = manager.begin();
       this.pairingManager = manager;
-      return { ...code, fingerprint: this.fingerprint };
     }
-    const code = this.pairingManager.begin();
-    return { ...code, fingerprint: this.fingerprint };
+    const code = this.pairingManager.begin(secret === undefined ? {} : { secret });
+    const invite: LinkPairingInvite = { ...code, fingerprint: this.fingerprint };
+    if (options.qr && secret) {
+      const qrOptions = typeof options.qr === "object" ? options.qr : {};
+      const host = qrOptions.host ?? this.defaultLanHost();
+      const port = qrOptions.port ?? this.listenHandle?.port ?? this.defaultPort;
+      invite.qr = encodePairingQr({
+        host,
+        port,
+        fingerprint: this.fingerprint,
+        secret,
+      });
+    }
+    return invite;
   }
 
   private dispatchText(event: LinkTextEvent): void {
@@ -373,6 +537,11 @@ export class LinkNode extends EventEmitter {
 
   private dispatchPaired(peer: PairedPeerRecord): void {
     this.callbacks.onPaired?.(peer);
+  }
+
+  private dispatchPairingSas(event: LinkPairingSasEvent): void {
+    this.callbacks.onPairingSas?.(event);
+    this.emit("pairingSas", event);
   }
 
   private dispatchError(error: Error, context: { peerId?: string; transport?: TransportKind }): void {
@@ -399,29 +568,197 @@ export class LinkNode extends EventEmitter {
   }
 
   async discover(options: DiscoverOptions = {}): Promise<DiscoveredPeer[]> {
+    return (await this.runDiscovery(options, options.explain === true)).peers;
+  }
+
+  async explainDiscovery(options: DiscoverOptions = {}): Promise<DiscoveryReport> {
+    return this.runDiscovery(options, true);
+  }
+
+  lastDiscovery(): DiscoveryReport | null {
+    if (!this.lastDiscoveryReport) return null;
+    return {
+      peers: this.lastDiscoveryReport.peers.map((peer) => ({
+        ...peer,
+        ...(peer.sources ? { sources: [...peer.sources] } : {}),
+      })),
+      sources: this.lastDiscoveryReport.sources.map((source) => ({ ...source })),
+      diagnostics: this.lastDiscoveryReport.diagnostics.map((diagnostic) => ({ ...diagnostic })),
+      generatedAt: this.lastDiscoveryReport.generatedAt,
+    };
+  }
+
+  private async runDiscovery(options: DiscoverOptions, diagnose: boolean): Promise<DiscoveryReport> {
+    const timeoutMs = options.timeoutMs ?? 1500;
     const peers: DiscoveredPeer[] = [];
+    const sources: DiscoverySourceResult[] = [];
+
     if (this.mdns && options.includeMdns !== false) {
+      const started = Date.now();
       try {
-        const found = await this.mdns.discover({ timeoutMs: options.timeoutMs ?? 1500 });
+        const found = await this.mdns.discover({ timeoutMs });
         for (const peer of found) {
-          peers.push(peer);
-          this.cacheLanPeer(peer);
+          const annotated: DiscoveredPeer = {
+            ...peer,
+            source: peer.source ?? "mdns",
+            sources: peer.sources ?? [peer.source ?? "mdns"],
+            hint: true,
+            identityVerified: false,
+          };
+          peers.push(annotated);
         }
+        sources.push({
+          source: "mdns",
+          ok: true,
+          count: found.length,
+          durationMs: Date.now() - started,
+        });
       } catch (error) {
+        const message = toError(error).message;
+        sources.push({
+          source: "mdns",
+          ok: false,
+          count: 0,
+          durationMs: Date.now() - started,
+          error: message,
+        });
         this.dispatchError(toError(error), {});
       }
+    } else if (options.includeMdns === false) {
+      sources.push({ source: "mdns", ok: true, count: 0, durationMs: 0, skipped: true });
     }
-    if (options.manual && options.manual.length > 0) {
-      for (const peer of manualPeersFromSpecs(options.manual)) {
-        peers.push(peer);
-        this.cacheLanPeer(peer);
+
+    if (this.broadcast && options.includeBroadcast !== false) {
+      const started = Date.now();
+      try {
+        const found = await this.broadcast.discover({ timeoutMs });
+        for (const peer of found) {
+          peers.push({
+            ...peer,
+            source: peer.source ?? "broadcast",
+            sources: peer.sources ?? [peer.source ?? "broadcast"],
+            hint: true,
+            identityVerified: false,
+          });
+        }
+        sources.push({
+          source: "broadcast",
+          ok: true,
+          count: found.length,
+          durationMs: Date.now() - started,
+        });
+      } catch (error) {
+        const message = toError(error).message;
+        sources.push({
+          source: "broadcast",
+          ok: false,
+          count: 0,
+          durationMs: Date.now() - started,
+          error: message,
+        });
+        this.dispatchError(toError(error), {});
       }
+    } else if (options.includeBroadcast === false) {
+      sources.push({ source: "broadcast", ok: true, count: 0, durationMs: 0, skipped: true });
     }
+
+    if (this.sweep && options.includeSweep !== false) {
+      const started = Date.now();
+      try {
+        const found = await this.sweep.discover({ timeoutMs });
+        for (const peer of found) {
+          peers.push({
+            ...peer,
+            source: peer.source ?? "subnet-sweep",
+            sources: peer.sources ?? [peer.source ?? "subnet-sweep"],
+            hint: true,
+            identityVerified: false,
+          });
+        }
+        sources.push({
+          source: "subnet-sweep",
+          ok: true,
+          count: found.length,
+          durationMs: Date.now() - started,
+          ...(this.sweep.cidr ? { detail: `cidr=${this.sweep.cidr}` } : {}),
+        });
+      } catch (error) {
+        const message = toError(error).message;
+        sources.push({
+          source: "subnet-sweep",
+          ok: false,
+          count: 0,
+          durationMs: Date.now() - started,
+          error: message,
+        });
+        this.dispatchError(toError(error), {});
+      }
+    } else if (options.includeSweep === false) {
+      sources.push({ source: "subnet-sweep", ok: true, count: 0, durationMs: 0, skipped: true });
+    }
+
+    if (this.tailscaleDiscovery && options.includeTailscale !== false) {
+      const started = Date.now();
+      try {
+        const found = await this.tailscaleDiscovery.discover();
+        for (const peer of found) {
+          peers.push({
+            ...peer,
+            source: "tailscale",
+            sources: peer.sources ?? ["tailscale"],
+            hint: true,
+            identityVerified: false,
+          });
+        }
+        sources.push({
+          source: "tailscale",
+          ok: true,
+          count: found.length,
+          durationMs: Date.now() - started,
+        });
+      } catch (error) {
+        const message = toError(error).message;
+        sources.push({
+          source: "tailscale",
+          ok: false,
+          count: 0,
+          durationMs: Date.now() - started,
+          error: message,
+        });
+        this.dispatchError(toError(error), {});
+      }
+    } else if (options.includeTailscale === false) {
+      sources.push({ source: "tailscale", ok: true, count: 0, durationMs: 0, skipped: true });
+    }
+
+    if (options.manual && options.manual.length > 0) {
+      const started = Date.now();
+      const manual = manualPeersFromSpecs(options.manual);
+      for (const peer of manual) {
+        peers.push({
+          ...peer,
+          source: "manual",
+          sources: ["manual"],
+          hint: true,
+          identityVerified: false,
+        });
+      }
+      sources.push({
+        source: "manual",
+        ok: true,
+        count: manual.length,
+        durationMs: Date.now() - started,
+      });
+    }
+
     if (options.includeAdb !== false && this.adbEnabled) {
+      const started = Date.now();
       const probe = await probeAdb(this.adbRunner);
       this.lastAdbAvailable = probe.adbAvailable;
+      let adbCount = 0;
       if (probe.adbAvailable) {
         this.lastAdbError = null;
+        let adbError: string | undefined;
         for (const device of probe.devices) {
           if (!device.authorized) continue;
           try {
@@ -436,18 +773,77 @@ export class LinkNode extends EventEmitter {
               host: "127.0.0.1",
               port: tunnel.allocatedPort,
               lastSeenAt: Date.now(),
+              source: "adb",
+              sources: ["adb"],
+              hint: true,
+              identityVerified: false,
             };
             if (device.model) peer.name = device.model;
             peers.push(peer);
+            adbCount += 1;
           } catch (error) {
+            adbError = toError(error).message;
             this.dispatchError(toError(error), { transport: "adb" });
           }
         }
+        sources.push({
+          source: "adb",
+          ok: true,
+          count: adbCount,
+          durationMs: Date.now() - started,
+          ...(adbError ? { error: adbError } : {}),
+        });
       } else {
         this.lastAdbError = probe.error ?? "adb not available";
+        sources.push({
+          source: "adb",
+          ok: false,
+          count: 0,
+          durationMs: Date.now() - started,
+          error: this.lastAdbError,
+        });
+      }
+    } else if (options.includeAdb === false) {
+      sources.push({ source: "adb", ok: true, count: 0, durationMs: 0, skipped: true });
+    }
+
+    for (const peer of peers) {
+      if (!peer.id) continue;
+      const selector = this.selectors.get(peer.id);
+      if (selector) {
+        const failures = selector.health.recentFailures(peer.transport);
+        if (failures > 0) peer.recentFailures = failures;
       }
     }
-    return peers;
+    const merged = mergeAndOrderPeers(peers);
+    for (const peer of merged) this.cacheLanPeer(peer);
+
+    let diagnostics: DiscoveryDiagnostic[] = [];
+    if (diagnose) {
+      const mdnsSource = sources.find((source) => source.source === "mdns");
+      diagnostics = await diagnoseDiscovery({
+        peers: merged,
+        sources,
+        ...(this.discoveryDiagnostics?.platform ? { platform: this.discoveryDiagnostics.platform } : {}),
+        ...(this.discoveryDiagnostics?.interfaces ? { interfaces: this.discoveryDiagnostics.interfaces() } : {}),
+        ...(this.discoveryDiagnostics?.firewall !== undefined ? { firewall: this.discoveryDiagnostics.firewall } : {}),
+        ...(this.discoveryDiagnostics?.firewallCheck ? { firewallCheck: this.discoveryDiagnostics.firewallCheck } : {}),
+        ...(this.discoveryDiagnostics?.firewallRunner
+          ? { firewallRunner: this.discoveryDiagnostics.firewallRunner }
+          : {}),
+        pairedPeerCount: this.peerStore.list().length,
+        linkServiceListening: this.listenHandle !== null,
+        ...(mdnsSource?.error ? { mdnsError: mdnsSource.error } : {}),
+      });
+    }
+    const report: DiscoveryReport = {
+      peers: merged,
+      sources,
+      diagnostics,
+      generatedAt: Date.now(),
+    };
+    this.lastDiscoveryReport = report;
+    return report;
   }
 
   async listen(options: LinkListenOptions = {}): Promise<LinkListenHandle> {
@@ -486,6 +882,20 @@ export class LinkNode extends EventEmitter {
         this.dispatchError(toError(error), {});
       }
     }
+    let beaconAdvertised = false;
+    if (this.broadcast && options.mdns !== false) {
+      try {
+        await this.broadcast.advertise({
+          id: this.device.id,
+          name: this.device.name,
+          port: actualPort,
+          fingerprint: this.fingerprint,
+        });
+        beaconAdvertised = true;
+      } catch (error) {
+        this.dispatchError(toError(error), {});
+      }
+    }
     let closed = false;
     const handle: LinkListenHandle = {
       host,
@@ -516,6 +926,14 @@ export class LinkNode extends EventEmitter {
             await this.mdns?.stop();
           } catch {
             // ignore mDNS shutdown errors
+          }
+        }
+        if (beaconAdvertised) {
+          beaconAdvertised = false;
+          try {
+            await this.broadcast?.stop();
+          } catch {
+            // ignore broadcast shutdown errors
           }
         }
       },
@@ -577,7 +995,19 @@ export class LinkNode extends EventEmitter {
         stream.close();
         return;
       }
-      if (frame.kind !== "J" || frame.message.type !== "pair.request") {
+      const rejectPairing = async (reason: string) => {
+        await stream!
+          .sendControl({
+            type: "pair.reject",
+            device: this.device,
+            fingerprint: this.fingerprint,
+            reason,
+          })
+          .catch(() => {});
+        await stream!.end().catch(() => {});
+        this.scheduleDestroy(socket);
+      };
+      if (frame.kind !== "J") {
         await stream
           .sendControl({ type: "error", code: "unpaired", message: "pairing required before Link data" })
           .catch(() => {});
@@ -585,49 +1015,106 @@ export class LinkNode extends EventEmitter {
         this.scheduleDestroy(socket);
         return;
       }
-      const request = frame.message as PairRequestMessage;
+      if (frame.message.type === "pair.request") {
+        // Legacy plaintext-code pairing is rejected: the code must never cross the wire.
+        const legacy = frame.message as PairRequestMessage;
+        this.dispatchError(
+          new PairingError("legacy_pairing_rejected", `rejected legacy plaintext pair.request from ${legacy.device.id}`),
+          {},
+        );
+        await rejectPairing("SPAKE2 pairing required; pairing codes must not be sent on the wire");
+        return;
+      }
+      if (frame.message.type !== "pair.spake2") {
+        await stream
+          .sendControl({ type: "error", code: "unpaired", message: "pairing required before Link data" })
+          .catch(() => {});
+        await stream.end();
+        this.scheduleDestroy(socket);
+        return;
+      }
+      const request = frame.message as PairSpake2Message;
+      if (request.device.id !== hello.device.id) {
+        await rejectPairing("pair.spake2 device does not match hello");
+        return;
+      }
       if (!fingerprintMatches(request.fingerprint, peerFingerprint)) {
-        await stream
-          .sendControl({
-            type: "pair.reject",
-            device: this.device,
-            fingerprint: this.fingerprint,
-            reason: "client certificate fingerprint mismatch",
-          })
-          .catch(() => {});
-        await stream.end();
-        this.scheduleDestroy(socket);
+        await rejectPairing("client certificate fingerprint mismatch");
         return;
       }
-      const result = this.pairingManager.verify(request.code, request.device, peerFingerprint);
+      const passwordKind: PairingPasswordKind = request.passwordKind ?? "code";
+      const attempt = this.pairingManager.beginSpake2Attempt(passwordKind);
+      if (!attempt.ok) {
+        await rejectPairing(attempt.reason);
+        return;
+      }
+      let spake2: Spake2Session;
+      try {
+        spake2 = new Spake2Session({
+          role: "B",
+          password: attempt.password,
+          identityA: hello.device.id,
+          identityB: this.device.id,
+          aad: pairingAad(peerFingerprint, this.fingerprint),
+        });
+        spake2.finish(request.message);
+      } catch (error) {
+        this.pairingManager.failSpake2Attempt();
+        await rejectPairing(toError(error).message);
+        return;
+      }
+      await stream.sendControl({
+        type: "pair.spake2.reply",
+        device: this.device,
+        fingerprint: this.fingerprint,
+        message: spake2.messageHex,
+      });
+      let confirmFrame: LinkFrame;
+      try {
+        confirmFrame = await withTimeout(
+          stream.nextFrame(),
+          this.pairingTimeoutMs,
+          "timed out waiting for SPAKE2 confirmation",
+        );
+      } catch {
+        this.pairingManager.failSpake2Attempt();
+        stream.close();
+        return;
+      }
+      if (confirmFrame.kind !== "J" || confirmFrame.message.type !== "pair.confirm") {
+        this.pairingManager.failSpake2Attempt();
+        await rejectPairing("SPAKE2 confirmation required");
+        return;
+      }
+      const confirmation = confirmFrame.message as PairConfirmMessage;
+      if (!spake2.verifyConfirmation("A", confirmation.mac)) {
+        this.pairingManager.failSpake2Attempt();
+        await rejectPairing("pairing confirmation failed");
+        return;
+      }
+      const result = this.pairingManager.completeSpake2(hello.device, peerFingerprint);
       if (!result.ok) {
-        await stream
-          .sendControl({
-            type: "pair.reject",
-            device: this.device,
-            fingerprint: this.fingerprint,
-            reason: result.reason,
-          })
-          .catch(() => {});
-        await stream.end();
-        this.scheduleDestroy(socket);
+        await rejectPairing(result.reason);
         return;
       }
+      const now = Date.now();
       const stored = await this.peerStore.add({
         device: result.device,
         fingerprint: result.fingerprint,
-        pairedAt: Date.now(),
-        lastSeenAt: Date.now(),
+        pairedAt: now,
+        lastSeenAt: now,
       });
-      this.emit("paired", stored);
-      this.dispatchPaired(stored);
+      this.dispatchPairingSas({ sas: spake2.sas, peerId: stored.device.id, fingerprint: stored.fingerprint });
       await stream.sendControl({
         type: "pair.accept",
         device: this.device,
         fingerprint: this.fingerprint,
+        mac: spake2.ownConfirmationHex(),
       });
       await stream.end();
       this.scheduleDestroy(socket);
+      this.emit("paired", stored);
+      this.dispatchPaired(stored);
     } catch (error) {
       if (stream) stream.close();
       else socket.destroy();
@@ -637,40 +1124,128 @@ export class LinkNode extends EventEmitter {
 
   async pairWithPeer(options: PairWithPeerOptions): Promise<PairedPeerRecord> {
     const timeoutMs = options.timeoutMs ?? 15_000;
-    if (typeof options.code !== "string" || options.code.length === 0) {
-      throw new PairingError("invalid_code", "a pairing code is required");
+    let host = options.host;
+    let port = options.port;
+    let fingerprint = options.fingerprint;
+    let code = options.code;
+    let secret = options.secret;
+    let passwordKind: PairingPasswordKind = "code";
+    let qrPayload: PairingQrPayload | undefined;
+    if (options.qr) {
+      qrPayload =
+        typeof options.qr === "string"
+          ? parsePairingQr(options.qr)
+          : parsePairingQr(options.qr as unknown as Record<string, unknown>);
+      if (fingerprint && !fingerprintMatches(fingerprint, qrPayload.fingerprint)) {
+        throw new PairingError("fingerprint_mismatch", "explicit fingerprint does not match the pairing QR fingerprint");
+      }
+      if (!host) host = qrPayload.host;
+      if (!port) port = qrPayload.port;
+      if (!fingerprint) fingerprint = qrPayload.fingerprint;
+      secret = qrPayload.secret;
+      code = undefined;
+      passwordKind = "secret";
+    }
+    if (options.manual && (!host || !port)) {
+      const parsed = parseManualEndpoint(options.manual, port ?? this.defaultPort);
+      if (!host) host = parsed.host;
+      if (!port) port = parsed.port;
+    }
+    let tailscaleName = options.tailscale?.trim();
+    if (tailscaleName && !host) {
+      host = await resolveTailscaleName(tailscaleName, this.tailscaleRunner);
+      if (!port) port = this.defaultPort;
+    }
+    if (secret !== undefined) passwordKind = "secret";
+    const password = passwordKind === "secret" ? secret ?? "" : code ?? "";
+    if (password.length === 0) {
+      throw new PairingError("invalid_code", "a pairing code, QR payload, or secret is required");
+    }
+    if (passwordKind === "secret" && password.length < 16) {
+      throw new PairingError("invalid_code", "pairing secret must be high-entropy (at least 16 characters)");
     }
     let tunnel: AdbTunnel | null = null;
+    let adbSerialUsed = options.serial;
+    let targetHost = host;
+    let targetPort = port;
     try {
-      let host = options.host;
-      let port = options.port;
-      if (!host || !port) {
-        if (!options.serial) {
-          throw new PairingError("invalid_endpoint", "provide host and port or an ADB serial");
+      if (!targetHost || !targetPort) {
+        if (targetHost && !targetPort) targetPort = this.defaultPort;
+        else if (targetPort && !targetHost) throw new PairingError("invalid_endpoint", "provide host and port or an ADB serial");
+        else {
+          if (!adbSerialUsed && options.transport === "adb") {
+            const probe = await probeAdb(this.adbRunner);
+            this.lastAdbAvailable = probe.adbAvailable;
+            if (!probe.adbAvailable) {
+              this.lastAdbError = probe.error ?? "adb not available";
+              throw new PairingError("adb_unavailable", `ADB is not available: ${this.lastAdbError}`);
+            }
+            const device = probe.devices.find((entry) => entry.authorized);
+            if (!device) throw new PairingError("adb_unavailable", "no authorized ADB device is connected");
+            adbSerialUsed = device.serial;
+          }
+          if (!adbSerialUsed) {
+            throw new PairingError(
+              "invalid_endpoint",
+              "provide host and port, a QR payload, a Tailscale name, or an ADB serial",
+            );
+          }
+          tunnel = await this.adbManager.allocateForward(
+            adbSerialUsed,
+            options.devicePort ?? this.adbManager.devicePort,
+          );
+          targetHost = "127.0.0.1";
+          targetPort = tunnel.allocatedPort;
         }
-        tunnel = await this.adbManager.allocateForward(
-          options.serial,
-          options.devicePort ?? this.adbManager.devicePort,
-        );
-        host = "127.0.0.1";
-        port = tunnel.allocatedPort;
       }
       const { socket, peerFingerprint } = await connectTlsPinned({
-        host,
-        port,
+        host: targetHost,
+        port: targetPort,
         identity: this.identity,
-        expectedFingerprint: options.fingerprint,
+        expectedFingerprint: fingerprint,
         timeoutMs,
       });
       const stream = new FrameStream(socket, socket);
       try {
         const hello = await exchangeHello(stream, this.device, { timeoutMs });
+        const spake2 = new Spake2Session({
+          role: "A",
+          password,
+          identityA: this.device.id,
+          identityB: hello.device.id,
+          aad: pairingAad(this.fingerprint, peerFingerprint),
+        });
         await stream.sendControl({
-          type: "pair.request",
-          code: options.code,
+          type: "pair.spake2",
           device: this.device,
           fingerprint: this.fingerprint,
+          message: spake2.messageHex,
+          passwordKind,
         });
+        const replyFrame = await withTimeout(stream.nextFrame(), timeoutMs, "timed out waiting for SPAKE2 reply");
+        if (replyFrame.kind !== "J") throw new PairingError("pair_protocol_error", "expected a JSON SPAKE2 reply");
+        if (replyFrame.message.type === "pair.reject") {
+          throw new PairingError("pair_rejected", replyFrame.message.reason ?? "pairing rejected by host");
+        }
+        if (replyFrame.message.type !== "pair.spake2.reply") {
+          throw new PairingError("pair_protocol_error", `unexpected pairing response ${replyFrame.message.type}`);
+        }
+        const reply = replyFrame.message as PairSpake2ReplyMessage;
+        if (!fingerprintMatches(reply.fingerprint, peerFingerprint)) {
+          throw new PairingError(
+            "fingerprint_mismatch",
+            "pair.spake2.reply fingerprint does not match the host TLS certificate",
+          );
+        }
+        if (reply.device.id !== hello.device.id) {
+          throw new PairingError("device_mismatch", "pair.spake2.reply device does not match the host hello");
+        }
+        const keyResult = spake2.finish(reply.message);
+        const frontierPeerId = hello.device.id;
+        options.onSas?.(keyResult.sas);
+        this.dispatchPairingSas({ sas: keyResult.sas, peerId: frontierPeerId, fingerprint: normalizeFingerprint(peerFingerprint) });
+        if (options.expectedSas !== undefined) spake2.requireSas(options.expectedSas);
+        await stream.sendControl({ type: "pair.confirm", mac: spake2.ownConfirmationHex() });
         const frame = await withTimeout(stream.nextFrame(), timeoutMs, "timed out waiting for pairing response");
         if (frame.kind !== "J") throw new PairingError("pair_protocol_error", "expected a JSON pairing response");
         if (frame.message.type === "pair.reject") {
@@ -689,17 +1264,40 @@ export class LinkNode extends EventEmitter {
         if (accept.device.id !== hello.device.id) {
           throw new PairingError("device_mismatch", "pair.accept device does not match the host hello");
         }
+        if (!accept.mac) {
+          throw new PairingError("pair_protocol_error", "pair.accept is missing the SPAKE2 confirmation MAC");
+        }
+        if (!spake2.verifyConfirmation("B", accept.mac)) {
+          throw new PairingError("pair_confirmation_failed", "host SPAKE2 confirmation MAC mismatch");
+        }
+        const now = Date.now();
         const record: PairedPeerRecord = {
           device: { ...accept.device },
           fingerprint: normalizeFingerprint(peerFingerprint),
-          pairedAt: Date.now(),
-          lastSeenAt: Date.now(),
+          pairedAt: now,
+          lastSeenAt: now,
         };
-        if (tunnel && options.serial) {
-          record.adbSerial = options.serial;
-        } else if (options.host && options.port) {
-          record.lastLan = { host: options.host, port: options.port };
+        const endpoints: PairedPeerEndpoint[] = [];
+        if (tunnel && adbSerialUsed) {
+          record.adbSerial = adbSerialUsed;
+          endpoints.push({
+            transport: "adb",
+            host: "127.0.0.1",
+            port: tunnel.targetPort,
+            source: "adb",
+            lastSeenAt: now,
+          });
+        } else if (targetHost && targetPort) {
+          record.lastLan = { host: targetHost, port: targetPort };
+          endpoints.push({
+            transport: "lan",
+            host: targetHost,
+            port: targetPort,
+            source: qrPayload ? "qr" : options.tailscale ? "tailscale" : "manual",
+            lastSeenAt: now,
+          });
         }
+        if (endpoints.length > 0) record.endpoints = endpoints;
         const stored = await this.peerStore.add(record);
         this.emit("paired", stored);
         this.dispatchPaired(stored);
@@ -771,6 +1369,9 @@ export class LinkNode extends EventEmitter {
       };
       if (spec.host && spec.port) add(spec.host, spec.port);
       if (record.lastLan) add(record.lastLan.host, record.lastLan.port);
+      for (const endpoint of record.endpoints ?? []) {
+        if (endpoint.transport === "lan") add(endpoint.host, endpoint.port);
+      }
       const cached =
         this.lanCache.get(`id:${record.device.id.toLowerCase()}`) ??
         this.lanCache.get(`name:${record.device.name.toLowerCase()}`);
@@ -1204,6 +1805,7 @@ export class LinkNode extends EventEmitter {
       if (session.isClosed) this.serverSessions.delete(session);
     }
     const last = this.lastSelection;
+    const discoverySources = this.lastDiscoveryReport?.sources.map((source) => ({ ...source })) ?? [];
     return {
       device: { ...this.device },
       fingerprint: this.fingerprint,
@@ -1216,6 +1818,14 @@ export class LinkNode extends EventEmitter {
       activeServerSessions: this.serverSessions.size,
       adbAvailable: this.lastAdbAvailable,
       adbError: this.lastAdbError,
+      discoverySources,
+      lastDiscovery: this.lastDiscoveryReport
+        ? {
+            at: this.lastDiscoveryReport.generatedAt,
+            peerCount: this.lastDiscoveryReport.peers.length,
+            sources: discoverySources,
+          }
+        : null,
     };
   }
 
@@ -1260,6 +1870,11 @@ export class LinkNode extends EventEmitter {
       await this.mdns?.stop();
     } catch {
       // ignore mDNS shutdown errors
+    }
+    try {
+      await this.broadcast?.stop();
+    } catch {
+      // ignore broadcast shutdown errors
     }
     try {
       await this.adbManager.releaseAll();
