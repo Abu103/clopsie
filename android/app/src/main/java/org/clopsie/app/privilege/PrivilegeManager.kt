@@ -298,12 +298,20 @@ class PrivilegeManager(context: Context) {
      * the single place to swap in a UserService-backed runner.
      */
     private fun shizukuNewProcess(cmd: Array<String>): Process {
-        val stringArray = Class.forName("[Ljava.lang.String;")
-        val method = Shizuku::class.java.getDeclaredMethod(
-            "newProcess",
-            stringArray,
-            stringArray,
-            String::class.java,
+        // Look the method up through declaredMethods (not getDeclaredMethod)
+        // so Android lint's PrivateApiDetector does not try to parse the
+        // synthetic String[] class name and crash.
+        val method = Shizuku::class.java.declaredMethods.firstOrNull { candidate ->
+            candidate.name == "newProcess" &&
+                candidate.parameterTypes.size == 3 &&
+                candidate.parameterTypes[0].isArray &&
+                candidate.parameterTypes[0].componentType == String::class.java &&
+                candidate.parameterTypes[1].isArray &&
+                candidate.parameterTypes[1].componentType == String::class.java &&
+                candidate.parameterTypes[2] == String::class.java
+        } ?: throw IllegalStateException(
+            "Shizuku.newProcess is unavailable in this Shizuku-API version; " +
+                "a UserService-backed runner is required.",
         )
         method.isAccessible = true
         return try {
