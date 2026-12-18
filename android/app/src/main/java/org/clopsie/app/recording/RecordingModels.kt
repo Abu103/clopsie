@@ -1,0 +1,63 @@
+package org.clopsie.app.recording
+
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/** Configuration chosen on the Record screen for one take. */
+data class RecordingConfig(
+    val profile: RecordingProfile,
+    val microphone: Boolean,
+)
+
+/** A finished recording in the local library index. */
+data class RecordingEntry(
+    val id: String,
+    val displayName: String,
+    val createdAtMs: Long,
+    val durationMs: Long,
+    val sizeBytes: Long,
+    val width: Int,
+    val height: Int,
+    val profile: String,
+    val hasAudio: Boolean,
+    val mediaUri: String,
+    val filePath: String?,
+    val sidecarDir: String,
+    val sha256: String,
+    val warnings: List<String> = emptyList(),
+)
+
+sealed interface RecordingUiState {
+    data object Idle : RecordingUiState
+    data class Starting(val config: RecordingConfig) : RecordingUiState
+    data class Recording(
+        val recordingId: String,
+        val startedAtMs: Long,
+        val config: RecordingConfig,
+        val hasAudio: Boolean,
+    ) : RecordingUiState
+    data class Stopping(
+        val recordingId: String,
+        val startedAtMs: Long,
+    ) : RecordingUiState
+    data class Saved(val entry: RecordingEntry) : RecordingUiState
+    data class Error(val message: String) : RecordingUiState
+}
+
+/** Shared between the record screen and the recording foreground service. */
+class RecordingStateStore {
+    private val _state = MutableStateFlow<RecordingUiState>(RecordingUiState.Idle)
+    val state: StateFlow<RecordingUiState> = _state.asStateFlow()
+
+    fun update(value: RecordingUiState) {
+        _state.value = value
+    }
+
+    fun clearFinished() {
+        val current = _state.value
+        if (current is RecordingUiState.Saved || current is RecordingUiState.Error) {
+            _state.value = RecordingUiState.Idle
+        }
+    }
+}

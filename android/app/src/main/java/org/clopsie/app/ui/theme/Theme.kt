@@ -16,14 +16,15 @@ import androidx.compose.ui.platform.LocalContext
  * Clopsie's Material 3 Expressive theme.
  *
  * Material You dynamic color is used on Android 12+, falling back to an
- * expressive color scheme on older devices. Expressive motion is the default
- * for the whole hierarchy.
+ * expressive color scheme on older devices. Expressive motion is used unless
+ * reduced motion is requested, in which case the standard scheme is used.
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun ClopsieTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     dynamicColor: Boolean = true,
+    reducedMotion: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
@@ -36,7 +37,7 @@ fun ClopsieTheme(
 
     MaterialExpressiveTheme(
         colorScheme = colorScheme,
-        motionScheme = MotionScheme.expressive(),
+        motionScheme = if (reducedMotion) MotionScheme.standard() else MotionScheme.expressive(),
         content = content,
     )
 }

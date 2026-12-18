@@ -1,0 +1,357 @@
+package org.clopsie.app.link
+
+import java.io.File
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import javax.net.ssl.SSLServerSocket
+import javax.net.ssl.SSLSocket
+import kotlin.concurrent.thread
+
+interface LinkServerCallbacks {
+    fun verifyPairingCode(code: String): Boolean
+    fun onPeerPaired(peer: PairedPeer)
+    fun onTextMessage(peer: PairedPeer, message: TextMessage)
+    fun onTransferStarted(peer: PairedPeer, offer: OfferMessage)
+    fun onTransferProgress(peer: PairedPeer, transferId: String, written: Long, total: Long)
+    fun onTransferCompleted(peer: PairedPeer, completed: CompletedTransfer, offer: OfferMessage?)
+    fun onTransferFailed(peer: PairedPeer?, transferId: String?, reason: String)
+    fun onServerError(message: String)
+    fun onServerListening(port: Int)
+}
+
+/**
+ * Hosts the Clopsie Link TLS 1.3 server on port 47923 while the Link service
+ * is active. Unpaired peers may only submit pair.request; every other message
+ * is refused before data is accepted.
+ */
+class LinkServer(
+    private val localIdentity: LocalLinkIdentity,
+    private val peerStore: LinkPeerStore,
+    private val incomingRoot: File,
+    private val callbacks: LinkServerCallbacks,
+) {
+    private val executor = Executors.newCachedThreadPool { runnable ->
+        Thread(runnable, "clopsie-link-session").apply { isDaemon = true }
+    }
+    private val connections: MutableSet<SSLSocket> = ConcurrentHashMap.newKeySet()
+    private val connectionFingerprints = ConcurrentHashMap<SSLSocket, String>()
+
+    @Volatile
+    private var running = false
+    private var serverSocket: SSLServerSocket? = null
+
+    fun isRunning(): Boolean = running
+
+    @Synchronized
+    fun start(port: Int = LinkProtocol.DEFAULT_PORT) {
+        if (running) return
+        val tls = LinkCrypto.newTlsContext(
+            identity = localIdentity.identity,
+            expectedPeerFingerprints = emptySet(),
+            allowUnknownPeer = true,
+        )
+        val socket = tls.serverSocketFactory.createServerSocket() as SSLServerSocket
+        socket.needClientAuth = true
+        socket.enabledProtocols = arrayOf(LinkCrypto.TLS_PROTOCOL)
+        socket.reuseAddress = true
+        try {
+            socket.bind(InetSocketAddress(port), 16)
+        } catch (error: Exception) {
+            try {
+                socket.close()
+            } catch (_: IOException) {
+                // ignore
+            }
+            throw error
+        }
+        serverSocket = socket
+        running = true
+        callbacks.onServerListening(port)
+        thread(name = "clopsie-link-accept", isDaemon = true) {
+            acceptLoop(socket)
+        }
+    }
+
+    @Synchronized
+    fun stop() {
+        if (!running) return
+        running = false
+        try {
+            serverSocket?.close()
+        } catch (_: IOException) {
+            // ignore
+        }
+        serverSocket = null
+        val open = connections.toList()
+        connections.clear()
+        connectionFingerprints.clear()
+        for (socket in open) {
+            try {
+                socket.close()
+            } catch (_: IOException) {
+                // ignore
+            }
+        }
+        executor.shutdownNow()
+    }
+
+    /** Drop live sessions from a peer whose pairing was just revoked. */
+    fun closePeerConnections(fingerprint: String) {
+        val normalized = LinkCrypto.normalizeFingerprint(fingerprint)
+        for ((socket, peerFingerprint) in connectionFingerprints.toMap()) {
+            if (peerFingerprint == normalized) {
+                try {
+                    socket.close()
+                } catch (_: IOException) {
+                    // ignore
+                }
+            }
+        }
+    }
+
+    private fun acceptLoop(socket: SSLServerSocket) {
+        while (running) {
+            try {
+                val client = socket.accept() as SSLSocket
+                connections.add(client)
+                try {
+                    executor.execute { handleConnection(client) }
+                } catch (_: Exception) {
+                    connections.remove(client)
+                    try {
+                        client.close()
+                    } catch (_: IOException) {
+                        // ignore
+                    }
+                }
+            } catch (error: Exception) {
+                if (running) {
+                    callbacks.onServerError("Link accept failed: ${error.message ?: error.javaClass.simpleName}")
+                } else {
+                    break
+                }
+            }
+        }
+    }
+
+    private fun handleConnection(socket: SSLSocket) {
+        var connection: LinkConnection? = null
+        var receiver: LinkTransferReceiver? = null
+        var peer: PairedPeer? = null
+        try {
+            socket.soTimeout = HANDSHAKE_TIMEOUT_MS
+            socket.startHandshake()
+            socket.soTimeout = 0
+            val peerCertificate = socket.session.peerCertificates.firstOrNull() as? X509Certificate
+                ?: throw CertificateException("Client did not present an X.509 certificate")
+            val remoteFingerprint = LinkCrypto.fingerprintOf(peerCertificate)
+            connectionFingerprints[socket] = remoteFingerprint
+            val conn = LinkConnection.fromAcceptedSocket(socket, remoteFingerprint)
+            connection = conn
+
+            conn.setReadTimeout(HANDSHAKE_TIMEOUT_MS)
+            val firstFrame = conn.read()
+            if (firstFrame == null) return
+            if (firstFrame !is LinkFrame.Json) {
+                conn.send(ErrorMessage("protocol_error", "hello must be the first frame"))
+                return
+            }
+            val first = firstFrame.message
+            if (first !is HelloMessage) {
+                conn.send(ErrorMessage("protocol_error", "hello must be the first message"))
+                return
+            }
+            if (first.protocol != LinkProtocol.VERSION) {
+                conn.send(
+                    ErrorMessage(
+                        "unsupported_protocol",
+                        "Protocol version ${first.protocol} is not supported; this peer speaks ${LinkProtocol.VERSION}.",
+                    ),
+                )
+                return
+            }
+            if (first.device.id == localIdentity.deviceId) {
+                conn.send(ErrorMessage("self_connection", "Loopback connection reached the same device."))
+                return
+            }
+            val localDevice = localIdentity.toDevice()
+            val localFingerprint = localIdentity.identity.fingerprint
+            conn.send(
+                HelloMessage(
+                    protocol = LinkProtocol.VERSION,
+                    device = localDevice,
+                    capabilities = LinkProtocol.CAPABILITIES,
+                ),
+            )
+
+            var pairedPeer = peerStore.findByFingerprint(remoteFingerprint)
+            if (pairedPeer == null) {
+                conn.setReadTimeout(PAIRING_WINDOW_MS)
+                val frame = conn.read()
+                conn.setReadTimeout(0)
+                if (frame == null) return
+                val request = (frame as? LinkFrame.Json)?.message as? PairRequestMessage
+                if (request == null) {
+                    conn.send(
+                        ErrorMessage(
+                            "not_paired",
+                            "Pair with Clopsie Link before sending text or files.",
+                        ),
+                    )
+                    return
+                }
+                if (LinkCrypto.normalizeFingerprint(request.fingerprint) !=
+                    LinkCrypto.normalizeFingerprint(remoteFingerprint)
+                ) {
+                    conn.send(
+                        PairRejectMessage(
+                            localDevice,
+                            localFingerprint,
+                            "Request fingerprint does not match the TLS certificate",
+                        ),
+                    )
+                    return
+                }
+                if (!callbacks.verifyPairingCode(request.code)) {
+                    conn.send(
+                        PairRejectMessage(
+                            localDevice,
+                            localFingerprint,
+                            "Invalid or expired pairing code",
+                        ),
+                    )
+                    return
+                }
+                val newPeer = PairedPeer(
+                    id = request.device.id,
+                    name = request.device.name,
+                    platform = request.device.platform,
+                    version = request.device.version,
+                    fingerprint = remoteFingerprint,
+                    host = socket.inetAddress?.hostAddress,
+                    port = null,
+                    pairedAtMs = System.currentTimeMillis(),
+                    lastTransport = LinkTransportKind.LAN.id,
+                )
+                peerStore.upsert(newPeer)
+                pairedPeer = newPeer
+                callbacks.onPeerPaired(newPeer)
+                conn.send(PairAcceptMessage(localDevice, localFingerprint))
+            }
+            val activePeer: PairedPeer = pairedPeer ?: return
+            peer = activePeer
+            conn.setReadTimeout(0)
+
+            val transferReceiver = LinkTransferReceiver(incomingRoot)
+            receiver = transferReceiver
+            val offers = LinkedHashMap<String, OfferMessage>()
+
+            while (running) {
+                val frame = conn.read() ?: break
+                when (frame) {
+                    is LinkFrame.Binary -> {
+                        transferReceiver.writeChunk(frame.transferId, frame.offset, frame.data)
+                        val offer = offers[frame.transferId]
+                        val written = transferReceiver.writtenBytes(frame.transferId) ?: 0L
+                        callbacks.onTransferProgress(activePeer, frame.transferId, written, offer?.size ?: 0L)
+                    }
+                    is LinkFrame.Json -> when (val message = frame.message) {
+                        is PingMessage -> conn.send(PongMessage(message.nonce, System.currentTimeMillis()))
+                        is PongMessage -> Unit
+                        is TextMessage -> callbacks.onTextMessage(activePeer, message)
+                        is OfferMessage -> {
+                            offers[message.transferId] = message
+                            try {
+                                val begin = transferReceiver.begin(message)
+                                callbacks.onTransferStarted(activePeer, message)
+                                conn.send(AcceptMessage(message.transferId, begin.acceptedOffset))
+                            } catch (error: TransferPathException) {
+                                offers.remove(message.transferId)
+                                val reason = error.message ?: "Invalid file path"
+                                callbacks.onTransferFailed(activePeer, message.transferId, reason)
+                                conn.send(RejectMessage(message.transferId, reason))
+                            } catch (error: LinkProtocolException) {
+                                throw error
+                            } catch (error: Exception) {
+                                offers.remove(message.transferId)
+                                val reason = error.message ?: error.javaClass.simpleName
+                                callbacks.onTransferFailed(activePeer, message.transferId, reason)
+                                conn.send(RejectMessage(message.transferId, reason))
+                            }
+                        }
+                        is CompleteMessage -> {
+                            val offer = offers.remove(message.transferId)
+                            try {
+                                val completed = transferReceiver.complete(message.transferId, message.sha256)
+                                callbacks.onTransferCompleted(activePeer, completed, offer)
+                                conn.send(DoneMessage(message.transferId, completed.relativePath))
+                            } catch (error: TransferVerificationException) {
+                                val reason = error.message ?: "Verification failed"
+                                callbacks.onTransferFailed(activePeer, message.transferId, reason)
+                                conn.send(CancelMessage(message.transferId, reason))
+                            }
+                        }
+                        is CancelMessage -> {
+                            offers.remove(message.transferId)
+                            transferReceiver.cancel(message.transferId, deletePart = true)
+                            callbacks.onTransferFailed(activePeer, message.transferId, message.reason)
+                        }
+                        is RejectMessage -> {
+                            offers.remove(message.transferId)
+                            callbacks.onTransferFailed(activePeer, message.transferId, "Peer rejected: ${message.reason}")
+                        }
+                        is ErrorMessage -> {
+                            callbacks.onTransferFailed(activePeer, message.transferId, "${message.code}: ${message.message}")
+                        }
+                        is HelloMessage -> throw LinkProtocolException("Duplicate hello on an open session")
+                        is PairRequestMessage -> conn.send(
+                            ErrorMessage("already_authorized", "This session is already authorized."),
+                        )
+                        is PairAcceptMessage, is PairRejectMessage -> Unit
+                        is AcceptMessage, is DoneMessage -> Unit
+                    }
+                }
+            }
+        } catch (error: LinkProtocolException) {
+            try {
+                connection?.send(ErrorMessage("protocol_error", error.message ?: "Protocol error"))
+            } catch (_: Exception) {
+                // connection may already be gone
+            }
+            callbacks.onTransferFailed(peer, null, error.message ?: "Protocol error")
+        } catch (_: IOException) {
+            // Peer disconnected; partial .part files remain for resume.
+        } catch (error: Exception) {
+            if (running) {
+                callbacks.onServerError(error.message ?: error.javaClass.simpleName)
+            }
+        } finally {
+            try {
+                receiver?.suspendAll()
+            } catch (_: Exception) {
+                // ignore
+            }
+            try {
+                connection?.close()
+            } catch (_: Exception) {
+                // ignore
+            }
+            try {
+                socket.close()
+            } catch (_: IOException) {
+                // ignore
+            }
+            connections.remove(socket)
+            connectionFingerprints.remove(socket)
+        }
+    }
+
+    companion object {
+        private const val HANDSHAKE_TIMEOUT_MS = 10_000
+        private const val PAIRING_WINDOW_MS = 30_000
+    }
+}
