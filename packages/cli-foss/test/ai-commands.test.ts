@@ -179,6 +179,9 @@ describe("ai configure and status", () => {
     await expect(runAiCommand({ ...configureCommand, endpoint: "ftp://example.test" }, context)).rejects.toThrow(
       "http or https",
     );
+    await expect(runAiCommand({ ...configureCommand, endpoint: "http://api.example.test/v1" }, context)).rejects.toThrow(
+      "loopback",
+    );
     await expect(runAiCommand({ ...configureCommand, protocol: "bad protocol" }, context)).rejects.toThrow(
       "--protocol must be one of",
     );

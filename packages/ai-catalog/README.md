@@ -52,12 +52,12 @@ Endpoint path rules:
 
 Exports:
 
-- `validateProviderConfig(input)`: runtime validation of untrusted config. Rejects secret fields, auth headers, credentials/userinfo in URLs, sensitive query keys, secret placeholders, and invalid protocols/headers/limits.
+- `validateProviderConfig(input)`: runtime validation of untrusted config. Rejects secret fields, auth headers, credentials/userinfo in URLs, sensitive query keys, secret placeholders, invalid protocols/headers/limits, and plain `http:` endpoints unless the host is loopback (`localhost`, `127.0.0.1`, or `::1`).
 - `buildProviderUrl(config)`: effective endpoint URL.
 - `buildProviderRequest(config, request, apiKey?)`: pure request builder returning `{ url, method, headers, body }`. Passing `apiKey` is only for direct fetch use; use `executeProviderRequest` for normal calls. `redactHttpRequest(request)` produces a safe diagnostic view.
 - `parseOpenAiChatResponse(payload)`, `parseAnthropicMessagesResponse(payload)`, `parseGeminiGenerateContentResponse(payload)`, `parseProviderResponse(protocol, payload)`: offline response parsers returning `{ text, model?, usage?, finishReason? }`.
 - `inferProviderProtocol({ id?, npm? })`: suggests a protocol from a catalog provider entry; users can still override everything.
-- `executeProviderRequest(config, request, options)`: resolves the secret via the host provider, sends the request with an explicit timeout, parses the response, and redacts the key from returned text. Throws safe `ProviderError` values (`code`, optional `status`, `provider`, `retryable`).
+- `executeProviderRequest(config, request, options)`: resolves the secret via the host provider, sends the request with an explicit timeout, follows at most 5 validated redirects (stripping credential headers cross-origin), streams the reply with a 2 MiB byte cap that aborts as soon as it is exceeded, parses the response, and redacts the key from returned text. Throws safe `ProviderError` values (`code`, optional `status`, `provider`, `retryable`).
 - `testProviderConnection(config, options)`: explicit connection test using injected `fetch` and `secretProvider`, default timeout `DEFAULT_TIMEOUT_MS` (30 s), minimal prompt, bounded output, returns `{ ok, protocol, model, endpoint, latencyMs, reply, responseModel, usage?, finishReason? }`. No network call happens unless this or `analyzeInput`/`executeProviderRequest` is explicitly called.
 
 `options` for execution/connection/analysis:
@@ -128,11 +128,11 @@ API:
 - `modelsDevApiToCatalog(payload)`: validates a live `api.json` object and builds the sorted compact catalog.
 - `parseCatalogSnapshotPayload(payload)`: parses either an api.json object or a compact array snapshot.
 - `serializeCompactCatalog(catalog)` and `sha256Hex(text)`: deterministic serialization and hashing.
-- `refreshCatalog({ dataDir, fetch?, url?, now?, timeoutMs?, signal?, fs?, maxBytes? })`: fetch with timeout, validate fully before touching disk, then transactionally replace snapshot/compact/hash/provenance. Any write/rename failure rolls back all four files to their previous contents. Validation/HTTP/network/timeout failures leave existing files untouched. Returns `{ updated, compactPath, snapshotPath, hashPath, provenancePath, provenance, stats }`.
+- `refreshCatalog({ dataDir, fetch?, url?, now?, timeoutMs?, signal?, fs?, maxBytes? })`: fetch with timeout, a 5-redirect cap, and a streamed 32 MiB byte cap (`timeout`, abort signal, and size overflow cancel the request), validate fully before touching disk, then transactionally replace snapshot/compact/hash/provenance. Any write/rename failure rolls back all four files to their previous contents. Validation/HTTP/network/timeout failure leaves existing files untouched. Returns `{ updated, compactPath, snapshotPath, hashPath, provenancePath, provenance, stats }`.
 - `regenerateCatalogFromSnapshot({ dataDir, snapshotPath?, now?, source?, fs? })`: validates the stored snapshot, regenerates the deterministic compact index, hash, and provenance (preserving existing source/fetchedAt unless overridden), with rollback on write failure.
 - `writeCatalogFromSnapshotText(snapshotText, { dataDir, source?, fetchedAt?, fs? })`: import/validate a local api.json snapshot and write all artifacts.
 - `verifyCatalogArtifacts({ dataDir, fs? })`: checks hash file, provenance versions/counts/hashes, snapshot hash, and deterministic regeneration of the compact index from the snapshot.
-- Errors are `CatalogRefreshError` with codes such as `catalog-validation-failed`, `catalog-http-error`, `catalog-network-error`, `catalog-timeout`, `catalog-write-failed`, `catalog-snapshot-missing`, and `catalog-verify-failed`.
+- Errors are `CatalogRefreshError` with codes such as `catalog-validation-failed`, `catalog-http-error`, `catalog-network-error`, `catalog-timeout`, `catalog-too-large`, `catalog-too-many-redirects`, `catalog-invalid-redirect`, `catalog-write-failed`, `catalog-snapshot-missing`, and `catalog-verify-failed`.
 
 Package scripts (run from `packages/ai-catalog`, or filter with pnpm):
 

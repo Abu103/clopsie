@@ -9,10 +9,18 @@ import {
 import { join } from "node:path";
 import { catalogStats, validateCatalog, type Catalog, type CatalogModel, type CatalogProvider, type CatalogStats } from "./catalog.js";
 import { CatalogRefreshError } from "./errors.js";
-import type { FetchLike } from "./providers.js";
+import {
+  discardResponseBody,
+  fetchWithRedirectLimit,
+  isLoopbackHostname,
+  MAX_HTTP_REDIRECTS,
+  readResponseTextLimited,
+  type FetchLike,
+} from "./http.js";
 import { redactText } from "./secrets.js";
 
 export const MODELS_DEV_API_URL = "https://models.dev/api.json";
+export const DEFAULT_CATALOG_MAX_BYTES = 32 * 1024 * 1024;
 export const COMPACT_CATALOG_FILE = "models-dev.catalog.json";
 export const CATALOG_SNAPSHOT_FILE = "models-dev.snapshot.json";
 export const CATALOG_HASH_FILE = "models-dev.catalog.sha256";
@@ -414,11 +422,34 @@ function resolveFetch(fetchImpl?: FetchLike): FetchLike {
   throw new CatalogRefreshError("no fetch implementation is available; inject fetch in the options", "catalog-network-error");
 }
 
+function validateCatalogFetchUrl(raw: string): URL {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new CatalogRefreshError("catalog refresh URL must be a valid HTTP or HTTPS URL", "invalid-argument");
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new CatalogRefreshError("catalog refresh URL must use http or https", "invalid-argument");
+  }
+  if (url.protocol === "http:" && !isLoopbackHostname(url.hostname)) {
+    throw new CatalogRefreshError(
+      "catalog refresh URL must use https; plain http is only allowed for loopback hosts (localhost, 127.0.0.1, ::1)",
+      "invalid-argument",
+    );
+  }
+  if (url.username !== "" || url.password !== "") {
+    throw new CatalogRefreshError("catalog refresh URL must not contain credentials", "invalid-argument");
+  }
+  return url;
+}
+
 async function fetchCatalogText(options: CatalogRefreshOptions): Promise<{ text: string; url: string }> {
   const url = options.url ?? MODELS_DEV_API_URL;
+  validateCatalogFetchUrl(url);
   const fetchImpl = resolveFetch(options.fetch);
   const timeoutMs = resolveCatalogTimeout(options.timeoutMs);
-  const maxBytes = options.maxBytes ?? 32 * 1024 * 1024;
+  const maxBytes = options.maxBytes ?? DEFAULT_CATALOG_MAX_BYTES;
   if (typeof maxBytes !== "number" || !Number.isFinite(maxBytes) || maxBytes <= 0) {
     throw new CatalogRefreshError("maxBytes must be a positive number", "invalid-argument");
   }
@@ -426,12 +457,20 @@ async function fetchCatalogText(options: CatalogRefreshOptions): Promise<{ text:
   const controller = new AbortController();
   let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const cancelledError = new CatalogRefreshError("catalog refresh was cancelled", "catalog-aborted");
+  let rejectOnAbort: ((error: CatalogRefreshError) => void) | undefined;
+  const abortPromise = options.signal
+    ? new Promise<never>((_resolve, reject) => {
+        rejectOnAbort = reject;
+      })
+    : null;
   const onAbort = (): void => {
     controller.abort();
+    rejectOnAbort?.(cancelledError);
   };
   if (options.signal) {
     if (options.signal.aborted) {
-      throw new CatalogRefreshError("catalog refresh was cancelled", "catalog-aborted");
+      throw cancelledError;
     }
     options.signal.addEventListener("abort", onAbort, { once: true });
   }
@@ -449,27 +488,57 @@ async function fetchCatalogText(options: CatalogRefreshOptions): Promise<{ text:
 
   try {
     const work = (async (): Promise<string> => {
-      const response = await fetchImpl(url, {
-        method: "GET",
-        headers: { Accept: "application/json", "User-Agent": "clopsie-ai-catalog" },
-        signal: controller.signal,
-      });
-      const text = await response.text();
+      const { response } = await fetchWithRedirectLimit(
+        fetchImpl,
+        url,
+        {
+          method: "GET",
+          headers: { Accept: "application/json", "User-Agent": "clopsie-ai-catalog" },
+          signal: controller.signal,
+        },
+        {
+          validateUrl: (next) => {
+            try {
+              validateCatalogFetchUrl(next.toString());
+            } catch (error) {
+              const detail = error instanceof Error ? error.message : String(error);
+              throw new CatalogRefreshError(
+                `models.dev catalog redirect target is not allowed: ${detail}`,
+                "catalog-invalid-redirect",
+              );
+            }
+          },
+          createError: (code, message) =>
+            new CatalogRefreshError(
+              code === "too-many-redirects"
+                ? `models.dev catalog refresh exceeded the maximum of ${MAX_HTTP_REDIRECTS} redirects`
+                : `models.dev catalog refresh redirect failed: ${message}`,
+              code === "too-many-redirects" ? "catalog-too-many-redirects" : "catalog-invalid-redirect",
+            ),
+        },
+      );
       if (!response.ok) {
+        discardResponseBody(response);
         throw new CatalogRefreshError(
           `models.dev catalog refresh failed with HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ""}`,
           "catalog-http-error",
         );
       }
-      if (text.length > maxBytes) {
-        throw new CatalogRefreshError(
-          `models.dev catalog response is too large (${text.length} bytes; maximum ${maxBytes})`,
-          "catalog-too-large",
-        );
-      }
-      return text;
+      return readResponseTextLimited(response, {
+        maxBytes,
+        signal: controller.signal,
+        abort: () => controller.abort(),
+        tooLarge: () =>
+          new CatalogRefreshError(
+            `models.dev catalog response is too large (exceeded maximum ${maxBytes} bytes)`,
+            "catalog-too-large",
+          ),
+      });
     })();
-    const text = await Promise.race([work, timeoutPromise]);
+    const text = await Promise.race(
+      abortPromise ? [work, timeoutPromise, abortPromise] : [work, timeoutPromise],
+    );
+    if (options.signal?.aborted) throw cancelledError;
     return { text, url };
   } catch (error) {
     if (timedOut) throw timeoutError;

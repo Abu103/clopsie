@@ -4,7 +4,6 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   FilePairedPeerStore,
   LinkError,
-  PairingManager,
   type LinkDevice,
   type PairedPeerRecord,
 } from "../src/index.js";
@@ -19,45 +18,6 @@ const phone: LinkDevice = { id: "11111111-1111-4111-8111-111111111111", name: "P
 const pc: LinkDevice = { id: "22222222-2222-4222-8222-222222222222", name: "PC", platform: "windows", version: "0.1.0" };
 const fpA = "a".repeat(64);
 const fpB = "b".repeat(64);
-
-describe("one-time pairing codes", () => {
-  it("generates short numeric codes with a TTL and consumes them once", () => {
-    let now = 1000;
-    const manager = new PairingManager({ now: () => now, ttlMs: 60_000, maxAttempts: 3 });
-    const code = manager.begin();
-    expect(code.code).toMatch(/^\d{6}$/);
-    expect(code.expiresAt).toBe(61_000);
-    expect(manager.hasActiveCode).toBe(true);
-    const result = manager.verify(code.code, phone, fpA.toUpperCase());
-    expect(result).toEqual({ ok: true, device: phone, fingerprint: fpA });
-    expect(manager.hasActiveCode).toBe(false);
-    expect(manager.verify(code.code, phone, fpA)).toMatchObject({ ok: false });
-  });
-
-  it("rejects wrong codes, expires codes, and limits attempts", () => {
-    let now = 1000;
-    const manager = new PairingManager({ now: () => now, ttlMs: 1000, maxAttempts: 2 });
-    const code = manager.begin();
-    expect(manager.verify("000000", phone, fpA)).toMatchObject({ ok: false, reason: "pairing code mismatch" });
-    expect(manager.verify("000000", phone, fpA)).toMatchObject({ ok: false, reason: "too many pairing attempts" });
-    expect(manager.hasActiveCode).toBe(false);
-    expect(manager.verify(code.code, phone, fpA)).toMatchObject({ ok: false });
-
-    const second = manager.begin();
-    now = second.expiresAt;
-    expect(manager.verify(second.code, phone, fpA)).toMatchObject({ ok: false, reason: "pairing code expired" });
-  });
-
-  it("replaces the previous code when begin is called again", () => {
-    const manager = new PairingManager();
-    const first = manager.begin();
-    const second = manager.begin();
-    if (first.code !== second.code) {
-      expect(manager.verify(first.code, phone, fpA)).toMatchObject({ ok: false });
-    }
-    expect(manager.verify(second.code, phone, fpA).ok).toBe(true);
-  });
-});
 
 describe("paired-peer store", () => {
   it("persists, updates, finds, and revokes peers atomically", async () => {

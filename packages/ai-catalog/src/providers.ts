@@ -1,5 +1,14 @@
 import { ProviderError } from "./errors.js";
 import {
+  fetchWithRedirectLimit,
+  isLoopbackHostname,
+  MAX_HTTP_REDIRECTS,
+  readResponseTextLimited,
+  type FetchLike,
+  type FetchLikeInit,
+  type FetchLikeResponse,
+} from "./http.js";
+import {
   assertNoSecretsInConfig,
   redactHeaders,
   redactText,
@@ -16,22 +25,12 @@ export const PROVIDER_PROTOCOLS = [
 
 export type ProviderProtocol = (typeof PROVIDER_PROTOCOLS)[number];
 export type MaxTokensField = "max_tokens" | "max_completion_tokens";
-export type FetchLikeResponse = {
-  ok: boolean;
-  status: number;
-  statusText?: string;
-  text(): Promise<string>;
-};
-export type FetchLikeInit = {
-  method: string;
-  headers: Record<string, string>;
-  body?: string;
-  signal: AbortSignal;
-};
-export type FetchLike = (url: string, init: FetchLikeInit) => Promise<FetchLikeResponse>;
+export type { FetchLike, FetchLikeInit, FetchLikeResponse };
+export { isLoopbackHostname, MAX_HTTP_REDIRECTS };
 
 export const DEFAULT_TIMEOUT_MS = 30_000;
 export const MAX_TIMEOUT_MS = 600_000;
+export const MAX_PROVIDER_RESPONSE_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_ANTHROPIC_VERSION = "2023-06-01";
 
 /** Editable provider connection settings. Never contains an API key value. */
@@ -134,6 +133,33 @@ function requireNonEmptyString(value: unknown, context: string, code = "invalid-
   return value.trim();
 }
 
+function validateProviderUrlPolicy(url: URL, raw: string, label: string): void {
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new ProviderError(`${label} must use http or https`, { code: "invalid-url" });
+  }
+  if (url.protocol === "http:" && !isLoopbackHostname(url.hostname)) {
+    throw new ProviderError(
+      `${label} must use https; plain http is only allowed for loopback hosts (localhost, 127.0.0.1, ::1)`,
+      { code: "invalid-url" },
+    );
+  }
+  if (url.username !== "" || url.password !== "") {
+    throw new ProviderError(`${label} must not contain credentials`, {
+      code: "config-secret-not-allowed",
+    });
+  }
+  if (/[?&](?:key|api_key|apikey|access_token|token|auth)=/i.test(raw)) {
+    throw new ProviderError(`${label} must not contain API keys in query parameters`, {
+      code: "config-secret-not-allowed",
+    });
+  }
+  if (/\{(?:apiKey|key|token|secret)\}/i.test(raw)) {
+    throw new ProviderError(`${label} must not use secret placeholders`, {
+      code: "config-secret-not-allowed",
+    });
+  }
+}
+
 function parseEndpointUrl(endpoint: string): URL {
   let url: URL;
   try {
@@ -143,24 +169,7 @@ function parseEndpointUrl(endpoint: string): URL {
       code: "invalid-url",
     });
   }
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    throw new ProviderError("provider config endpoint must use http or https", { code: "invalid-url" });
-  }
-  if (url.username !== "" || url.password !== "") {
-    throw new ProviderError("provider config endpoint must not contain credentials", {
-      code: "config-secret-not-allowed",
-    });
-  }
-  if (/[?&](?:key|api_key|apikey|access_token|token|auth)=/i.test(endpoint)) {
-    throw new ProviderError("provider config endpoint must not contain API keys in query parameters", {
-      code: "config-secret-not-allowed",
-    });
-  }
-  if (/\{(?:apiKey|key|token|secret)\}/i.test(endpoint)) {
-    throw new ProviderError("provider config endpoint must not use secret placeholders", {
-      code: "config-secret-not-allowed",
-    });
-  }
+  validateProviderUrlPolicy(url, endpoint, "provider config endpoint");
   return url;
 }
 
@@ -719,12 +728,23 @@ async function fetchWithTimeout(
   const controller = new AbortController();
   let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const cancelledError = new ProviderError("provider request was cancelled", {
+    code: "aborted",
+    provider: protocol,
+  });
+  let rejectOnExternalAbort: ((error: ProviderError) => void) | undefined;
+  const abortPromise = externalSignal
+    ? new Promise<never>((_resolve, reject) => {
+        rejectOnExternalAbort = reject;
+      })
+    : null;
   const onExternalAbort = (): void => {
     controller.abort();
+    rejectOnExternalAbort?.(cancelledError);
   };
   if (externalSignal) {
     if (externalSignal.aborted) {
-      throw new ProviderError("provider request was cancelled", { code: "aborted", provider: protocol });
+      throw cancelledError;
     }
     externalSignal.addEventListener("abort", onExternalAbort, { once: true });
   }
@@ -743,16 +763,45 @@ async function fetchWithTimeout(
   const secrets = apiKey ? [apiKey] : [];
   try {
     const work = (async (): Promise<TimedResponse> => {
-      const response = await fetchImpl(request.url, {
-        method: request.method,
-        headers: request.headers,
-        body: request.body,
+      const { response } = await fetchWithRedirectLimit(
+        fetchImpl,
+        request.url,
+        {
+          method: request.method,
+          headers: request.headers,
+          body: request.body,
+          signal: controller.signal,
+        },
+        {
+          validateUrl: (url) => validateProviderUrlPolicy(url, url.toString(), "provider redirect URL"),
+          createError: (code, message) =>
+            new ProviderError(message, {
+              code: code === "too-many-redirects" ? "too-many-redirects" : "invalid-url",
+              provider: protocol,
+            }),
+        },
+      );
+      const text = await readResponseTextLimited(response, {
+        maxBytes: MAX_PROVIDER_RESPONSE_BYTES,
         signal: controller.signal,
+        abort: () => controller.abort(),
+        tooLarge: () =>
+          new ProviderError(
+            `provider response is too large (exceeded maximum ${MAX_PROVIDER_RESPONSE_BYTES} bytes)`,
+            { code: "response-too-large", provider: protocol },
+          ),
+        invalidChunk: () =>
+          new ProviderError("provider response is invalid: unsupported streamed body chunk", {
+            code: "invalid-response",
+            provider: protocol,
+          }),
       });
-      const text = await response.text();
+      if (externalSignal?.aborted) throw cancelledError;
       return { response, text };
     })();
-    return await Promise.race([work, timeoutPromise]);
+    return await Promise.race(
+      abortPromise ? [work, timeoutPromise, abortPromise] : [work, timeoutPromise],
+    );
   } catch (error) {
     if (timedOut) throw timeoutError;
     if (externalSignal?.aborted) {

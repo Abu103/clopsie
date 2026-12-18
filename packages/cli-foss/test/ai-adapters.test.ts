@@ -52,6 +52,12 @@ describe("AI provider config mapping", () => {
     expect(() => resolveProviderEndpoint(anthropicLike, "anthropic-messages", "ftp://example.test")).toThrow(
       "http or https",
     );
+    expect(() => resolveProviderEndpoint(anthropicLike, "anthropic-messages", "http://api.example.test/v1")).toThrow(
+      "loopback",
+    );
+    expect(
+      resolveProviderEndpoint(anthropicLike, "anthropic-messages", "http://localhost:11434/v1"),
+    ).toBe("http://localhost:11434/v1");
   });
 
   it("builds a validated ProviderConfig with a secret reference and no key", () => {

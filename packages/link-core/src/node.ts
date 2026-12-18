@@ -39,7 +39,7 @@ import {
   type DiscoverySourceResult,
 } from "./ladder.js";
 import type { MdnsDiscoveryService } from "./mdns.js";
-import { listLocalInterfaces } from "./network.js";
+import { listLocalInterfaces, normalizeRemoteAddress } from "./network.js";
 import { resolvePathWithin, validateBundleMemberName } from "./paths.js";
 import {
   FilePairedPeerStore,
@@ -1098,11 +1098,26 @@ export class LinkNode extends EventEmitter {
         return;
       }
       const now = Date.now();
+      const remoteHost = normalizeRemoteAddress(socket.remoteAddress);
+      const endpoints: PairedPeerEndpoint[] =
+        remoteHost === undefined
+          ? []
+          : [
+              {
+                transport: "lan",
+                host: remoteHost,
+                port: LINK_DEFAULT_PORT,
+                source: "pairing",
+                lastSeenAt: now,
+              },
+            ];
       const stored = await this.peerStore.add({
         device: result.device,
         fingerprint: result.fingerprint,
         pairedAt: now,
         lastSeenAt: now,
+        ...(remoteHost === undefined ? {} : { lastLan: { host: remoteHost, port: LINK_DEFAULT_PORT } }),
+        ...(endpoints.length > 0 ? { endpoints } : {}),
       });
       this.dispatchPairingSas({ sas: spake2.sas, peerId: stored.device.id, fingerprint: stored.fingerprint });
       await stream.sendControl({

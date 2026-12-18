@@ -88,3 +88,25 @@ const VPN_INTERFACE_RE = /(^|[-_\s])(tailscale|ts\d|wg|wireguard|tun|tap|utun|vp
 export function isVpnInterfaceName(name: string): boolean {
   return VPN_INTERFACE_RE.test(name);
 }
+
+/**
+ * Normalize a socket remote address for use as a persisted peer endpoint.
+ * IPv4-mapped IPv6 addresses (`::ffff:192.0.2.10` or `::ffff:c000:20a`) are
+ * converted to plain dotted IPv4; bracketed IPv6 values lose their brackets.
+ */
+export function normalizeRemoteAddress(address: string | undefined): string | undefined {
+  if (typeof address !== "string") return undefined;
+  let host = address.trim();
+  if (host === "") return undefined;
+  if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+  if (host === "") return undefined;
+  const mappedDotted = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(host);
+  if (mappedDotted) return mappedDotted[1];
+  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(host);
+  if (mappedHex) {
+    const high = Number.parseInt(mappedHex[1], 16);
+    const low = Number.parseInt(mappedHex[2], 16);
+    return `${(high >> 8) & 0xff}.${high & 0xff}.${(low >> 8) & 0xff}.${low & 0xff}`;
+  }
+  return host;
+}

@@ -1,6 +1,6 @@
 /** Paired-peer persistence and one-time pairing codes. */
 
-import { createHash, randomInt, timingSafeEqual } from "node:crypto";
+import { randomInt } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { writeFileAtomic } from "./atomic.js";
 import { LinkError } from "./errors.js";
@@ -364,32 +364,6 @@ export class PairingManager {
     return true;
   }
 
-  /** Verify and consume the active code. Codes are one-time and attempt-limited. */
-  verify(code: string, device: LinkDevice, fingerprint: string): PairingVerifyResult {
-    const active = this.activeCode;
-    if (!active || active.used) return { ok: false, reason: "no active pairing code" };
-    if (this.now() >= active.expiresAt) {
-      this.activeCode = null;
-      return { ok: false, reason: "pairing code expired" };
-    }
-    if (active.attempts >= active.maxAttempts) {
-      this.activeCode = null;
-      return { ok: false, reason: "too many pairing attempts" };
-    }
-    if (!this.checkRateLimit()) return { ok: false, reason: "pairing rate limited" };
-    if (!constantTimeStringEqual(active.code, code)) {
-      active.attempts += 1;
-      if (active.attempts >= active.maxAttempts) {
-        this.activeCode = null;
-        return { ok: false, reason: "too many pairing attempts" };
-      }
-      return { ok: false, reason: "pairing code mismatch" };
-    }
-    active.used = true;
-    this.activeCode = null;
-    return { ok: true, device: { ...device }, fingerprint: normalizeFingerprint(fingerprint) };
-  }
-
   /**
    * Reserve one SPAKE2 attempt against the active invitation. The password
    * (numeric code or QR secret) stays local and is used to derive the SPAKE2
@@ -438,12 +412,6 @@ export class PairingManager {
     this.activeCode = null;
     return { ok: true, device: { ...device }, fingerprint: normalizeFingerprint(fingerprint) };
   }
-}
-
-function constantTimeStringEqual(left: string, right: string): boolean {
-  const leftHash = createHash("sha256").update(left).digest();
-  const rightHash = createHash("sha256").update(right).digest();
-  return timingSafeEqual(leftHash, rightHash);
 }
 
 export const LINK_PAIRING_STORE_VERSION = 1;
