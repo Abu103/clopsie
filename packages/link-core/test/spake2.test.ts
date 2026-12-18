@@ -23,14 +23,14 @@ const RFC_PB =
   "0406557e482bd03097ad0cbaa5df82115460d951e3451962f1eaf4367a420676" +
   "d09857ccbc522686c83d1852abfa8ed6e4a1155cf8f1543ceca528afb591a1e0b7";
 const RFC_TT =
-  "06000000000000007365727665720600000000000000636c69656e74410000000000000004" +
-  "a56fa807caaa53a4d28dbb9853b9815c61a411118a6fe516a8798434751470f9010153ac33" +
-  "d0d5f2047ffdb1a3e42c9b4e6be662766e1eeb4116988ede5f912c4100000000000000406557" +
-  "e482bd03097ad0cbaa5df82115460d951e3451962f1eaf4367a420676d09857ccbc522686c83" +
-  "d1852abfa8ed6e4a1155cf8f1543ceca528afb591a1e0b741000000000000000412af7e89717" +
-  "850671913e6b469ace67bd90a4df8ce45c2af19010175e37eed69f75897996d539356e2fa6a" +
-  "406d528501f907e04d97515fbe83db277b715d332520000000000000002ee57912099d31560" +
-  "b3a44b1184b9b4866e904c49d12ac5042c97dca461b1a5f";
+  "06000000000000007365727665720600000000000000636c69656e74410000000000000004a5" +
+  "6fa807caaa53a4d28dbb9853b9815c61a411118a6fe516a8798434751470f9010153ac33d0d5" +
+  "f2047ffdb1a3e42c9b4e6be662766e1eeb4116988ede5f912c41000000000000000406557e48" +
+  "2bd03097ad0cbaa5df82115460d951e3451962f1eaf4367a420676d09857ccbc522686c83d18" +
+  "52abfa8ed6e4a1155cf8f1543ceca528afb591a1e0b741000000000000000412af7e89717850" +
+  "671913e6b469ace67bd90a4df8ce45c2af19010175e37eed69f75897996d539356e2fa6a406d" +
+  "528501f907e04d97515fbe83db277b715d332520000000000000002ee57912099d31560b3a44" +
+  "b1184b9b4866e904c49d12ac5042c97dca461b1a5f";
 
 describe("SPAKE2 RFC 9382 P256-SHA256-HKDF-HMAC vectors", () => {
   it("matches the RFC 9382 P-256 test vector (A='server', B='client')", () => {
@@ -85,11 +85,25 @@ describe("SPAKE2 RFC 9382 P256-SHA256-HKDF-HMAC vectors", () => {
 });
 
 describe("SPAKE2 wrong code, confirmation MACs, and SAS", () => {
-  function exchange(passwordA: string, passwordB: string, aad = "ctx") {
+  function exchange(passwordA: string, passwordB: string, aad = "ctx", x?: bigint, y?: bigint) {
     const identityA = "client-device";
     const identityB = "host-device";
-    const alice = new Spake2Session({ role: "A", password: passwordA, identityA, identityB, aad });
-    const bob = new Spake2Session({ role: "B", password: passwordB, identityA, identityB, aad });
+    const alice = new Spake2Session({
+      role: "A",
+      password: passwordA,
+      identityA,
+      identityB,
+      aad,
+      ...(x === undefined ? {} : { ephemeralScalar: x }),
+    });
+    const bob = new Spake2Session({
+      role: "B",
+      password: passwordB,
+      identityA,
+      identityB,
+      aad,
+      ...(y === undefined ? {} : { ephemeralScalar: y }),
+    });
     const aliceResult = alice.finish(bob.messageHex);
     const bobResult = bob.finish(alice.messageHex);
     return { alice, bob, aliceResult, bobResult };
@@ -116,8 +130,8 @@ describe("SPAKE2 wrong code, confirmation MACs, and SAS", () => {
   });
 
   it("binds AAD into the key confirmation keys", () => {
-    const one = exchange("123456", "123456", "ctx-one");
-    const two = exchange("123456", "123456", "ctx-two");
+    const one = exchange("123456", "123456", "ctx-one", 7n, 9n);
+    const two = exchange("123456", "123456", "ctx-two", 7n, 9n);
     expect(one.aliceResult.keHex).toBe(two.aliceResult.keHex);
     expect(one.aliceResult.kcAHex).not.toBe(two.aliceResult.kcAHex);
     expect(one.aliceResult.confirmAHex).not.toBe(two.aliceResult.confirmAHex);
