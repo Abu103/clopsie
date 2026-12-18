@@ -258,6 +258,11 @@ describe("AgentBridge over the loopback mock phone bridge", () => {
       ],
       ["n3"],
     );
+    await waitFor(
+      () => fixture.bridge.listDevices().devices[0].latestChangeSeq === 3,
+      2000,
+      "diff snapshot applied",
+    );
     const wait = await fixture.bridge.waitForChange(undefined, 1, 1000);
     expect(wait.changed).toBe(true);
     expect(wait.snapshot?.seq).toBe(3);
@@ -290,6 +295,11 @@ describe("AgentBridge over the loopback mock phone bridge", () => {
     const fixture = await makeFixture();
     await fixture.bridge.connect();
     await fixture.mock.pushEvent({ event: "focus", detail: { ref: "n2" } });
+    await waitFor(
+      () => fixture.bridge.listDevices().devices[0].latestChangeSeq === 2,
+      2000,
+      "focus event applied",
+    );
     expect(fixture.bridge.eventsSince(undefined, 0).count).toBe(1);
 
     fixture.mock.dropConnections();
