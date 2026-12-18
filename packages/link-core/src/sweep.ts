@@ -188,8 +188,8 @@ function normalizeProbeOutcome(
   outcome: SweepProbeResult | boolean | null | undefined,
   elapsedMs: number,
 ): { reachable: boolean; latencyMs?: number; fingerprint?: string } {
+  if (outcome === false || outcome === null || outcome === undefined) return { reachable: false };
   if (outcome === true) return { reachable: true, latencyMs: elapsedMs };
-  if (!outcome || outcome === false) return { reachable: false };
   if (outcome.reachable === false) return { reachable: false };
   const result: { reachable: boolean; latencyMs?: number; fingerprint?: string } = { reachable: true };
   if (typeof outcome.latencyMs === "number" && Number.isFinite(outcome.latencyMs)) {
