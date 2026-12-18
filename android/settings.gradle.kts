@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "Clopsie"
 include(":app")
+include(":benchmark")

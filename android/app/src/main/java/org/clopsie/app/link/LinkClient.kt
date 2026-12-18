@@ -1,5 +1,6 @@
 package org.clopsie.app.link
 
+import androidx.compose.runtime.Immutable
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.util.ArrayDeque
@@ -8,6 +9,7 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
 import kotlin.math.roundToLong
 
+@Immutable
 data class TransportEndpoint(
     val kind: LinkTransportKind,
     val host: String,
@@ -23,6 +25,7 @@ data class LinkSendResult(
     val membersSent: Int = 1,
 )
 
+@Immutable
 data class CandidateMeasurement(
     val endpoint: TransportEndpoint,
     val available: Boolean,

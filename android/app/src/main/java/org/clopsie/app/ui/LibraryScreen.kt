@@ -30,7 +30,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -39,6 +41,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.clopsie.app.AppGraph
 import org.clopsie.app.core.Formats
 import org.clopsie.app.recording.RecordingEntry
@@ -48,9 +53,12 @@ import org.clopsie.app.recording.RecordingShare
 @Composable
 fun LibraryScreen(graph: AppGraph) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val recordings by graph.recordingStore.recordings.collectAsStateWithLifecycle()
+    val loaded by graph.recordingStore.loaded.collectAsStateWithLifecycle()
     var previewEntry by remember { mutableStateOf<RecordingEntry?>(null) }
     var deleteEntry by remember { mutableStateOf<RecordingEntry?>(null) }
+    var deletingId by remember { mutableStateOf<String?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
 
     Column(
@@ -65,13 +73,19 @@ fun LibraryScreen(graph: AppGraph) {
         ) {
             BrandWordmark()
             Spacer(Modifier.weight(1f))
-            StatusPill("${recordings.size} SAVED", if (recordings.isEmpty()) PillTone.NEUTRAL else PillTone.PRIMARY)
+            if (!loaded) {
+                StatusPill("LOADING", PillTone.NEUTRAL)
+            } else {
+                StatusPill("${recordings.size} SAVED", if (recordings.isEmpty()) PillTone.NEUTRAL else PillTone.PRIMARY)
+            }
         }
         ScreenTitle(
             title = "Library",
             subtitle = "Recordings stored on this device, with AREC sidecars ready for Link or AI analysis.",
         )
-        if (recordings.isEmpty()) {
+        if (!loaded) {
+            LoadingSkeletonCard(title = "Library", lines = 4)
+        } else if (recordings.isEmpty()) {
             SectionCard(
                 title = "No recordings yet",
                 subtitle = "Use Record to capture the screen. Finished takes appear here as recording.mp4, " +
@@ -113,38 +127,16 @@ fun LibraryScreen(graph: AppGraph) {
     }
 
     previewEntry?.let { entry ->
-        val arec = graph.recordingStore.readArec(entry)
-        AlertDialog(
-            onDismissRequest = { previewEntry = null },
-            title = { Text("AREC sidecar") },
-            text = {
-                if (arec == null) {
-                    Text("The recording.arec sidecar is missing from app storage.")
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .heightIn(max = 420.dp)
-                            .verticalScroll(rememberScrollState()),
-                    ) {
-                        SelectionContainer {
-                            Text(
-                                text = arec,
-                                style = MaterialTheme.typography.bodySmall,
-                                fontFamily = FontFamily.Monospace,
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { previewEntry = null }) { Text("Close") }
-            },
+        ArecPreviewDialog(
+            graph = graph,
+            entry = entry,
+            onDismiss = { previewEntry = null },
         )
     }
 
     deleteEntry?.let { entry ->
         AlertDialog(
-            onDismissRequest = { deleteEntry = null },
+            onDismissRequest = { if (deletingId == null) deleteEntry = null },
             title = { Text("Delete recording?") },
             text = {
                 Text(
@@ -156,20 +148,75 @@ fun LibraryScreen(graph: AppGraph) {
             confirmButton = {
                 TextButton(
                     onClick = {
-                        graph.recordingStore.delete(entry)
-                        deleteEntry = null
-                        message = "Deleted ${entry.displayName}."
+                        deletingId = entry.id
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                graph.recordingStore.delete(entry)
+                            }
+                            deletingId = null
+                            deleteEntry = null
+                            message = "Deleted ${entry.displayName}."
+                        }
                     },
+                    enabled = deletingId == null,
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
                 ) {
-                    Text("Delete")
+                    Text(if (deletingId == entry.id) "Deleting…" else "Delete")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { deleteEntry = null }) { Text("Cancel") }
+                TextButton(
+                    onClick = { deleteEntry = null },
+                    enabled = deletingId == null,
+                ) {
+                    Text("Cancel")
+                }
             },
         )
     }
+}
+
+@Composable
+private fun ArecPreviewDialog(
+    graph: AppGraph,
+    entry: RecordingEntry,
+    onDismiss: () -> Unit,
+) {
+    val preview by produceState<Pair<Boolean, String?>>(initialValue = false to null, entry.id) {
+        val text = withContext(Dispatchers.IO) { graph.recordingStore.readArec(entry) }
+        value = true to text
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("AREC sidecar") },
+        text = {
+            val (loaded, arec) = preview
+            when {
+                !loaded -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SkeletonLine()
+                    SkeletonLine(widthFraction = 0.8f)
+                    SkeletonLine(widthFraction = 0.6f)
+                }
+                arec == null -> Text("The recording.arec sidecar is missing from app storage.")
+                else -> Box(
+                    modifier = Modifier
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    SelectionContainer {
+                        Text(
+                            text = arec,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        },
+    )
 }
 
 @Composable

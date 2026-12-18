@@ -2,9 +2,13 @@ package org.clopsie.app.recording
 
 import android.content.Context
 import android.net.Uri
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import org.clopsie.app.core.Json
 import org.clopsie.app.core.arr
 import org.clopsie.app.core.buildJson
@@ -26,19 +30,47 @@ import java.io.IOException
 class RecordingStore(context: Context) {
     private val appContext = context.applicationContext
     private val indexFile = File(appContext.filesDir, "recordings/library.json")
-    private val _recordings = MutableStateFlow(readIndex())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val loadLock = Any()
+
+    @Volatile
+    private var loadedOnce = false
+
+    private val _recordings = MutableStateFlow<List<RecordingEntry>>(emptyList())
     val recordings: StateFlow<List<RecordingEntry>> = _recordings.asStateFlow()
 
+    private val _loaded = MutableStateFlow(false)
+    val loaded: StateFlow<Boolean> = _loaded.asStateFlow()
+
+    init {
+        scope.launch { ensureLoadedBlocking() }
+    }
+
+    /** Load the persisted index once, off the main thread. */
+    private fun ensureLoadedBlocking() {
+        if (loadedOnce) return
+        synchronized(loadLock) {
+            if (loadedOnce) return
+            _recordings.value = readIndex()
+            loadedOnce = true
+            _loaded.value = true
+        }
+    }
+
+    /** Blocking; called from recording finalizers and Link operations off the main thread. */
     @Synchronized
     fun add(entry: RecordingEntry) {
+        ensureLoadedBlocking()
         val next = (_recordings.value.filterNot { it.id == entry.id } + entry)
             .sortedByDescending { it.createdAtMs }
         _recordings.value = next
         persist(next)
     }
 
+    /** Blocking disk work; call on Dispatchers.IO. */
     @Synchronized
     fun delete(entry: RecordingEntry) {
+        ensureLoadedBlocking()
         try {
             val path = entry.filePath
             if (!path.isNullOrBlank()) {
@@ -84,12 +116,19 @@ class RecordingStore(context: Context) {
         persist(next)
     }
 
-    fun latest(): RecordingEntry? = _recordings.value.firstOrNull()
+    fun latest(): RecordingEntry? {
+        ensureLoadedBlocking()
+        return _recordings.value.firstOrNull()
+    }
 
-    fun findById(id: String): RecordingEntry? = _recordings.value.firstOrNull { it.id == id }
+    fun findById(id: String): RecordingEntry? {
+        ensureLoadedBlocking()
+        return _recordings.value.firstOrNull { it.id == id }
+    }
 
     fun sidecarFile(entry: RecordingEntry, name: String): File = File(entry.sidecarDir, name)
 
+    /** Blocking disk read; call on Dispatchers.IO. */
     fun readArec(entry: RecordingEntry): String? = try {
         val file = sidecarFile(entry, "recording.arec")
         if (file.isFile) file.readText() else null

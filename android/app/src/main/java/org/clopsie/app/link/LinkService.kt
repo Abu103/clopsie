@@ -10,10 +10,17 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import org.clopsie.app.MainActivity
 import org.clopsie.app.R
+import kotlin.concurrent.thread
 
 /**
  * Optional foreground "available nearby" service with a persistent
@@ -22,6 +29,11 @@ import org.clopsie.app.R
  */
 class LinkService : Service() {
     private val runtime: LinkRuntime by lazy { LinkRuntime.get(this) }
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    private var stopRequested = false
 
     override fun onCreate() {
         super.onCreate()
@@ -30,19 +42,39 @@ class LinkService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            runtime.stopEngine()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            stopRequested = true
+            scope.launch {
+                runtime.stopEngine()
+                mainHandler.post {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+            }
             return START_NOT_STICKY
         }
+        stopRequested = false
         startForegroundCompat(buildNotification("Starting Link listener on port ${LinkProtocol.DEFAULT_PORT}…"))
-        val started = runtime.startEngine()
-        if (!started) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return START_NOT_STICKY
+        // Engine startup binds sockets, reads identity files and queries network interfaces; keep it
+        // off the main thread and report the outcome back to the service lifecycle.
+        scope.launch {
+            val started = runtime.startEngine()
+            if (stopRequested) {
+                if (started) runtime.stopEngine()
+                mainHandler.post {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+                return@launch
+            }
+            mainHandler.post {
+                if (started && !stopRequested) {
+                    notifyListening(runtime.notificationText())
+                } else {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+            }
         }
-        notifyListening(runtime.notificationText())
         return START_STICKY
     }
 
@@ -57,7 +89,14 @@ class LinkService : Service() {
     }
 
     override fun onDestroy() {
-        runtime.stopEngine()
+        stopRequested = true
+        thread(name = "clopsie-link-stop", isDaemon = true) {
+            try {
+                runtime.stopEngine()
+            } catch (_: Exception) {
+                // Best effort during teardown.
+            }
+        }
         super.onDestroy()
     }
 

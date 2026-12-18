@@ -1,5 +1,7 @@
 package org.clopsie.app.privilege
 
+import androidx.compose.runtime.Immutable
+
 /**
  * Pure, JVM-testable models and helpers for the optional privileged recording
  * backends (Shizuku/Sui/compatible forks and direct root via `su`).
@@ -115,6 +117,7 @@ enum class RootStatusKind(val label: String) {
     val isReady: Boolean get() = this == READY
 }
 
+@Immutable
 data class RootStatus(
     val kind: RootStatusKind = RootStatusKind.UNKNOWN,
     val suPath: String? = null,

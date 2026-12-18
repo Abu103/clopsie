@@ -3,7 +3,9 @@ package org.clopsie.app.link
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import androidx.compose.runtime.Immutable
 
+@Immutable
 data class DiscoveredPeer(
     val deviceId: String,
     val name: String,

@@ -1,9 +1,15 @@
 package org.clopsie.app.link
 
 import android.content.Context
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import org.clopsie.app.recording.RecordingStore
 import org.clopsie.app.recording.recordingVideoPayload
 import java.io.File
@@ -15,6 +21,7 @@ import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
+@Immutable
 data class LinkTransferItem(
     val id: String,
     val direction: String,
@@ -27,6 +34,7 @@ data class LinkTransferItem(
     val updatedAtMs: Long = 0L,
 )
 
+@Immutable
 data class LinkTextItem(
     val id: String,
     val direction: String,
@@ -35,10 +43,12 @@ data class LinkTextItem(
     val sentAtMs: Long,
 )
 
+@Immutable
 data class LinkUiState(
     val serviceActive: Boolean = false,
     val serverRunning: Boolean = false,
     val port: Int = LinkProtocol.DEFAULT_PORT,
+    val identityReady: Boolean = false,
     val localDeviceId: String = "",
     val localDeviceName: String = "",
     val localFingerprint: String = "",
@@ -61,18 +71,23 @@ data class LinkUiState(
  * Process-wide Link coordinator shared by the Compose UI and LinkService.
  * Network operations block; call them off the main thread.
  */
+@Stable
 class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, LinkNsdCallbacks {
     private val appContext = context.applicationContext
     private val identityStore = LinkIdentityStore(appContext)
     private val peerStore = LinkPeerStore(appContext)
     private val recordingStore = RecordingStore.get(appContext)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val initLock = Any()
 
-    private val localIdentity: LocalLinkIdentity? = try {
-        identityStore.loadOrCreate()
-    } catch (_: Exception) {
-        null
-    }
-    private val client: LinkClient? = localIdentity?.let { LinkClient(it, peerStore) }
+    @Volatile
+    private var localIdentity: LocalLinkIdentity? = null
+
+    @Volatile
+    private var client: LinkClient? = null
+
+    @Volatile
+    private var initialized = false
 
     private val stateLock = Any()
     private val _state = MutableStateFlow(LinkUiState())
@@ -95,16 +110,43 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
     )
 
     init {
-        val identity = localIdentity
-        _state.value = LinkUiState(
-            port = LinkProtocol.DEFAULT_PORT,
-            localDeviceId = identity?.deviceId.orEmpty(),
-            localDeviceName = identity?.deviceName.orEmpty(),
-            localFingerprint = identity?.identity?.fingerprint.orEmpty(),
-            localAddresses = localIpv4Addresses(),
-            pairedPeers = peerStore.peers.value,
-            serverError = if (identity == null) "Could not initialize the Link device identity." else null,
-        )
+        scope.launch { ensureInitializedBlocking() }
+    }
+
+    /** Loads identity (disk + certificate) and LAN addresses off the main thread, once. */
+    private fun ensureInitializedBlocking() {
+        if (initialized) return
+        synchronized(initLock) {
+            if (initialized) return
+            val identity = try {
+                identityStore.loadOrCreate()
+            } catch (_: Exception) {
+                null
+            }
+            val linkClient = identity?.let { LinkClient(it, peerStore) }
+            localIdentity = identity
+            client = linkClient
+            val addresses = localIpv4Addresses()
+            peerStore.ensureLoadedBlocking()
+            val peers = peerStore.peers.value
+            updateState {
+                it.copy(
+                    port = LinkProtocol.DEFAULT_PORT,
+                    identityReady = true,
+                    localDeviceId = identity?.deviceId.orEmpty(),
+                    localDeviceName = identity?.deviceName.orEmpty(),
+                    localFingerprint = identity?.identity?.fingerprint.orEmpty(),
+                    localAddresses = addresses,
+                    pairedPeers = peers,
+                    serverError = if (identity == null) {
+                        "Could not initialize the Link device identity."
+                    } else {
+                        it.serverError
+                    },
+                )
+            }
+            initialized = true
+        }
     }
 
     private fun updateState(transform: (LinkUiState) -> LinkUiState) {
@@ -116,6 +158,7 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
     @Synchronized
     fun startEngine(): Boolean {
         if (serverActive) return true
+        ensureInitializedBlocking()
         val identity = localIdentity ?: run {
             updateState {
                 it.copy(
@@ -263,8 +306,10 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
     // User actions
     // ---------------------------------------------------------------------
 
-    private fun requireClient(): LinkClient =
-        client ?: throw LinkOperationException("Link identity is unavailable on this device.")
+    private fun requireClient(): LinkClient {
+        ensureInitializedBlocking()
+        return client ?: throw LinkOperationException("Link identity is unavailable on this device.")
+    }
 
     private fun requirePeer(peerId: String): PairedPeer =
         peerStore.findById(peerId) ?: throw LinkOperationException("That peer is no longer paired.")
@@ -275,6 +320,7 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
     }
 
     private fun refreshPeers() {
+        peerStore.ensureLoadedBlocking()
         val peers = peerStore.peers.value
         updateState { it.copy(pairedPeers = peers) }
     }

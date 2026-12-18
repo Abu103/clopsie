@@ -8,16 +8,23 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
@@ -27,6 +34,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -75,25 +84,57 @@ fun ScreenTitle(title: String, subtitle: String) {
     }
 }
 
+/**
+ * Virtualized screen container: composes only visible sections and keeps its
+ * scroll position through [rememberLazyListState] inside the tab's saveable state.
+ */
 @Composable
-fun ScreenColumn(
+fun ScreenList(
     modifier: Modifier = Modifier,
+    state: LazyListState = rememberLazyListState(),
     horizontalPadding: Dp = 20.dp,
-    content: @Composable ColumnScope.() -> Unit,
+    verticalSpacing: Dp = 16.dp,
+    content: LazyListScope.() -> Unit,
 ) {
     Box(
         modifier = modifier.fillMaxSize(),
         contentAlignment = Alignment.TopCenter,
     ) {
-        Column(
+        LazyColumn(
+            state = state,
             modifier = Modifier
                 .widthIn(max = 880.dp)
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = horizontalPadding, vertical = 18.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+                .fillMaxWidth()
+                .fillMaxHeight()
+                .testTag("screen_list"),
+            contentPadding = PaddingValues(horizontal = horizontalPadding, vertical = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(verticalSpacing),
             content = content,
         )
+    }
+}
+
+@Composable
+fun SkeletonLine(
+    modifier: Modifier = Modifier,
+    height: Dp = 14.dp,
+    widthFraction: Float = 1f,
+) {
+    Box(
+        modifier = modifier
+            .fillMaxWidth(widthFraction)
+            .height(height)
+            .clip(RoundedCornerShape(7.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+    )
+}
+
+@Composable
+fun LoadingSkeletonCard(title: String, lines: Int = 3) {
+    SectionCard(title = title, subtitle = "Loading…") {
+        repeat(lines) { index ->
+            SkeletonLine(widthFraction = if (index == lines - 1) 0.6f else 1f)
+        }
     }
 }
 

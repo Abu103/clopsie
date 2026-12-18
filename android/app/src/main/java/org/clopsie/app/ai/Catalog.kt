@@ -1,5 +1,6 @@
 package org.clopsie.app.ai
 
+import androidx.compose.runtime.Immutable
 import org.clopsie.app.core.Json
 import org.clopsie.app.core.JsonException
 import org.clopsie.app.core.JsonValue
@@ -16,11 +17,13 @@ import org.clopsie.app.core.requireArray
 import org.clopsie.app.core.requireString
 import org.clopsie.app.core.strings
 
+@Immutable
 data class CatalogModel(
     val id: String,
     val name: String,
 )
 
+@Immutable
 data class CatalogProvider(
     val id: String,
     val name: String,
@@ -30,16 +33,18 @@ data class CatalogProvider(
     val models: List<CatalogModel>,
 )
 
+@Immutable
 data class CatalogSearchHit(
     val provider: CatalogProvider,
     val model: CatalogModel?,
 )
 
+@Immutable
 data class Catalog(
     val providers: List<CatalogProvider>,
 ) {
     val providerCount: Int get() = providers.size
-    val modelCount: Int get() = providers.sumOf { it.models.size }
+    val modelCount: Int by lazy(LazyThreadSafetyMode.PUBLICATION) { providers.sumOf { it.models.size } }
 
     /**
      * Case-insensitive search across provider ids/names and model ids/names.
