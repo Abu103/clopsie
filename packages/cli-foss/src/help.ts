@@ -33,14 +33,16 @@ AI commands:
   clopsie ai analyze <file.arec|text.txt> [--json]
 
 Link commands:
-  clopsie link status [--json]
-  clopsie link devices [--json]
-  clopsie link pair [--port ${LINK_DEFAULT_PORT}]
-  clopsie link listen [--port ${LINK_DEFAULT_PORT}]
-  clopsie link watch [--adb]
-  clopsie link send <path> --to <device> [--transport auto|adb|lan]
-  clopsie link pull [--latest|--all] [--transport auto|adb|lan]
+  clopsie link status [--json] [--state-dir <dir>]
+  clopsie link devices [--json] [--manual <host[:port]>]... [--no-mdns] [--no-adb]
+  clopsie link pair [--port ${LINK_DEFAULT_PORT}] [--code-length <4-12>] [--ttl-ms <ms>] [--timeout-ms <ms>]
+  clopsie link pair --host <host> --code <code> [--fingerprint <sha256>] | --serial <serial>
+  clopsie link listen [--port ${LINK_DEFAULT_PORT}] [--out <dir>] [--timeout-ms <ms>]
+  clopsie link watch [--adb] [--interval-ms <ms>] [--timeout-ms <ms>] [--once] [--out <dir>]
+  clopsie link send <path> --to <device> [--transport auto|adb|lan] [--bundle]
+  clopsie link pull --to <device> [--latest|--all] [--transport auto|adb|lan] [--timeout-ms <ms>]
   clopsie link text <message> --to <device> [--transport auto|adb|lan]
+  Pull in Link v1 is peer-initiated; see clopsie link --help for the limitation.
 
 No account, telemetry, upload, payment, or Clipy server is used.
 AI provider requests and Link transfers happen only on explicit user action.
@@ -83,23 +85,39 @@ Config:
 const LINK_HELP = `clopsie ${VERSION} link - direct phone-to-PC Link (protocol v1)
 
 Usage:
-  clopsie link status [--json] [--transport auto|adb|lan]
-  clopsie link devices [--json] [--transport auto|adb|lan]
-  clopsie link pair [--port ${LINK_DEFAULT_PORT}] [--transport auto|adb|lan]
-  clopsie link listen [--port ${LINK_DEFAULT_PORT}] [--transport auto|adb|lan]
-  clopsie link watch [--adb] [--transport auto|adb|lan]
-  clopsie link send <path> --to <device> [--transport auto|adb|lan]
-  clopsie link pull [--latest|--all] [--transport auto|adb|lan]
+  clopsie link status [--json] [--state-dir <dir>]
+  clopsie link devices [--json] [--manual <host[:port]>]... [--no-mdns] [--no-adb] [--timeout-ms <ms>]
+  clopsie link pair [--port ${LINK_DEFAULT_PORT}] [--code-length <4-12>] [--ttl-ms <ms>] [--timeout-ms <ms>]
+  clopsie link pair --host <host> [--port ${LINK_DEFAULT_PORT}] --code <code> [--fingerprint <sha256>]
+  clopsie link pair --serial <adb-serial> --code <code> [--fingerprint <sha256>]
+  clopsie link listen [--port ${LINK_DEFAULT_PORT}] [--out <dir>] [--timeout-ms <ms>]
+  clopsie link watch [--adb] [--interval-ms <ms>] [--timeout-ms <ms>] [--once] [--out <dir>]
+  clopsie link send <path> --to <device> [--transport auto|adb|lan] [--bundle]
+  clopsie link pull --to <device> [--latest|--all] [--transport auto|adb|lan] [--timeout-ms <ms>] [--out <dir>]
   clopsie link text <message> --to <device> [--transport auto|adb|lan]
 
-Options:
+Common options:
+  --state-dir <dir>    Link state dir (default: CLOPSIE_LINK_STATE_DIR or ~/.clopsie/link)
+  --out <dir>          Destination for received files (default: ~/Clopsie/incoming)
   --transport <mode>   auto (default), adb, or lan
   --port <number>      TCP port for pair/listen (default: ${LINK_DEFAULT_PORT})
-  --adb                Watch using the ADB transport only
-  --to <device>        Target device id or name
-  --latest             Pull the latest recording bundle (default)
-  --all                Pull all new recording bundles
   --json               Print machine-readable output (status, devices)
+
+Pairing:
+  Host mode prints a one-time code, local fingerprint, and endpoint, and waits for
+  a device to pair. Client mode connects with --host/--port or an ADB --serial.
+  --code-length is 4-12 digits; --ttl-ms controls code lifetime.
+
+Receive and transfer:
+  listen accepts incoming files, bundles, and text into the destination dir.
+  send uses sendBundle automatically for a directory and sendFile for a file.
+  watch polls discovery and calls LinkNode.pull for paired peers.
+
+Link v1 pull limitation:
+  Link v1 has no pull-request message. pull and watch can only receive text or
+  offers the peer initiates on connect (for example Android pushing new
+  recordings); --latest/--all cannot request items directly. Do not invent wire
+  messages: the peer must push offers on connect for a true pull.
 
 Transport, pairing, and transfers come from @clopsie/link-core.
 No telemetry, ads, or Clopsie-hosted service is used.`;

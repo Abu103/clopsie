@@ -34,7 +34,7 @@ describe("help text", () => {
     }
   });
 
-  it("documents all link subcommands and transport modes", () => {
+  it("documents link subcommands, transport modes, and the Link v1 pull limitation", () => {
     const help = renderHelp("link");
     for (const line of [
       "clopsie link status",
@@ -47,6 +47,11 @@ describe("help text", () => {
       "clopsie link text",
       "--transport auto|adb|lan",
       "--port 47923",
+      "--state-dir",
+      "--manual",
+      "--once",
+      "Link v1 has no pull-request message",
+      "peer must push offers on connect",
     ]) {
       expect(help).toContain(line);
     }

@@ -1,4 +1,4 @@
-import { LINK_DEFAULT_PORT, type TransportPreference } from "@clopsie/link-core";
+import { LINK_DEFAULT_PORT, isValidFingerprint, type TransportPreference } from "@clopsie/link-core";
 import { parseHeaderArgument } from "./ai/config.js";
 import { analysisFormatForPath, ANALYSIS_FORMAT_ERROR } from "./ai/input.js";
 
@@ -39,14 +39,89 @@ export type AiCommand =
   | { kind: "ai"; action: "analyze"; file: string; json: boolean };
 
 export type LinkCommand =
-  | { kind: "link"; action: "status"; json: boolean; transport: TransportPreference }
-  | { kind: "link"; action: "devices"; json: boolean; transport: TransportPreference }
-  | { kind: "link"; action: "pair"; port: number; transport: TransportPreference }
-  | { kind: "link"; action: "listen"; port: number; transport: TransportPreference }
-  | { kind: "link"; action: "watch"; adb: boolean; transport: TransportPreference }
-  | { kind: "link"; action: "send"; path: string; to: string; transport: TransportPreference }
-  | { kind: "link"; action: "pull"; scope: "latest" | "all"; transport: TransportPreference }
-  | { kind: "link"; action: "text"; message: string; to: string; transport: TransportPreference };
+  | { kind: "link"; action: "status"; json: boolean; transport: TransportPreference; stateDir?: string }
+  | {
+      kind: "link";
+      action: "devices";
+      json: boolean;
+      transport: TransportPreference;
+      stateDir?: string;
+      manual: string[];
+      includeMdns: boolean;
+      includeAdb: boolean;
+      timeoutMs?: number;
+    }
+  | {
+      kind: "link";
+      action: "pair";
+      mode: "host";
+      port: number;
+      transport: TransportPreference;
+      stateDir?: string;
+      codeLength?: number;
+      ttlMs?: number;
+      timeoutMs?: number;
+    }
+  | {
+      kind: "link";
+      action: "pair";
+      mode: "client";
+      port: number;
+      transport: TransportPreference;
+      stateDir?: string;
+      host?: string;
+      serial?: string;
+      code: string;
+      fingerprint?: string;
+      timeoutMs?: number;
+    }
+  | {
+      kind: "link";
+      action: "listen";
+      port: number;
+      transport: TransportPreference;
+      stateDir?: string;
+      out?: string;
+      timeoutMs?: number;
+    }
+  | {
+      kind: "link";
+      action: "watch";
+      adb: boolean;
+      transport: TransportPreference;
+      stateDir?: string;
+      out?: string;
+      intervalMs: number;
+      timeoutMs?: number;
+      once: boolean;
+    }
+  | {
+      kind: "link";
+      action: "send";
+      path: string;
+      to: string;
+      transport: TransportPreference;
+      stateDir?: string;
+      bundle: boolean;
+    }
+  | {
+      kind: "link";
+      action: "pull";
+      to: string;
+      scope: "latest" | "all";
+      transport: TransportPreference;
+      stateDir?: string;
+      out?: string;
+      timeoutMs?: number;
+    }
+  | {
+      kind: "link";
+      action: "text";
+      message: string;
+      to: string;
+      transport: TransportPreference;
+      stateDir?: string;
+    };
 
 const HELP_FLAGS = new Set(["--help", "-h"]);
 const VERSION_FLAGS = new Set(["--version", "-v"]);
@@ -72,6 +147,13 @@ function portNumber(raw: string, flag = "--port"): number {
     throw new Error(`${flag} must be an integer between 1 and 65535`);
   }
   return port;
+}
+
+function positiveInteger(raw: string, flag: string): number {
+  if (!/^\d+$/.test(raw)) throw new Error(`${flag} must be a positive integer`);
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`${flag} must be a positive integer`);
+  return n;
 }
 
 function transportPreference(raw: string): TransportPreference {
@@ -202,12 +284,140 @@ function parseAiArgs(args: string[]): Command {
   throw new Error(`unknown ai command: ${action}`);
 }
 
-interface LinkNoPositionalOptions {
-  json?: boolean;
-  port?: boolean;
-  adb?: boolean;
-  latestAll?: boolean;
-  transport?: boolean;
+interface ScannedLinkArgs {
+  positionals: string[];
+  values: Map<string, string[]>;
+  flags: Set<string>;
+}
+
+function scanLinkArgs(args: string[], valueOptions: readonly string[], booleanOptions: readonly string[]): ScannedLinkArgs {
+  const allowedValues = new Set(valueOptions);
+  const allowedFlags = new Set(booleanOptions);
+  const values = new Map<string, string[]>();
+  const flags = new Set<string>();
+  const positionals: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg.startsWith("--")) {
+      if (allowedFlags.has(arg)) {
+        flags.add(arg);
+      } else if (allowedValues.has(arg)) {
+        const parsed = value(args, i, arg);
+        i += 1;
+        const list = values.get(arg);
+        if (list) list.push(parsed);
+        else values.set(arg, [parsed]);
+      } else {
+        throw new Error(`unknown option: ${arg}`);
+      }
+    } else if (arg.startsWith("-")) {
+      throw new Error(`unknown option: ${arg}`);
+    } else {
+      positionals.push(arg);
+    }
+  }
+  return { positionals, values, flags };
+}
+
+function lastValue(scanned: ScannedLinkArgs, name: string): string | undefined {
+  const list = scanned.values.get(name);
+  return list && list.length > 0 ? list[list.length - 1] : undefined;
+}
+
+function allValues(scanned: ScannedLinkArgs, name: string): string[] {
+  return scanned.values.get(name) ?? [];
+}
+
+function requireNoPositionals(scanned: ScannedLinkArgs, action: string): void {
+  if (scanned.positionals.length > 0) throw new Error(`unexpected argument: ${scanned.positionals[0]} (link ${action})`);
+}
+
+function transportFrom(scanned: ScannedLinkArgs): TransportPreference {
+  const raw = lastValue(scanned, "--transport");
+  return raw === undefined ? "auto" : transportPreference(raw);
+}
+
+function optionalTimeout(scanned: ScannedLinkArgs): number | undefined {
+  const raw = lastValue(scanned, "--timeout-ms");
+  return raw === undefined ? undefined : positiveInteger(raw, "--timeout-ms");
+}
+
+function parsePairArgs(rest: string[]): Command {
+  const scanned = scanLinkArgs(
+    rest,
+    [
+      "--port",
+      "--state-dir",
+      "--transport",
+      "--code-length",
+      "--ttl-ms",
+      "--timeout-ms",
+      "--host",
+      "--serial",
+      "--code",
+      "--fingerprint",
+    ],
+    [],
+  );
+  requireNoPositionals(scanned, "pair");
+  const portRaw = lastValue(scanned, "--port");
+  const port = portRaw === undefined ? LINK_DEFAULT_PORT : portNumber(portRaw);
+  const transport = transportFrom(scanned);
+  const stateDir = lastValue(scanned, "--state-dir");
+  const timeoutMs = optionalTimeout(scanned);
+  const codeLengthRaw = lastValue(scanned, "--code-length");
+  const ttlRaw = lastValue(scanned, "--ttl-ms");
+  const host = lastValue(scanned, "--host");
+  const serial = lastValue(scanned, "--serial");
+  const code = lastValue(scanned, "--code");
+  const fingerprint = lastValue(scanned, "--fingerprint");
+  const clientMode = host !== undefined || serial !== undefined || code !== undefined || fingerprint !== undefined;
+
+  if (clientMode) {
+    if (codeLengthRaw !== undefined || ttlRaw !== undefined) {
+      throw new Error("--code-length and --ttl-ms are only valid in host pairing mode");
+    }
+    if (host !== undefined && serial !== undefined) {
+      throw new Error("--host and --serial cannot be used together");
+    }
+    if (code === undefined) throw new Error("clopsie link pair client mode needs --code <code>");
+    if (host === undefined && serial === undefined) {
+      throw new Error("clopsie link pair client mode needs --host <host> or --serial <adb-serial>");
+    }
+    if (fingerprint !== undefined && !isValidFingerprint(fingerprint)) {
+      throw new Error("--fingerprint must be a 64-character hex SHA-256 fingerprint");
+    }
+    return {
+      kind: "link",
+      action: "pair",
+      mode: "client",
+      port,
+      transport,
+      ...(stateDir === undefined ? {} : { stateDir }),
+      ...(host === undefined ? {} : { host }),
+      ...(serial === undefined ? {} : { serial }),
+      code,
+      ...(fingerprint === undefined ? {} : { fingerprint }),
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    };
+  }
+
+  const codeLength = codeLengthRaw === undefined ? undefined : positiveInteger(codeLengthRaw, "--code-length");
+  if (codeLength !== undefined && (codeLength < 4 || codeLength > 12)) {
+    throw new Error("--code-length must be between 4 and 12");
+  }
+  const ttlMs = ttlRaw === undefined ? undefined : positiveInteger(ttlRaw, "--ttl-ms");
+  return {
+    kind: "link",
+    action: "pair",
+    mode: "host",
+    port,
+    transport,
+    ...(stateDir === undefined ? {} : { stateDir }),
+    ...(codeLength === undefined ? {} : { codeLength }),
+    ...(ttlMs === undefined ? {} : { ttlMs }),
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
+  };
 }
 
 function parseLinkArgs(args: string[]): Command {
@@ -216,116 +426,155 @@ function parseLinkArgs(args: string[]): Command {
   if (action.startsWith("-")) throw new Error(`unknown option for link: ${action}`);
   const rest = args.slice(1);
 
-  const parseNoPositionals = (options: LinkNoPositionalOptions) => {
-    let json = false;
-    let port = LINK_DEFAULT_PORT;
-    let transport: TransportPreference = "auto";
-    let transportSet = false;
-    let adb = false;
-    let latest = false;
-    let all = false;
-    for (let i = 0; i < rest.length; i += 1) {
-      const arg = rest[i];
-      switch (arg) {
-        case "--json":
-          if (!options.json) throw new Error(`unknown option: ${arg}`);
-          json = true;
-          break;
-        case "--port":
-          if (!options.port) throw new Error(`unknown option: ${arg}`);
-          port = portNumber(value(rest, i, arg));
-          i += 1;
-          break;
-        case "--transport":
-          if (!options.transport) throw new Error(`unknown option: ${arg}`);
-          transport = transportPreference(value(rest, i, arg));
-          transportSet = true;
-          i += 1;
-          break;
-        case "--adb":
-          if (!options.adb) throw new Error(`unknown option: ${arg}`);
-          adb = true;
-          break;
-        case "--latest":
-          if (!options.latestAll) throw new Error(`unknown option: ${arg}`);
-          latest = true;
-          break;
-        case "--all":
-          if (!options.latestAll) throw new Error(`unknown option: ${arg}`);
-          all = true;
-          break;
-        default:
-          if (arg.startsWith("-")) throw new Error(`unknown option: ${arg}`);
-          throw new Error(`unexpected argument: ${arg}`);
-      }
-    }
-    if (latest && all) throw new Error("--latest and --all cannot be used together");
-    if (adb && transportSet && transport === "lan") throw new Error("--adb cannot be combined with --transport lan");
-    return { json, port, transport, adb, all };
-  };
-
-  switch (action) {
-    case "status":
-    case "devices": {
-      const parsed = parseNoPositionals({ json: true, transport: true });
-      return action === "status"
-        ? { kind: "link", action: "status", json: parsed.json, transport: parsed.transport }
-        : { kind: "link", action: "devices", json: parsed.json, transport: parsed.transport };
-    }
-    case "pair":
-    case "listen": {
-      const parsed = parseNoPositionals({ port: true, transport: true });
-      return action === "pair"
-        ? { kind: "link", action: "pair", port: parsed.port, transport: parsed.transport }
-        : { kind: "link", action: "listen", port: parsed.port, transport: parsed.transport };
-    }
-    case "watch": {
-      const parsed = parseNoPositionals({ adb: true, transport: true });
-      return { kind: "link", action: "watch", adb: parsed.adb, transport: parsed.transport };
-    }
-    case "pull": {
-      const parsed = parseNoPositionals({ latestAll: true, transport: true });
-      return {
-        kind: "link",
-        action: "pull",
-        scope: parsed.all ? "all" : "latest",
-        transport: parsed.transport,
-      };
-    }
-    case "send":
-    case "text": {
-      let to: string | undefined;
-      let transport: TransportPreference = "auto";
-      const positionals: string[] = [];
-      for (let i = 0; i < rest.length; i += 1) {
-        const arg = rest[i];
-        if (arg === "--to") {
-          to = value(rest, i, arg);
-          i += 1;
-        } else if (arg === "--transport") {
-          transport = transportPreference(value(rest, i, arg));
-          i += 1;
-        } else if (arg.startsWith("-")) {
-          throw new Error(`unknown option: ${arg}`);
-        } else {
-          positionals.push(arg);
-        }
-      }
-      if (positionals.length === 0) {
-        throw new Error(action === "send" ? "clopsie link send needs a path" : "clopsie link text needs a message");
-      }
-      if (!to) throw new Error(`clopsie link ${action} needs --to <device>`);
-      if (action === "send") {
-        if (positionals.length > 1) throw new Error(`unexpected argument: ${positionals[1]}`);
-        return { kind: "link", action: "send", path: positionals[0], to, transport };
-      }
-      const message = positionals.join(" ").trim();
-      if (message === "") throw new Error("clopsie link text needs a message");
-      return { kind: "link", action: "text", message, to, transport };
-    }
-    default:
-      throw new Error(`unknown link command: ${action}`);
+  if (action === "status") {
+    const scanned = scanLinkArgs(rest, ["--state-dir", "--transport"], ["--json"]);
+    requireNoPositionals(scanned, "status");
+    const stateDir = lastValue(scanned, "--state-dir");
+    return {
+      kind: "link",
+      action: "status",
+      json: scanned.flags.has("--json"),
+      transport: transportFrom(scanned),
+      ...(stateDir === undefined ? {} : { stateDir }),
+    };
   }
+
+  if (action === "devices") {
+    const scanned = scanLinkArgs(
+      rest,
+      ["--state-dir", "--transport", "--manual", "--timeout-ms"],
+      ["--json", "--no-mdns", "--no-adb"],
+    );
+    requireNoPositionals(scanned, "devices");
+    const stateDir = lastValue(scanned, "--state-dir");
+    const timeoutMs = optionalTimeout(scanned);
+    return {
+      kind: "link",
+      action: "devices",
+      json: scanned.flags.has("--json"),
+      transport: transportFrom(scanned),
+      ...(stateDir === undefined ? {} : { stateDir }),
+      manual: allValues(scanned, "--manual"),
+      includeMdns: !scanned.flags.has("--no-mdns"),
+      includeAdb: !scanned.flags.has("--no-adb"),
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    };
+  }
+
+  if (action === "pair") return parsePairArgs(rest);
+
+  if (action === "listen") {
+    const scanned = scanLinkArgs(rest, ["--port", "--state-dir", "--transport", "--out", "--timeout-ms"], []);
+    requireNoPositionals(scanned, "listen");
+    const portRaw = lastValue(scanned, "--port");
+    const stateDir = lastValue(scanned, "--state-dir");
+    const out = lastValue(scanned, "--out");
+    const timeoutMs = optionalTimeout(scanned);
+    return {
+      kind: "link",
+      action: "listen",
+      port: portRaw === undefined ? LINK_DEFAULT_PORT : portNumber(portRaw),
+      transport: transportFrom(scanned),
+      ...(stateDir === undefined ? {} : { stateDir }),
+      ...(out === undefined ? {} : { out }),
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    };
+  }
+
+  if (action === "watch") {
+    const scanned = scanLinkArgs(
+      rest,
+      ["--state-dir", "--transport", "--out", "--interval-ms", "--timeout-ms"],
+      ["--adb", "--once"],
+    );
+    requireNoPositionals(scanned, "watch");
+    const stateDir = lastValue(scanned, "--state-dir");
+    const out = lastValue(scanned, "--out");
+    const intervalRaw = lastValue(scanned, "--interval-ms");
+    const intervalMs = intervalRaw === undefined ? 5000 : positiveInteger(intervalRaw, "--interval-ms");
+    const transportRaw = lastValue(scanned, "--transport");
+    const transport = transportFrom(scanned);
+    if (scanned.flags.has("--adb") && transportRaw !== undefined && transport === "lan") {
+      throw new Error("--adb cannot be combined with --transport lan");
+    }
+    const timeoutMs = optionalTimeout(scanned);
+    return {
+      kind: "link",
+      action: "watch",
+      adb: scanned.flags.has("--adb"),
+      transport,
+      ...(stateDir === undefined ? {} : { stateDir }),
+      ...(out === undefined ? {} : { out }),
+      intervalMs,
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      once: scanned.flags.has("--once"),
+    };
+  }
+
+  if (action === "send") {
+    const scanned = scanLinkArgs(rest, ["--to", "--state-dir", "--transport"], ["--bundle"]);
+    if (scanned.positionals.length === 0) throw new Error("clopsie link send needs a path");
+    if (scanned.positionals.length > 1) throw new Error(`unexpected argument: ${scanned.positionals[1]}`);
+    const to = lastValue(scanned, "--to");
+    if (!to) throw new Error("clopsie link send needs --to <device>");
+    const stateDir = lastValue(scanned, "--state-dir");
+    return {
+      kind: "link",
+      action: "send",
+      path: scanned.positionals[0],
+      to,
+      transport: transportFrom(scanned),
+      ...(stateDir === undefined ? {} : { stateDir }),
+      bundle: scanned.flags.has("--bundle"),
+    };
+  }
+
+  if (action === "pull") {
+    const scanned = scanLinkArgs(
+      rest,
+      ["--to", "--state-dir", "--transport", "--out", "--timeout-ms"],
+      ["--latest", "--all"],
+    );
+    requireNoPositionals(scanned, "pull");
+    const to = lastValue(scanned, "--to");
+    if (!to) throw new Error("clopsie link pull needs --to <device>");
+    if (scanned.flags.has("--latest") && scanned.flags.has("--all")) {
+      throw new Error("--latest and --all cannot be used together");
+    }
+    const stateDir = lastValue(scanned, "--state-dir");
+    const out = lastValue(scanned, "--out");
+    const timeoutMs = optionalTimeout(scanned);
+    return {
+      kind: "link",
+      action: "pull",
+      to,
+      scope: scanned.flags.has("--all") ? "all" : "latest",
+      transport: transportFrom(scanned),
+      ...(stateDir === undefined ? {} : { stateDir }),
+      ...(out === undefined ? {} : { out }),
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    };
+  }
+
+  if (action === "text") {
+    const scanned = scanLinkArgs(rest, ["--to", "--state-dir", "--transport"], []);
+    if (scanned.positionals.length === 0) throw new Error("clopsie link text needs a message");
+    const to = lastValue(scanned, "--to");
+    if (!to) throw new Error("clopsie link text needs --to <device>");
+    const message = scanned.positionals.join(" ").trim();
+    if (message === "") throw new Error("clopsie link text needs a message");
+    const stateDir = lastValue(scanned, "--state-dir");
+    return {
+      kind: "link",
+      action: "text",
+      message,
+      to,
+      transport: transportFrom(scanned),
+      ...(stateDir === undefined ? {} : { stateDir }),
+    };
+  }
+
+  throw new Error(`unknown link command: ${action}`);
 }
 
 export function parseArgs(argv: string[]): Command {
