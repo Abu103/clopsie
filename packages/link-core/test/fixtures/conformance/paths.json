@@ -1,0 +1,43 @@
+{
+  "protocol": 1,
+  "sanitizeFileName": [
+    { "input": "../../etc/passwd", "expected": "passwd" },
+    { "input": "C:\\Windows\\system32\\evil.exe", "expected": "evil.exe" },
+    { "input": "..", "expected": "file" },
+    { "input": ".", "expected": "file" },
+    { "input": "", "expected": "file" },
+    { "input": "CON.txt", "expected": "_CON.txt" },
+    { "input": "nul", "expected": "_nul" },
+    { "input": "a<b>c:d?e*f|g.txt", "expected": "a_b_c_d_e_f_g.txt" },
+    { "input": "file.", "expected": "file" },
+    { "input": ".env", "expected": ".env" },
+    { "input": "dot..txt", "expected": "dot..txt" }
+  ],
+  "bundleMemberValid": [
+    { "input": "recording.mp4", "expected": "recording.mp4" },
+    { "input": "extras/notes.txt", "expected": "extras/notes.txt" },
+    { "input": "extra\\sub\\a.json", "expected": "extra/sub/a.json" },
+    { "input": "sub/CON.txt", "expected": "sub/_CON.txt" }
+  ],
+  "bundleMemberInvalid": [
+    "",
+    "/abs.txt",
+    "\\abs.txt",
+    "C:\\abs.txt",
+    "../escape.txt",
+    "a/../../b",
+    "a//b",
+    "./a",
+    "a/./b",
+    "a\b",
+    "a\u0000b",
+    "a/",
+    "/"
+  ],
+  "conflictCandidateNames": [
+    { "input": "recording.mp4", "index": 1, "expected": "recording.mp4" },
+    { "input": "recording.mp4", "index": 2, "expected": "recording (2).mp4" },
+    { "input": "archive.tar.gz", "index": 3, "expected": "archive.tar (3).gz" },
+    { "input": "README", "index": 2, "expected": "README (2)" }
+  ]
+}

@@ -1,0 +1,418 @@
+{
+  "protocol": 1,
+  "valid": [
+    {
+      "name": "hello",
+      "message": {
+        "type": "hello",
+        "protocol": 1,
+        "device": {
+          "id": "11111111-1111-4111-8111-111111111111",
+          "name": "Pixel 10",
+          "platform": "android",
+          "version": "0.1.0"
+        },
+        "capabilities": [
+          "text",
+          "file",
+          "bundle",
+          "resume"
+        ]
+      }
+    },
+    {
+      "name": "ping",
+      "message": {
+        "type": "ping",
+        "nonce": "nonce-1",
+        "sentAt": 1700000000000
+      }
+    },
+    {
+      "name": "pong",
+      "message": {
+        "type": "pong",
+        "nonce": "nonce-1",
+        "sentAt": 1700000000000
+      }
+    },
+    {
+      "name": "pair-request",
+      "message": {
+        "type": "pair.request",
+        "code": "123456",
+        "device": {
+          "id": "11111111-1111-4111-8111-111111111111",
+          "name": "Pixel 10",
+          "platform": "android",
+          "version": "0.1.0"
+        },
+        "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "name": "pair-accept",
+      "message": {
+        "type": "pair.accept",
+        "device": {
+          "id": "22222222-2222-4222-8222-222222222222",
+          "name": "Studio PC",
+          "platform": "windows",
+          "version": "0.1.0"
+        },
+        "fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    },
+    {
+      "name": "pair-reject",
+      "message": {
+        "type": "pair.reject",
+        "device": {
+          "id": "22222222-2222-4222-8222-222222222222",
+          "name": "Studio PC",
+          "platform": "windows",
+          "version": "0.1.0"
+        },
+        "fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "reason": "pairing code mismatch"
+      }
+    },
+    {
+      "name": "text",
+      "message": {
+        "type": "text",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "body": "hello from Clopsie",
+        "sentAt": 1700000000123
+      }
+    },
+    {
+      "name": "offer-file",
+      "message": {
+        "type": "offer",
+        "transferId": "22222222-2222-4222-8222-222222222222",
+        "name": "recording.mp4",
+        "size": 1048576,
+        "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "kind": "file"
+      }
+    },
+    {
+      "name": "offer-bundle",
+      "message": {
+        "type": "offer",
+        "transferId": "33333333-3333-4333-8333-333333333333",
+        "name": "recording.arec",
+        "size": 123,
+        "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "kind": "bundle-member",
+        "bundleId": "11111111-1111-4111-8111-111111111111"
+      }
+    },
+    {
+      "name": "accept",
+      "message": {
+        "type": "accept",
+        "transferId": "22222222-2222-4222-8222-222222222222",
+        "offset": 262144
+      }
+    },
+    {
+      "name": "reject",
+      "message": {
+        "type": "reject",
+        "transferId": "22222222-2222-4222-8222-222222222222",
+        "reason": "declined"
+      }
+    },
+    {
+      "name": "complete",
+      "message": {
+        "type": "complete",
+        "transferId": "22222222-2222-4222-8222-222222222222",
+        "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      }
+    },
+    {
+      "name": "done",
+      "message": {
+        "type": "done",
+        "transferId": "22222222-2222-4222-8222-222222222222",
+        "path": "C:\\Users\\test\\recording.mp4"
+      }
+    },
+    {
+      "name": "cancel",
+      "message": {
+        "type": "cancel",
+        "transferId": "22222222-2222-4222-8222-222222222222",
+        "reason": "user cancelled"
+      }
+    },
+    {
+      "name": "error",
+      "message": {
+        "type": "error",
+        "code": "sha256_mismatch",
+        "message": "digest mismatch",
+        "transferId": "22222222-2222-4222-8222-222222222222"
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "hello-wrong-protocol",
+      "message": {
+        "type": "hello",
+        "protocol": 2,
+        "device": {
+          "id": "11111111-1111-4111-8111-111111111111",
+          "name": "Pixel 10",
+          "platform": "android",
+          "version": "0.1.0"
+        },
+        "capabilities": []
+      },
+      "reason": "unsupported protocol"
+    },
+    {
+      "name": "hello-missing-device",
+      "message": {
+        "type": "hello",
+        "protocol": 1,
+        "capabilities": []
+      },
+      "reason": "device"
+    },
+    {
+      "name": "hello-bad-platform",
+      "message": {
+        "type": "hello",
+        "protocol": 1,
+        "device": {
+          "id": "11111111-1111-4111-8111-111111111111",
+          "name": "Pixel 10",
+          "platform": "ios",
+          "version": "0.1.0"
+        },
+        "capabilities": []
+      },
+      "reason": "platform"
+    },
+    {
+      "name": "ping-missing-sentAt",
+      "message": {
+        "type": "ping",
+        "nonce": "x"
+      },
+      "reason": "sentAt"
+    },
+    {
+      "name": "ping-empty-nonce",
+      "message": {
+        "type": "ping",
+        "nonce": "",
+        "sentAt": 1
+      },
+      "reason": "nonce"
+    },
+    {
+      "name": "text-id-not-uuid",
+      "message": {
+        "type": "text",
+        "id": "not-a-uuid",
+        "body": "hi",
+        "sentAt": 1
+      },
+      "reason": "id"
+    },
+    {
+      "name": "text-body-not-string",
+      "message": {
+        "type": "text",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "body": 5,
+        "sentAt": 1
+      },
+      "reason": "body"
+    },
+    {
+      "name": "pair-request-bad-fingerprint",
+      "message": {
+        "type": "pair.request",
+        "code": "123456",
+        "device": {
+          "id": "11111111-1111-4111-8111-111111111111",
+          "name": "Pixel 10",
+          "platform": "android",
+          "version": "0.1.0"
+        },
+        "fingerprint": "xyz"
+      },
+      "reason": "fingerprint"
+    },
+    {
+      "name": "offer-transfer-id-not-uuid",
+      "message": {
+        "type": "offer",
+        "transferId": "nope",
+        "name": "a.txt",
+        "size": 1,
+        "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "kind": "file"
+      },
+      "reason": "transferId"
+    },
+    {
+      "name": "offer-negative-size",
+      "message": {
+        "type": "offer",
+        "transferId": "22222222-2222-4222-8222-222222222222",
+        "name": "a.txt",
+        "size": -1,
+        "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "kind": "file"
+      },
+      "reason": "size"
+    },
+    {
+      "name": "offer-noninteger-size",
+      "message": {
+        "type": "offer",
+        "transferId": "22222222-2222-4222-8222-222222222222",
+        "name": "a.txt",
+        "size": 1.5,
+        "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "kind": "file"
+      },
+      "reason": "size"
+    },
+    {
+      "name": "offer-bad-sha256",
+      "message": {
+        "type": "offer",
+        "transferId": "22222222-2222-4222-8222-222222222222",
+        "name": "a.txt",
+        "size": 1,
+        "sha256": "abc",
+        "kind": "file"
+      },
+      "reason": "sha256"
+    },
+    {
+      "name": "offer-bad-kind",
+      "message": {
+        "type": "offer",
+        "transferId": "22222222-2222-4222-8222-222222222222",
+        "name": "a.txt",
+        "size": 1,
+        "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "kind": "folder"
+      },
+      "reason": "kind"
+    },
+    {
+      "name": "offer-bundle-member-missing-bundleId",
+      "message": {
+        "type": "offer",
+        "transferId": "22222222-2222-4222-8222-222222222222",
+        "name": "recording.mp4",
+        "size": 1,
+        "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "kind": "bundle-member"
+      },
+      "reason": "bundleId"
+    },
+    {
+      "name": "offer-bad-bundleId",
+      "message": {
+        "type": "offer",
+        "transferId": "22222222-2222-4222-8222-222222222222",
+        "name": "recording.mp4",
+        "size": 1,
+        "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "kind": "bundle-member",
+        "bundleId": "bad"
+      },
+      "reason": "bundleId"
+    },
+    {
+      "name": "accept-negative-offset",
+      "message": {
+        "type": "accept",
+        "transferId": "22222222-2222-4222-8222-222222222222",
+        "offset": -1
+      },
+      "reason": "offset"
+    },
+    {
+      "name": "complete-short-sha256",
+      "message": {
+        "type": "complete",
+        "transferId": "22222222-2222-4222-8222-222222222222",
+        "sha256": "abcd"
+      },
+      "reason": "sha256"
+    },
+    {
+      "name": "done-bad-transfer-id",
+      "message": {
+        "type": "done",
+        "transferId": "bad"
+      },
+      "reason": "transferId"
+    },
+    {
+      "name": "reject-missing-reason",
+      "message": {
+        "type": "reject",
+        "transferId": "22222222-2222-4222-8222-222222222222"
+      },
+      "reason": "reason"
+    },
+    {
+      "name": "cancel-missing-reason",
+      "message": {
+        "type": "cancel",
+        "transferId": "22222222-2222-4222-8222-222222222222"
+      },
+      "reason": "reason"
+    },
+    {
+      "name": "error-empty-code",
+      "message": {
+        "type": "error",
+        "code": "",
+        "message": "x"
+      },
+      "reason": "code"
+    },
+    {
+      "name": "error-bad-transfer-id",
+      "message": {
+        "type": "error",
+        "code": "x",
+        "message": "y",
+        "transferId": "bad"
+      },
+      "reason": "transferId"
+    },
+    {
+      "name": "unknown-type",
+      "message": {
+        "type": "delete-all"
+      },
+      "reason": "unknown control message type"
+    },
+    {
+      "name": "non-object",
+      "message": "hello",
+      "reason": "must be an object"
+    },
+    {
+      "name": "array",
+      "message": [],
+      "reason": "must be an object"
+    }
+  ]
+}
