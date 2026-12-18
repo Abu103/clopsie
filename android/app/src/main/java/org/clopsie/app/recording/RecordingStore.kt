@@ -19,6 +19,7 @@ import org.clopsie.app.core.requireLong
 import org.clopsie.app.core.requireString
 import org.clopsie.app.core.strings
 import org.clopsie.app.link.PayloadSource
+import org.clopsie.app.privilege.EffectiveBackend
 import java.io.File
 import java.io.IOException
 
@@ -42,11 +43,36 @@ class RecordingStore(context: Context) {
             val path = entry.filePath
             if (!path.isNullOrBlank()) {
                 File(path).delete()
-            } else if (entry.mediaUri.startsWith("content://")) {
+            }
+            // Privileged recordings keep a local part-1 copy for Link bundles
+            // AND publish it to MediaStore, so remove both. Pre-Android 10
+            // MediaProjection entries use a FileProvider URI, which is not a
+            // MediaStore item and must not be sent to a resolver delete.
+            if (entry.mediaUri.startsWith("content://media/")) {
                 appContext.contentResolver.delete(Uri.parse(entry.mediaUri), null, null)
             }
         } catch (_: Exception) {
             // The library entry still gets removed even if provider deletion fails.
+        }
+        // Privileged recordings keep chained segments next to part 1; remove them too.
+        for (segmentPath in entry.segmentFiles) {
+            try {
+                val segment = File(segmentPath)
+                segment.delete()
+                segment.parentFile?.delete()
+            } catch (_: Exception) {
+                // ignore
+            }
+        }
+        try {
+            // Only remove a per-recording storage directory, never the shared
+            // public Movies/Clopsie directory.
+            entry.filePath?.let { path ->
+                val parent = File(path).parentFile
+                if (parent?.name == entry.id) parent.delete()
+            }
+        } catch (_: Exception) {
+            // Non-empty directories are left alone by File.delete().
         }
         try {
             File(entry.sidecarDir).deleteRecursively()
@@ -89,6 +115,8 @@ class RecordingStore(context: Context) {
                     entry.filePath?.let { put("file_path", it) }
                     put("sidecar_dir", entry.sidecarDir)
                     put("sha256", entry.sha256)
+                    put("backend", entry.backendId)
+                    put("segment_files", jsonArr(entry.segmentFiles.map { jsonString(it) }))
                     put("warnings", jsonArr(entry.warnings.map { jsonString(it) }))
                 }
             })
@@ -120,6 +148,12 @@ class RecordingStore(context: Context) {
                     sha256 = obj.optString("sha256").orEmpty(),
                     warnings = obj.fields["warnings"]?.let { value ->
                         (value as? org.clopsie.app.core.JsonValue.Arr)?.strings("warnings") ?: emptyList()
+                    } ?: emptyList(),
+                    backendId = obj.optString("backend")
+                        ?: EffectiveBackend.MEDIA_PROJECTION.id,
+                    segmentFiles = obj.fields["segment_files"]?.let { value ->
+                        (value as? org.clopsie.app.core.JsonValue.Arr)?.strings("segment_files")
+                            ?: emptyList()
                     } ?: emptyList(),
                 )
             }.sortedByDescending { it.createdAtMs }

@@ -148,8 +148,9 @@ fun LibraryScreen(graph: AppGraph) {
             title = { Text("Delete recording?") },
             text = {
                 Text(
-                    "This removes ${entry.displayName} from MediaStore or app storage and deletes its " +
-                        "AREC, interactions.json, and capture.json sidecars. This cannot be undone.",
+                    "This removes ${entry.displayName} from MediaStore or app storage, deletes any chained " +
+                        "recording-part-N.mp4 segments, and removes its AREC, interactions.json, and " +
+                        "capture.json sidecars. This cannot be undone.",
                 )
             },
             confirmButton = {

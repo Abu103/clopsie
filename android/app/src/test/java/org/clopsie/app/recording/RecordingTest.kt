@@ -130,6 +130,87 @@ class RecordingTest {
     }
 
     @Test
+    fun mediaProjectionSidecarsIncludeBackendAndEmptySegments() {
+        val input = sampleInput().copy(hasAudio = false, microphoneRequested = false)
+        val parsed = Json.parse(ArecWriter.captureJson(input)).obj()
+        assertEquals("media_projection", parsed.requireString("backend"))
+        assertTrue(parsed.requireArray("segments").items.isEmpty())
+        val text = ArecWriter.arec(input)
+        assertTrue(text.contains("- Source: screen capture (Android MediaProjection)"))
+        assertTrue(text.contains("- Backend: media_projection"))
+        assertFalse(text.contains("Privileged screenrecord capture cannot record the microphone"))
+        assertFalse(text.contains("screenrecord segments"))
+    }
+
+    @Test
+    fun privilegedCaptureJsonRecordsBackendSegmentsAndAudioFalse() {
+        val input = sampleInput().copy(
+            microphoneRequested = false,
+            hasAudio = false,
+            events = emptyList(),
+            warnings = emptyList(),
+            backendId = "shizuku",
+            segments = listOf(
+                RecordingSegmentInfo("recording.mp4", 1, 1_000L),
+                RecordingSegmentInfo("recording-part-2.mp4", 2, 2_000L),
+            ),
+        )
+        val parsed = Json.parse(ArecWriter.captureJson(input)).obj()
+        assertEquals("shizuku", parsed.requireString("backend"))
+        assertEquals(false, parsed.fields["has_audio"]?.let { (it as JsonValue.Bool).value })
+        assertEquals(JsonValue.Bool(false), parsed.fields["audio"])
+        val segments = parsed.requireArray("segments")
+        assertEquals(2, segments.items.size)
+        assertEquals("recording.mp4", segments.items[0].obj().requireString("file"))
+        assertEquals(1L, segments.items[0].obj().requireLong("index"))
+        assertEquals(1_000L, segments.items[0].obj().requireLong("size_bytes"))
+        assertEquals("recording-part-2.mp4", segments.items[1].obj().requireString("file"))
+        assertEquals(2L, segments.items[1].obj().requireLong("index"))
+        assertEquals(2_000L, segments.items[1].obj().requireLong("size_bytes"))
+
+        val text = ArecWriter.arec(input)
+        assertTrue(text.contains("- Backend: shizuku"))
+        assertTrue(text.contains("privileged screenrecord via Shizuku/Sui"))
+        assertTrue(text.contains("Audio: none (privileged screenrecord capture has no microphone track)"))
+        assertTrue(text.contains("Privileged screenrecord capture cannot record the microphone"))
+        assertTrue(text.contains("The video is split into 2 screenrecord segments"))
+        assertTrue(text.contains("[recording-part-2.mp4](recording-part-2.mp4)"))
+    }
+
+    @Test
+    fun privilegedRootSingleSegmentSidecarsStayHonest() {
+        val input = sampleInput().copy(
+            microphoneRequested = false,
+            hasAudio = false,
+            events = emptyList(),
+            warnings = emptyList(),
+            backendId = "root",
+            segments = listOf(RecordingSegmentInfo("recording.mp4", 1, 4_096L)),
+        )
+        val parsed = Json.parse(ArecWriter.captureJson(input)).obj()
+        assertEquals("root", parsed.requireString("backend"))
+        assertEquals(JsonValue.Bool(false), parsed.fields["audio"])
+        assertEquals(1, parsed.requireArray("segments").items.size)
+        val text = ArecWriter.arec(input)
+        assertTrue(text.contains("- Backend: root"))
+        assertTrue(text.contains("privileged screenrecord via root shell"))
+        assertTrue(text.contains("Privileged screenrecord capture cannot record the microphone"))
+        assertFalse(text.contains("The video is split into"))
+        val interactions = Json.parse(ArecWriter.interactionsJson(input)).obj()
+        assertEquals(0, interactions.requireArray("events").items.size)
+        assertTrue(interactions.requireArray("capture_gaps").items.isNotEmpty())
+    }
+
+    @Test
+    fun privilegedSegmentWithAudioFlagStillUsesAudioObjectWhenHasAudioIsTrue() {
+        // Defensive: hasAudio wins for the JSON audio field; privileged captures set false.
+        val input = sampleInput().copy(backendId = "root", hasAudio = true)
+        val parsed = Json.parse(ArecWriter.captureJson(input)).obj()
+        assertEquals("root", parsed.requireString("backend"))
+        assertTrue(parsed.requireObject("audio").requireString("codec") == "aac")
+    }
+
+    @Test
     fun interactionsJsonIsValidAndExplainsGap() {
         val parsed = Json.parse(ArecWriter.interactionsJson(sampleInput())).obj()
         assertEquals("clopsie.interactions.v1", parsed.requireString("schema"))

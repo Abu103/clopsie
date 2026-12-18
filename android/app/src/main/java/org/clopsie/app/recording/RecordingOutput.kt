@@ -37,6 +37,32 @@ class RecordingOutput private constructor(
         }
     }
 
+    /**
+     * Copy an already-written video file (privileged `screenrecord` part 1)
+     * into this output. Call [finish] afterwards to publish it.
+     */
+    fun copyIn(source: File) {
+        val pfd = descriptor
+        if (pfd != null) {
+            try {
+                ParcelFileDescriptor.AutoCloseOutputStream(pfd).use { target ->
+                    source.inputStream().use { input -> input.copyTo(target) }
+                    try {
+                        target.fd.sync()
+                    } catch (_: Exception) {
+                        // sync is best effort
+                    }
+                }
+            } finally {
+                // AutoCloseOutputStream already closed the descriptor.
+                descriptorClosed = true
+            }
+        } else {
+            val target = file ?: throw IOException("Recording output has no destination")
+            source.copyTo(target, overwrite = true)
+        }
+    }
+
     /** Close the writer and publish the MediaStore item. Returns true if published. */
     fun finish(): Boolean {
         try {

@@ -29,6 +29,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -38,6 +39,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -51,8 +53,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.clopsie.app.AppGraph
 import org.clopsie.app.core.Formats
+import org.clopsie.app.privilege.BackendResolver
+import org.clopsie.app.privilege.EffectiveBackend
+import org.clopsie.app.privilege.RecordingBackendPreference
+import org.clopsie.app.privilege.ShizukuStatus
+import org.clopsie.app.recording.PrivilegedRecordingService
 import org.clopsie.app.recording.RecordingConfig
 import org.clopsie.app.recording.RecordingProfile
 import org.clopsie.app.recording.RecordingShare
@@ -64,13 +72,45 @@ fun RecordScreen(graph: AppGraph) {
     val context = LocalContext.current
     val state by graph.recordingState.state.collectAsStateWithLifecycle()
     val settings by graph.settings.settings.collectAsStateWithLifecycle()
+    val shizukuStatus by graph.privilege.shizukuStatus.collectAsStateWithLifecycle()
+    val rootStatus by graph.privilege.rootStatus.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
+    val preference = settings.recordingBackend
+    val effectiveBackend = BackendResolver.resolve(preference, shizukuStatus, rootStatus)
+    val privilegedSelected = effectiveBackend?.isPrivileged == true || preference.isPrivileged
 
     var microphone by rememberSaveable { mutableStateOf(true) }
     var profileId by rememberSaveable { mutableStateOf(settings.defaultProfile.id) }
     val profile = RecordingProfile.fromId(profileId)
     var statusMessage by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingPermissionsStart by remember { mutableStateOf(false) }
+    var pendingPrivilegedBackend by remember { mutableStateOf<EffectiveBackend?>(null) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    LaunchedEffect(preference) {
+        graph.privilege.refreshShizuku()
+        // AUTO includes root after Shizuku, and an explicit ROOT preference
+        // needs a probe; cached so this runs at most once per app process
+        // unless the user forces a refresh.
+        if (preference == RecordingBackendPreference.AUTO ||
+            preference == RecordingBackendPreference.ROOT
+        ) {
+            graph.privilege.refreshRoot()
+        }
+    }
+
+    val startPrivileged: (EffectiveBackend) -> Unit = { backend ->
+        try {
+            PrivilegedRecordingService.start(
+                context,
+                RecordingConfig(profile, microphone = false, backend = backend),
+            )
+            statusMessage = null
+        } catch (error: Exception) {
+            statusMessage = "Could not start privileged recorder: " +
+                (error.message ?: error.javaClass.simpleName)
+        }
+    }
 
     val projectionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -109,6 +149,12 @@ fun RecordScreen(graph: AppGraph) {
     val permissionsLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { result ->
+        val privilegedBackend = pendingPrivilegedBackend
+        pendingPrivilegedBackend = null
+        if (privilegedBackend != null) {
+            startPrivileged(privilegedBackend)
+            return@rememberLauncherForActivityResult
+        }
         if (!pendingPermissionsStart) return@rememberLauncherForActivityResult
         pendingPermissionsStart = false
         val audioOk = !microphone ||
@@ -162,8 +208,88 @@ fun RecordScreen(graph: AppGraph) {
 
         ScreenTitle(
             title = "Record it. Keep it local.",
-            subtitle = "H.264 MP4 capture with optional AAC microphone, saved to Movies/Clopsie with an AREC bundle sidecar.",
+            subtitle = "MediaProjection with optional AAC microphone, or privileged screenrecord via " +
+                "Shizuku/root (silent). Saved to Movies/Clopsie with AREC sidecars.",
         )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "Effective backend",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            StatusPill(
+                label = (effectiveBackend?.label ?: "Needs attention").uppercase(),
+                tone = when {
+                    effectiveBackend == null -> PillTone.ERROR
+                    effectiveBackend.isPrivileged -> PillTone.PRIMARY
+                    else -> PillTone.NEUTRAL
+                },
+            )
+            if (preference != RecordingBackendPreference.AUTO) {
+                StatusPill("PREFERENCE · ${preference.label.uppercase()}", PillTone.TERTIARY)
+            }
+        }
+
+        if (effectiveBackend == null) {
+            SectionCard(
+                title = "Privileged backend is not ready",
+                subtitle = "Your saved backend is ${preference.label}. Clopsie will not silently fall back to MediaProjection.",
+            ) {
+                if (preference == RecordingBackendPreference.SHIZUKU) {
+                    Text(
+                        text = when (shizukuStatus) {
+                            ShizukuStatus.NOT_DETECTED ->
+                                "No Shizuku-compatible service was detected. Install and start Shizuku-Next " +
+                                    "(recommended) or Shizuku+ (alternative), or use Sui/Rikka Shizuku which remain compatible."
+                            ShizukuStatus.NOT_RUNNING ->
+                                "The Shizuku service is not running. Start it, then refresh."
+                            ShizukuStatus.PERMISSION_NEEDED ->
+                                "The Shizuku service is running; grant Clopsie permission to use it."
+                            ShizukuStatus.READY -> "Shizuku is ready; refresh the status."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (shizukuStatus == ShizukuStatus.PERMISSION_NEEDED) {
+                        Button(onClick = { graph.privilege.requestShizukuPermission() }) {
+                            Text("Grant Shizuku permission")
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            if (!graph.privilege.openShizukuApp()) {
+                                statusMessage = "No Shizuku/Sui manager app could be opened. Start it manually, then refresh."
+                            }
+                        },
+                    ) {
+                        Text("Open Shizuku / Sui")
+                    }
+                    TextButton(onClick = { graph.privilege.refreshShizuku() }) {
+                        Text("Refresh Shizuku status")
+                    }
+                } else {
+                    Text(
+                        text = "Root status: ${rootStatus.kind.label}. " +
+                            (rootStatus.detail ?: "Check that su grants root to Clopsie."),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(onClick = { scope.launch { graph.privilege.refreshRoot(force = true) } }) {
+                        Text("Check root again")
+                    }
+                }
+                Text(
+                    text = "To record with MediaProjection instead, change the recording backend in Settings.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
 
         Card(
             modifier = Modifier.fillMaxWidth(),
@@ -194,10 +320,15 @@ fun RecordScreen(graph: AppGraph) {
                 Text(
                     text = when (val current = state) {
                         is RecordingUiState.Recording -> {
-                            val audio = if (current.hasAudio) "microphone on" else "silent"
-                            "Recording · ${current.config.profile.label} · $audio"
+                            val audio = when {
+                                current.hasAudio -> "microphone on"
+                                current.config.backend.isPrivileged -> "no mic"
+                                else -> "silent"
+                            }
+                            "Recording · ${current.config.profile.label} · $audio · ${current.config.backend.label}"
                         }
-                        is RecordingUiState.Starting -> "Preparing MediaProjection and MediaRecorder…"
+                        is RecordingUiState.Starting ->
+                            "Preparing ${current.config.backend.label}…"
                         is RecordingUiState.Stopping -> "Finalizing MP4, checksum, and AREC sidecars…"
                         is RecordingUiState.Saved -> "Saved to Library and Movies/Clopsie"
                         is RecordingUiState.Error -> current.message
@@ -212,10 +343,15 @@ fun RecordScreen(graph: AppGraph) {
                 )
 
                 if (state is RecordingUiState.Recording) {
+                    val recordingBackend = (state as RecordingUiState.Recording).config.backend
                     Button(
                         onClick = {
                             try {
-                                ScreenRecordingService.stop(context)
+                                if (recordingBackend.isPrivileged) {
+                                    PrivilegedRecordingService.stop(context)
+                                } else {
+                                    ScreenRecordingService.stop(context)
+                                }
                             } catch (error: Exception) {
                                 statusMessage = "Could not stop recording: ${error.message ?: error.javaClass.simpleName}"
                             }
@@ -233,11 +369,23 @@ fun RecordScreen(graph: AppGraph) {
                     }
                 } else {
                     Button(
-                        onClick = {
+                        onClick = startButton@{
                             statusMessage = null
                             graph.recordingState.clearFinished()
+                            val backend = effectiveBackend
+                            if (backend == null) {
+                                statusMessage = when (preference) {
+                                    RecordingBackendPreference.SHIZUKU ->
+                                        "Shizuku is not ready (${shizukuStatus.label}). Use the fix actions above."
+                                    RecordingBackendPreference.ROOT ->
+                                        "Root is not ready (${rootStatus.kind.label}). Use the fix actions above."
+                                    else -> "No recording backend is ready."
+                                }
+                                return@startButton
+                            }
                             val missing = ArrayList<String>()
-                            if (microphone && context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+                            if (backend == EffectiveBackend.MEDIA_PROJECTION && microphone &&
+                                context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
                                 PackageManager.PERMISSION_GRANTED
                             ) {
                                 missing.add(Manifest.permission.RECORD_AUDIO)
@@ -249,13 +397,20 @@ fun RecordScreen(graph: AppGraph) {
                                 missing.add(Manifest.permission.POST_NOTIFICATIONS)
                             }
                             if (missing.isNotEmpty()) {
-                                pendingPermissionsStart = true
-                                permissionsLauncher.launch(missing.toTypedArray())
+                                if (backend.isPrivileged) {
+                                    pendingPrivilegedBackend = backend
+                                    permissionsLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+                                } else {
+                                    pendingPermissionsStart = true
+                                    permissionsLauncher.launch(missing.toTypedArray())
+                                }
+                            } else if (backend.isPrivileged) {
+                                startPrivileged(backend)
                             } else {
                                 launchProjection()
                             }
                         },
-                        enabled = !isActive,
+                        enabled = !isActive && effectiveBackend != null,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(58.dp),
@@ -281,8 +436,15 @@ fun RecordScreen(graph: AppGraph) {
                 subtitle = "Saved ${Formats.localDateTime(saved.entry.createdAtMs)} · ${Formats.duration(saved.entry.durationMs)} · ${Formats.bytes(saved.entry.sizeBytes)}",
             ) {
                 Text(
-                    text = "${saved.entry.width}×${saved.entry.height} · ${RecordingProfile.fromId(saved.entry.profile).label}" +
-                        if (saved.entry.hasAudio) " · AAC mic" else " · silent",
+                    text = "${saved.entry.width}×${saved.entry.height} · " +
+                        "${RecordingProfile.fromId(saved.entry.profile).label} · " +
+                        "${EffectiveBackend.fromId(saved.entry.backendId).label}" +
+                        (if (saved.entry.hasAudio) " · AAC mic" else " · silent") +
+                        if (saved.entry.segmentFiles.isNotEmpty()) {
+                            " · ${saved.entry.segmentFiles.size + 1} segments"
+                        } else {
+                            ""
+                        },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -337,7 +499,12 @@ fun RecordScreen(graph: AppGraph) {
 
         SectionCard(
             title = "Microphone",
-            subtitle = "Optional AAC audio at ${RecordingProfile.AUDIO_SAMPLE_RATE} Hz mono, ${RecordingProfile.AUDIO_BITRATE_BPS / 1000} kbps.",
+            subtitle = if (privilegedSelected) {
+                "Privileged screenrecord has no microphone track; this take is silent by design."
+            } else {
+                "Optional AAC audio at ${RecordingProfile.AUDIO_SAMPLE_RATE} Hz mono, " +
+                    "${RecordingProfile.AUDIO_BITRATE_BPS / 1000} kbps."
+            },
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -346,15 +513,19 @@ fun RecordScreen(graph: AppGraph) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Record microphone", style = MaterialTheme.typography.bodyLarge)
                     Text(
-                        text = "Requests RECORD_AUDIO when you start with this on.",
+                        text = if (privilegedSelected) {
+                            "Unavailable with Shizuku or root screenrecord."
+                        } else {
+                            "Requests RECORD_AUDIO when you start with this on."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 Switch(
-                    checked = microphone,
+                    checked = microphone && !privilegedSelected,
                     onCheckedChange = { microphone = it },
-                    enabled = controlsEnabled,
+                    enabled = controlsEnabled && !privilegedSelected,
                 )
             }
             Text(
@@ -374,7 +545,9 @@ fun RecordScreen(graph: AppGraph) {
                 text = "• recording.mp4 in Movies/Clopsie (MediaStore on Android 10+, app storage on Android 8–9)\n" +
                     "• recording.arec — AREC 1.4 document with honest capture gaps\n" +
                     "• interactions.json — empty with a gap note (Android has no global pointer stream)\n" +
-                    "• capture.json — profile, dimensions, codec, rotation/interruption events, warnings",
+                    "• capture.json — backend, segments, profile, dimensions, codec, events, warnings\n" +
+                    "• privileged takes may chain recording-part-N.mp4 segments when a screenrecord " +
+                    "invocation hits an Android per-invocation time cap; Link sends them with part 1",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

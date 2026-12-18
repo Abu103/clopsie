@@ -2,30 +2,64 @@
 
 package org.clopsie.app.ui
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.launch
 import org.clopsie.app.AppGraph
+import org.clopsie.app.privilege.BackendResolver
+import org.clopsie.app.privilege.RecordingBackendPreference
+import org.clopsie.app.privilege.RootStatusKind
+import org.clopsie.app.privilege.ShizukuStatus
 import org.clopsie.app.recording.RecordingProfile
 import org.clopsie.app.settings.ThemeMode
 
 @Composable
 fun SettingsScreen(graph: AppGraph) {
+    val context = LocalContext.current
     val settings by graph.settings.settings.collectAsStateWithLifecycle()
+    val shizukuStatus by graph.privilege.shizukuStatus.collectAsStateWithLifecycle()
+    val rootStatus by graph.privilege.rootStatus.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
     val dynamicColorSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+    var backendMessage by remember { mutableStateOf<String?>(null) }
+    var checkingRoot by remember { mutableStateOf(false) }
+    val effectiveBackend = BackendResolver.resolve(
+        settings.recordingBackend,
+        shizukuStatus,
+        rootStatus,
+    )
+
+    LaunchedEffect(Unit) {
+        graph.privilege.refreshShizuku()
+        // Cached after the first probe; RecordScreen and this screen share it.
+        graph.privilege.refreshRoot()
+    }
 
     ScreenColumn {
         Row(
@@ -38,7 +72,7 @@ fun SettingsScreen(graph: AppGraph) {
         }
         ScreenTitle(
             title = "Settings",
-            subtitle = "Appearance, recording defaults, and what stays on this device.",
+            subtitle = "Appearance, recording defaults, optional privileged backends, and what stays on this device.",
         )
 
         SectionCard(
@@ -97,11 +131,250 @@ fun SettingsScreen(graph: AppGraph) {
         }
 
         SectionCard(
+            title = "Recording backend (power user)",
+            subtitle = "Optional privileged screenrecord backends next to the standard MediaProjection flow. " +
+                "Auto prefers Shizuku/Sui, then root, then MediaProjection. Explicit Shizuku or Root never falls back silently.",
+        ) {
+            Text(
+                text = "Preferred backend",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+            )
+            ChoiceChips(
+                options = RecordingBackendPreference.entries.toList(),
+                selected = settings.recordingBackend,
+                label = { it.label },
+                onSelect = {
+                    backendMessage = null
+                    graph.settings.setRecordingBackend(it)
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Text(
+                text = settings.recordingBackend.description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "Effective now",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                StatusPill(
+                    label = (effectiveBackend?.label ?: "Not ready").uppercase(),
+                    tone = when {
+                        effectiveBackend == null -> PillTone.ERROR
+                        effectiveBackend.isPrivileged -> PillTone.PRIMARY
+                        else -> PillTone.NEUTRAL
+                    },
+                )
+            }
+            if (effectiveBackend == null) {
+                Text(
+                    text = "The selected backend is not ready. Record will show inline fix actions instead of " +
+                        "silently falling back to MediaProjection.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+        }
+
+        SectionCard(
+            title = "Shizuku / Sui / compatible forks",
+            subtitle = "Detected only through the Shizuku binder API (Shizuku.pingBinder()), never by package name, " +
+                "so Shizuku, Sui, HSSkyBoy forks and other compatible servers all work.",
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "Status",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                StatusPill(
+                    label = shizukuStatus.label.uppercase(),
+                    tone = when (shizukuStatus) {
+                        ShizukuStatus.READY -> PillTone.PRIMARY
+                        ShizukuStatus.PERMISSION_NEEDED -> PillTone.TERTIARY
+                        ShizukuStatus.NOT_RUNNING -> PillTone.ERROR
+                        ShizukuStatus.NOT_DETECTED -> PillTone.NEUTRAL
+                    },
+                )
+            }
+            Text(
+                text = shizukuStatusHelp(shizukuStatus),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = "Recommended server: Shizuku-Next (github.com/rushiranpise/Shizuku-Next).\n" +
+                    "Alternative server: Shizuku+ (github.com/thejaustin/ShizukuPlus).\n" +
+                    "Sui, HSSkyBoy forks and the original Rikka Shizuku remain compatible.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        backendMessage = null
+                        graph.privilege.requestShizukuPermission()
+                    },
+                    enabled = shizukuStatus == ShizukuStatus.PERMISSION_NEEDED,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        if (shizukuStatus == ShizukuStatus.READY) {
+                            "Shizuku permission granted"
+                        } else {
+                            "Grant Shizuku permission"
+                        },
+                    )
+                }
+                OutlinedButton(
+                    onClick = {
+                        backendMessage = null
+                        if (!graph.privilege.openShizukuApp()) {
+                            backendMessage = "No Shizuku/Sui manager app could be opened. " +
+                                "Start Shizuku-Next, Shizuku+, Sui or your fork manually."
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Open Shizuku / Sui app")
+                }
+                OutlinedButton(
+                    onClick = {
+                        backendMessage = null
+                        if (!openExternalUrl(context, SHIZUKU_NEXT_URL)) {
+                            backendMessage = "No browser app could open $SHIZUKU_NEXT_URL"
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Open Shizuku-Next (recommended) on GitHub")
+                }
+                OutlinedButton(
+                    onClick = {
+                        backendMessage = null
+                        if (!openExternalUrl(context, SHIZUKU_PLUS_URL)) {
+                            backendMessage = "No browser app could open $SHIZUKU_PLUS_URL"
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Open Shizuku+ (alternative) on GitHub")
+                }
+                TextButton(
+                    onClick = {
+                        backendMessage = null
+                        graph.privilege.refreshShizuku()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Refresh Shizuku status")
+                }
+            }
+        }
+
+        SectionCard(
+            title = "Root (su)",
+            subtitle = "Direct root recording runs screenrecord through su -c. Root stays supported alongside Shizuku and Sui.",
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "Status",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                StatusPill(
+                    label = rootStatus.kind.label.uppercase(),
+                    tone = when (rootStatus.kind) {
+                        RootStatusKind.READY -> PillTone.PRIMARY
+                        RootStatusKind.UNKNOWN -> PillTone.NEUTRAL
+                        RootStatusKind.NOT_FOUND, RootStatusKind.NOT_ROOT -> PillTone.ERROR
+                    },
+                )
+            }
+            Text(
+                text = rootStatus.detail ?: when (rootStatus.kind) {
+                    RootStatusKind.UNKNOWN -> "Not checked yet. Tap Refresh root status to probe su -c id."
+                    RootStatusKind.NOT_FOUND -> "No su binary was found in the usual locations or on PATH."
+                    RootStatusKind.NOT_ROOT -> "su was found, but it did not return uid=0 in time."
+                    RootStatusKind.READY -> "su returned uid=0."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (!rootStatus.suPath.isNullOrBlank()) {
+                Text(
+                    text = "su binary: ${rootStatus.suPath}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Button(
+                onClick = {
+                    if (!checkingRoot) {
+                        checkingRoot = true
+                        scope.launch {
+                            try {
+                                graph.privilege.refreshRoot(force = true)
+                            } finally {
+                                checkingRoot = false
+                            }
+                        }
+                    }
+                },
+                enabled = !checkingRoot,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(if (checkingRoot) "Checking root…" else "Refresh root status")
+            }
+        }
+
+        SectionCard(
+            title = "Privileged capture notes",
+            subtitle = "What Shizuku and root screenrecord can and cannot do.",
+        ) {
+            Text(
+                text = "• No microphone track: privileged screenrecord is always silent; capture.json records " +
+                    "audio=false and the AREC sidecar explains the gap.\n" +
+                    "• Quality: --size and --bit-rate come from the chosen RecordingProfile scaling, with --time-limit 0.\n" +
+                    "• Segments: some Android versions cap a single screenrecord invocation. If one ends on its own " +
+                    "after 60 seconds or more while still recording, Clopsie chains recording-part-N.mp4 segments " +
+                    "and lists them in capture.json and recording.arec.\n" +
+                    "• Storage: root writes into app recordings storage directly; Shizuku shell writes under " +
+                    "/sdcard/Movies/Clopsie and copies into app storage. Part 1 is published to Movies/Clopsie.\n" +
+                    "• Link: a recording bundle sends recording.mp4 (part 1), any later recording-part-N.mp4 " +
+                    "segments, and the AREC sidecars.\n" +
+                    "• Stop: pkill -INT screenrecord, falling back to killall -INT screenrecord.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        MessageText(backendMessage, isError = true)
+
+        SectionCard(
             title = "Privacy and network",
             subtitle = "No telemetry, ads, or hosted Clopsie service.",
         ) {
             Text(
-                text = "• Recording: MediaProjection + MediaRecorder only; saved locally.\n" +
+                text = "• Recording: MediaProjection + MediaRecorder by default; optional privileged screenrecord " +
+                    "through Shizuku/Sui/compatible forks or root (su). Everything is saved locally; privileged " +
+                    "captures have no microphone track.\n" +
                     "• AI: catalog browsing is offline. Test connection and Analyze text/AREC run only on tap. " +
                     "Video MP4 is never uploaded.\n" +
                     "• Link: network and mDNS run only while the Link server is on, and only pinned, paired devices " +
@@ -118,14 +391,42 @@ fun SettingsScreen(graph: AppGraph) {
         ) {
             Text(
                 text = "License: Apache-2.0 for original Clopsie code.\n" +
-                    "Third-party: models.dev catalog data (MIT); AndroidX, Jetpack Compose, Material, Kotlin, " +
-                    "and kotlinx libraries (Apache-2.0). FFmpeg is not bundled with Android.\n" +
+                    "Third-party: models.dev catalog data (MIT); Shizuku-API dev.rikka.shizuku:api and " +
+                    "dev.rikka.shizuku:provider 13.1.5 (MIT, Copyright (c) 2021 RikkaW); AndroidX, Jetpack Compose, " +
+                    "Material, Kotlin, and kotlinx libraries (Apache-2.0). FFmpeg is not bundled with Android.\n" +
                     "Link protocol: version 1 (docs/contracts/link-v1.md).",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }
+}
+
+private const val SHIZUKU_NEXT_URL = "https://github.com/rushiranpise/Shizuku-Next"
+private const val SHIZUKU_PLUS_URL = "https://github.com/thejaustin/ShizukuPlus"
+
+private fun shizukuStatusHelp(status: ShizukuStatus): String = when (status) {
+    ShizukuStatus.NOT_DETECTED ->
+        "No Shizuku-compatible binder was detected. Install and start Shizuku-Next (recommended) or " +
+            "Shizuku+ (alternative), or use Sui, HSSkyBoy or the original Rikka Shizuku which remain compatible."
+    ShizukuStatus.NOT_RUNNING ->
+        "The Shizuku binder is not running. Start the server in the manager app (wireless debugging on " +
+            "Android 11+, or ADB/root), then refresh."
+    ShizukuStatus.PERMISSION_NEEDED ->
+        "The binder is running and waiting for permission. Tap Grant Shizuku permission and approve the prompt. " +
+            "If no prompt appears, enable Clopsie in the manager app's permitted apps."
+    ShizukuStatus.READY ->
+        "The binder is running and Clopsie has permission. Shizuku screenrecord is ready (no microphone track)."
+}
+
+private fun openExternalUrl(context: Context, url: String): Boolean = try {
+    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    context.startActivity(intent)
+    true
+} catch (_: Exception) {
+    false
 }
 
 @Composable
