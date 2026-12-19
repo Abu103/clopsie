@@ -2,7 +2,13 @@ import { describe, expect, it } from "vitest";
 import { buildAdapterContext } from "../src/adapters.js";
 import { pcm16FromBase64, pcm16ToBytesLE, pcm16ToBase64 } from "../src/audio.js";
 import { VisionError } from "../src/errors.js";
-import { MAX_ADAPTER_FRAMES, MAX_FRAMES, MAX_TOTAL_FRAME_BYTES } from "../src/limits.js";
+import {
+  DEFAULT_RETAINED_BYTES,
+  MAX_ADAPTER_FRAMES,
+  MAX_FRAMES,
+  MAX_RETAINED_BYTES,
+  MAX_TOTAL_FRAME_BYTES,
+} from "../src/limits.js";
 import { LiveIngest } from "../src/live-ingest.js";
 import { LiveVisionSession } from "../src/pipeline.js";
 import { FakeAsrProvider, FakeOcrProvider } from "../src/providers.js";
@@ -107,6 +113,8 @@ describe("live ingest from Agent Bridge messages", () => {
     expect(ingest.counts()).toEqual({
       frames: 0,
       evictedFrames: 0,
+      evictedFramesByBytes: 0,
+      retainedBytes: 0,
       audioChunks: 0,
       audioMs: 0,
       a11y: 0,
@@ -238,6 +246,8 @@ describe("live frame retention", () => {
     expect(ingest.counts()).toEqual({
       frames: 0,
       evictedFrames: 0,
+      evictedFramesByBytes: 0,
+      retainedBytes: 0,
       audioChunks: 0,
       audioMs: 0,
       a11y: 0,
@@ -328,6 +338,189 @@ describe("live frame retention", () => {
     }
     for (const thumbnail of result.pack.thumbnails) expect(keyframeIds.has(thumbnail.keyframeId)).toBe(true);
     expect(result.pack.notes.some((note) => note.includes("4 early frames evicted"))).toBe(true);
+    expect(buildAdapterContext(result).keyframes).toHaveLength(result.enriched.length);
+  });
+
+  it("evicts oldest frames by the byte budget while each frame is individually valid", () => {
+    // 8x8 RGBA = 256 bytes per frame. The budget fits exactly 3 frames (768
+    // bytes), while maxFrames stays far above the count, so only the byte
+    // budget can evict. Every frame is individually valid; together they are
+    // over budget, which is the memory-exhaustion case this budget exists for.
+    const ingest = new LiveIngest({ maxFrames: 100, maxRetainedBytes: 768 });
+    const rgba = solidRgba(8, 8, 40);
+    for (let i = 0; i < 10; i += 1) {
+      expect(() => ingest.pushDecodedFrame({ tMs: i, width: 8, height: 8, rgba })).not.toThrow();
+    }
+    const counts = ingest.counts();
+    expect(counts.frames).toBe(3);
+    expect(counts.retainedBytes).toBe(768);
+    expect(counts.evictedFrames).toBe(7);
+    expect(counts.evictedFramesByBytes).toBe(7);
+    expect(ingest.toIngestData().frames.map((frame) => frame.id)).toEqual([
+      "live_0008",
+      "live_0009",
+      "live_0010",
+    ]);
+    expect(ingest.toIngestData().metadata.evictedFramesByBytes).toBe(7);
+  });
+
+  it("evicts by frame count when the byte budget has headroom", () => {
+    const ingest = new LiveIngest({ maxFrames: 3, maxRetainedBytes: 1024 * 1024 });
+    const rgba = solidRgba(8, 8, 40);
+    for (let i = 0; i < 5; i += 1) {
+      ingest.pushDecodedFrame({ tMs: i, width: 8, height: 8, rgba });
+    }
+    const counts = ingest.counts();
+    expect(counts.frames).toBe(3);
+    expect(counts.evictedFrames).toBe(2);
+    expect(counts.evictedFramesByBytes).toBe(0);
+    expect(counts.retainedBytes).toBe(768);
+  });
+
+  it("accounts decoded RGBA plus retained encoded JPEG bytes exactly once", () => {
+    const ingest = new LiveIngest({ maxFrames: 100 });
+    ingest.pushBridgeMessage(screenshot(1, 0, jpegBase64([0, 0, 0])));
+    ingest.pushBridgeMessage(screenshot(2, 1, jpegBase64([255, 255, 255])));
+    const data = ingest.toIngestData();
+    const expected = data.frames.reduce(
+      (sum, frame) => sum + frame.rgba.byteLength + (frame.encodedJpeg?.byteLength ?? 0),
+      0,
+    );
+    expect(ingest.counts().retainedBytes).toBe(expected);
+    for (const frame of data.frames) {
+      expect(frame.rgba.byteLength).toBe(16 * 16 * 4);
+      expect(frame.encodedJpeg?.byteLength).toBeGreaterThan(0);
+    }
+    expect(ingest.counts().retainedBytes).toBeGreaterThan(2 * 16 * 16 * 4);
+  });
+
+  it("evicts bridge screenshots by the byte budget over decoded plus encoded bytes", () => {
+    const probe = new LiveIngest({ maxFrames: 100 });
+    probe.pushBridgeMessage(screenshot(1, 0, jpegBase64([10, 20, 30])));
+    const oneFrameBytes = probe.counts().retainedBytes;
+    expect(oneFrameBytes).toBeGreaterThan(16 * 16 * 4);
+
+    const ingest = new LiveIngest({ maxFrames: 100, maxRetainedBytes: oneFrameBytes });
+    ingest.pushBridgeMessage(screenshot(1, 0, jpegBase64([10, 20, 30])));
+    expect(ingest.counts()).toMatchObject({
+      frames: 1,
+      retainedBytes: oneFrameBytes,
+      evictedFramesByBytes: 0,
+    });
+    ingest.pushBridgeMessage(screenshot(2, 1, jpegBase64([10, 20, 30])));
+    expect(ingest.counts()).toMatchObject({
+      frames: 1,
+      retainedBytes: oneFrameBytes,
+      evictedFrames: 1,
+      evictedFramesByBytes: 1,
+    });
+    expect(ingest.toIngestData().frames.map((frame) => frame.id)).toEqual(["live_0002"]);
+  });
+
+  it("rejects invalid retained-bytes budgets", () => {
+    expect(() => new LiveIngest({ maxRetainedBytes: 0 })).toThrowError(/maxRetainedBytes/);
+    expect(() => new LiveIngest({ maxRetainedBytes: -1 })).toThrowError(/maxRetainedBytes/);
+    expect(() => new LiveIngest({ maxRetainedBytes: 1.5 })).toThrowError(/maxRetainedBytes/);
+    expect(() => new LiveIngest({ maxRetainedBytes: Number.NaN })).toThrowError(/maxRetainedBytes/);
+    expect(() => new LiveIngest({ maxRetainedBytes: Number.POSITIVE_INFINITY })).toThrowError(/maxRetainedBytes/);
+    expect(() => new LiveIngest({ maxRetainedBytes: MAX_RETAINED_BYTES + 1 })).toThrowError(/maxRetainedBytes/);
+    expect(() => new LiveIngest({ maxRetainedBytes: 1 })).not.toThrow();
+    expect(() => new LiveIngest({ maxRetainedBytes: MAX_RETAINED_BYTES })).not.toThrow();
+    expect(DEFAULT_RETAINED_BYTES).toBe(512 * 1024 * 1024);
+    expect(MAX_RETAINED_BYTES).toBe(8 * 1024 * 1024 * 1024);
+  });
+
+  it("frees byte accounting on eviction and returns it to zero on reset", () => {
+    const ingest = new LiveIngest({ maxFrames: 100, maxRetainedBytes: 768 });
+    const rgba = solidRgba(8, 8, 40);
+    for (let i = 0; i < 6; i += 1) {
+      ingest.pushDecodedFrame({ tMs: i, width: 8, height: 8, rgba });
+    }
+    expect(ingest.counts().retainedBytes).toBe(768);
+    expect(ingest.counts().evictedFramesByBytes).toBe(3);
+    ingest.reset();
+    expect(ingest.counts()).toEqual({
+      frames: 0,
+      evictedFrames: 0,
+      evictedFramesByBytes: 0,
+      retainedBytes: 0,
+      audioChunks: 0,
+      audioMs: 0,
+      a11y: 0,
+      transcript: 0,
+    });
+    for (let i = 0; i < 6; i += 1) {
+      ingest.pushDecodedFrame({ tMs: i, width: 8, height: 8, rgba });
+    }
+    expect(ingest.counts()).toMatchObject({
+      frames: 3,
+      evictedFrames: 3,
+      evictedFramesByBytes: 3,
+      retainedBytes: 768,
+    });
+  });
+
+  it("throws in strict mode when a frame would exceed the retained-bytes budget", () => {
+    const ingest = new LiveIngest({ maxFrames: 100, maxRetainedBytes: 768, frameRetention: "strict" });
+    const rgba = solidRgba(8, 8, 40);
+    ingest.pushDecodedFrame({ tMs: 1, width: 8, height: 8, rgba });
+    ingest.pushDecodedFrame({ tMs: 2, width: 8, height: 8, rgba });
+    ingest.pushDecodedFrame({ tMs: 3, width: 8, height: 8, rgba });
+    expect(() => ingest.pushDecodedFrame({ tMs: 4, width: 8, height: 8, rgba })).toThrowError(
+      /retained-bytes budget/,
+    );
+    expect(ingest.counts()).toMatchObject({ frames: 3, evictedFrames: 0, evictedFramesByBytes: 0 });
+  });
+
+  it("leaves no dangling frame reference after byte-budget eviction", async () => {
+    const session = new LiveVisionSession({
+      ingest: { maxFrames: 100, maxRetainedBytes: 1024, originTimestampMs: 0 },
+      pipeline: {
+        gate: { minKeyframeIntervalMs: 0, periodicAnchorMs: 0 },
+        packer: { minThumbnails: 1, maxThumbnails: 3 },
+      },
+    });
+    session.pushBridgeMessage(snapshot(1, 0, [NODE_SETTINGS]));
+    for (let i = 0; i < 8; i += 1) {
+      session.pushDecodedFrame({
+        tMs: 100 + i * 100,
+        width: 8,
+        height: 8,
+        rgba: solidRgba(8, 8, 20 + i * 20),
+        packageName: "com.demo",
+      });
+    }
+    session.pushBridgeMessage({
+      type: "event",
+      seq: 9,
+      timestamp: 900,
+      event: "window",
+      package: "com.demo",
+      detail: { text: "Opened settings" },
+    });
+
+    const result = await session.flush();
+    expect(result.ingest.evictedFrames).toBe(4);
+    expect(result.ingest.evictedFramesByBytes).toBe(4);
+    expect(result.metadata.evictedFramesByBytes).toBe(4);
+    expect(result.frames.map((frame) => frame.id)).toEqual(["live_0005", "live_0006", "live_0007", "live_0008"]);
+
+    const frameIds = new Set(result.frames.map((frame) => frame.id));
+    for (const keyframe of result.keyframes) expect(frameIds.has(keyframe.frameId)).toBe(true);
+    for (const keyframe of result.enriched) expect(frameIds.has(keyframe.frameId)).toBe(true);
+    const keyframeIds = new Set(result.keyframes.map((keyframe) => keyframe.id));
+    for (const event of result.events) {
+      for (const id of event.keyframeIds) expect(keyframeIds.has(id)).toBe(true);
+    }
+    for (const node of result.graph.nodes) {
+      for (const id of node.keyframeIds) expect(keyframeIds.has(id)).toBe(true);
+    }
+    for (const entry of result.pack.timeline) {
+      for (const id of entry.keyframeIds) expect(keyframeIds.has(id)).toBe(true);
+      for (const id of entry.thumbnailKeyframeIds) expect(keyframeIds.has(id)).toBe(true);
+    }
+    for (const thumbnail of result.pack.thumbnails) expect(keyframeIds.has(thumbnail.keyframeId)).toBe(true);
+    expect(result.pack.notes.some((note) => note.includes("4 early frames evicted by the retained-bytes budget"))).toBe(true);
     expect(buildAdapterContext(result).keyframes).toHaveLength(result.enriched.length);
   });
 

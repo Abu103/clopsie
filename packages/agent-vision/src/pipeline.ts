@@ -55,8 +55,10 @@ export interface PipelineOptions {
 
 export interface IngestSummary {
   frameCount: number;
-  /** Frames evicted by rolling retention before analysis. */
+  /** Frames evicted by rolling retention before analysis (count- plus byte-driven). */
   evictedFrames: number;
+  /** Subset of `evictedFrames` evicted by the retained-bytes budget rather than the frame-count cap. */
+  evictedFramesByBytes: number;
   audioChunkCount: number;
   audioMs: number;
   a11yCount: number;
@@ -177,8 +179,9 @@ export async function runVisionPipeline(
   );
   const graph = buildEventGraph(events, options.graph ?? {});
   const evictedFrames = metadata.evictedFrames ?? 0;
+  const evictedFramesByBytes = metadata.evictedFramesByBytes ?? 0;
   const pack = packBudget(
-    { graph, keyframes: enriched, framesById, evictedFrames },
+    { graph, keyframes: enriched, framesById, evictedFrames, evictedFramesByBytes },
     options.packer ?? {},
   );
 
@@ -199,6 +202,7 @@ export async function runVisionPipeline(
     ingest: {
       frameCount: frames.length,
       evictedFrames,
+      evictedFramesByBytes,
       audioChunkCount: audio.length,
       audioMs,
       a11yCount: a11y.length,

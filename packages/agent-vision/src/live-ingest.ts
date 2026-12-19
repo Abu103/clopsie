@@ -5,6 +5,7 @@ import {
 import { VisionError } from "./errors.js";
 import { decodeJpeg } from "./image.js";
 import {
+  DEFAULT_RETAINED_BYTES,
   MAX_A11Y_EVENTS,
   MAX_AUDIO_CHUNK_BYTES,
   MAX_AUDIO_TOTAL_MS,
@@ -12,6 +13,7 @@ import {
   MAX_FRAME_DIMENSION,
   MAX_FRAME_PIXELS,
   MAX_FRAMES,
+  MAX_RETAINED_BYTES,
   MAX_TEXT_CHARS,
   MAX_TRANSCRIPT_SEGMENTS,
   PCM_SAMPLE_RATE,
@@ -47,6 +49,13 @@ export interface LiveIngestOptions {
   maxFrames?: number;
   /** Frame buffer policy at `maxFrames`. Default `rolling`. */
   frameRetention?: FrameRetentionMode;
+  /**
+   * Byte budget for retained frames (decoded RGBA plus retained encoded bytes).
+   * Rolling mode evicts the oldest frames until the incoming frame fits; strict
+   * mode throws instead of evicting. Must be an integer in [1, 8 GiB].
+   * Default `DEFAULT_RETAINED_BYTES` (512 MiB).
+   */
+  maxRetainedBytes?: number;
   maxA11yEvents?: number;
   maxTranscriptSegments?: number;
 }
@@ -82,6 +91,15 @@ const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 
 function invalid(message: string): VisionError {
   return new VisionError("invalid_argument", message);
+}
+
+/**
+ * Bytes a retained frame contributes to the budget: decoded RGBA plus the
+ * encoded JPEG kept alongside it (bridge screenshots only). Both buffers are
+ * distinct, so this never double-counts a pixel.
+ */
+function retainedFrameBytes(frame: VisualFrame): number {
+  return frame.rgba.byteLength + (frame.encodedJpeg?.byteLength ?? 0);
 }
 
 function requireRecord(value: unknown, name: string): Record<string, unknown> {
@@ -236,8 +254,16 @@ function cloneTranscriptSegment(raw: unknown): TranscriptSegment {
  *
  * Frames use a rolling window by default: when `maxFrames` is reached the oldest
  * frame is evicted and counted (`counts().evictedFrames`) instead of throwing.
- * `frameRetention: "strict"` restores the hard cap for replay. The worst-case
- * retained memory at the defaults is documented in the package README.
+ * `frameRetention: "strict"` restores the hard cap for replay.
+ *
+ * Retained frames are also bounded by a byte budget (`maxRetainedBytes`,
+ * default 512 MiB): each frame is accounted as decoded RGBA plus retained
+ * encoded bytes, and rolling mode evicts the oldest frames until the incoming
+ * frame fits. Byte-driven evictions are counted separately in
+ * `counts().evictedFramesByBytes` so callers can tell a size-budget eviction
+ * from a count-cap eviction. Strict mode enforces the byte budget by throwing
+ * rather than evicting. The worst-case retained memory at the defaults is
+ * documented in the package README.
  */
 export class LiveIngest {
   private readonly source: LiveSource;
@@ -255,6 +281,8 @@ export class LiveIngest {
   private lastSnapshotTextKey: string | undefined;
   private frameCounter = 0;
   private evictedFrames = 0;
+  private evictedFramesByBytes = 0;
+  private retainedBytes = 0;
   private audioClockMs = 0;
   private totalAudioMs = 0;
 
@@ -265,6 +293,17 @@ export class LiveIngest {
     if (frameRetention !== "rolling" && frameRetention !== "strict") {
       throw invalid('frameRetention must be "rolling" or "strict"');
     }
+    const maxRetainedBytes = options.maxRetainedBytes ?? DEFAULT_RETAINED_BYTES;
+    if (
+      typeof maxRetainedBytes !== "number" ||
+      !Number.isInteger(maxRetainedBytes) ||
+      maxRetainedBytes < 1 ||
+      maxRetainedBytes > MAX_RETAINED_BYTES
+    ) {
+      throw invalid(
+        `maxRetainedBytes must be an integer between 1 and ${MAX_RETAINED_BYTES}`,
+      );
+    }
     this.options = {
       source: this.source,
       maxScreenshotBytes: options.maxScreenshotBytes ?? MAX_FRAME_BYTES,
@@ -273,6 +312,7 @@ export class LiveIngest {
       maxTotalAudioMs: options.maxTotalAudioMs ?? MAX_AUDIO_TOTAL_MS,
       maxFrames: options.maxFrames ?? MAX_FRAMES,
       frameRetention,
+      maxRetainedBytes,
       maxA11yEvents: options.maxA11yEvents ?? MAX_A11Y_EVENTS,
       maxTranscriptSegments: options.maxTranscriptSegments ?? MAX_TRANSCRIPT_SEGMENTS,
     };
@@ -285,23 +325,63 @@ export class LiveIngest {
   }
 
   /**
-   * Make room for one more frame. Strict mode keeps the original hard cap;
-   * rolling mode (the default) evicts the oldest frame in arrival order and
-   * counts it. Frames are the only owner of frame ids in the ingest: keyframes,
-   * episodes and graph nodes are derived at flush time from the frames still
-   * retained, so eviction cannot leave a dangling reference behind.
+   * Evict the oldest retained frame and free its accounting. `byBytes` marks
+   * evictions driven by the byte budget rather than the frame-count cap, so
+   * counters and the packer note can name the limit honestly.
    */
-  private reserveFrameSlot(): void {
+  private evictOldestFrame(byBytes: boolean): void {
+    const frame = this.frames.shift();
+    if (frame === undefined) return;
+    this.retainedBytes -= retainedFrameBytes(frame);
+    this.evictedFrames += 1;
+    if (byBytes) this.evictedFramesByBytes += 1;
+  }
+
+  /**
+   * Make room for one more frame worth `incomingBytes`. Two limits apply:
+   *
+   * - The frame-count cap `maxFrames`. Strict mode keeps the original hard
+   *   throw; rolling mode (the default) evicts the oldest frame in arrival
+   *   order and counts it as a count-driven eviction.
+   * - The byte budget `maxRetainedBytes` over decoded RGBA plus retained
+   *   encoded bytes. Rolling mode evicts oldest-first until the incoming frame
+   *   fits and counts each as a byte-driven eviction; strict mode throws rather
+   *   than evicting, preserving its no-eviction contract while still bounding
+   *   memory. A single frame larger than the whole budget is retained anyway
+   *   (rolling), since per-frame limits already bound it and dropping the only
+   *   frame would lose data; the accounting stays exact.
+   *
+   * Frames are the only owner of frame ids in the ingest: keyframes, episodes
+   * and graph nodes are derived at flush time from the frames still retained,
+   * so eviction cannot leave a dangling reference behind.
+   */
+  private reserveFrameSlot(incomingBytes: number): void {
     const maxFrames = this.options.maxFrames;
     if (maxFrames < 1) {
       throw new VisionError("too_many_items", `session exceeds ${maxFrames} frames`);
     }
-    if (this.frames.length < maxFrames) return;
-    if (this.options.frameRetention === "strict") {
-      throw new VisionError("too_many_items", `session exceeds ${maxFrames} frames`);
+    const strict = this.options.frameRetention === "strict";
+    if (this.frames.length >= maxFrames) {
+      if (strict) {
+        throw new VisionError("too_many_items", `session exceeds ${maxFrames} frames`);
+      }
+      this.evictOldestFrame(false);
     }
-    this.frames.shift();
-    this.evictedFrames += 1;
+    const maxRetainedBytes = this.options.maxRetainedBytes;
+    if (this.retainedBytes + incomingBytes > maxRetainedBytes) {
+      if (strict) {
+        throw new VisionError(
+          "too_many_items",
+          `session exceeds the retained-bytes budget of ${maxRetainedBytes}`,
+        );
+      }
+      while (
+        this.frames.length > 0 &&
+        this.retainedBytes + incomingBytes > maxRetainedBytes
+      ) {
+        this.evictOldestFrame(true);
+      }
+    }
   }
 
   private currentSnapshotText(): string {
@@ -486,7 +566,8 @@ export class LiveIngest {
         `screenshot dimensions ${width}x${height} do not match JPEG ${image.width}x${image.height}`,
       );
     }
-    this.reserveFrameSlot();
+    const incomingBytes = image.data.byteLength + bytes.byteLength;
+    this.reserveFrameSlot(incomingBytes);
     const tMs = this.normalizeTimestamp(timestamp);
     this.frameCounter += 1;
     const frame: VisualFrame = {
@@ -500,6 +581,7 @@ export class LiveIngest {
     };
     if (this.snapshotPackage !== undefined) frame.packageName = this.snapshotPackage;
     this.frames.push(frame);
+    this.retainedBytes += incomingBytes;
     return { kind: "screenshot", tMs, seq, frameId: frame.id };
   }
 
@@ -527,7 +609,8 @@ export class LiveIngest {
     if (input.rgba.byteLength !== input.width * input.height * 4) {
       throw invalid("frame RGBA buffer length does not match its dimensions");
     }
-    this.reserveFrameSlot();
+    const incomingBytes = input.rgba.byteLength;
+    this.reserveFrameSlot(incomingBytes);
     this.frameCounter += 1;
     const frame: VisualFrame = {
       id: `live_${String(this.frameCounter).padStart(4, "0")}`,
@@ -540,6 +623,7 @@ export class LiveIngest {
     if (input.packageName !== undefined) frame.packageName = input.packageName.slice(0, 256);
     if (input.appLabel !== undefined) frame.appLabel = input.appLabel.slice(0, 256);
     this.frames.push(frame);
+    this.retainedBytes += incomingBytes;
     return frame;
   }
 
@@ -596,6 +680,8 @@ export class LiveIngest {
   counts(): {
     frames: number;
     evictedFrames: number;
+    evictedFramesByBytes: number;
+    retainedBytes: number;
     audioChunks: number;
     audioMs: number;
     a11y: number;
@@ -604,6 +690,8 @@ export class LiveIngest {
     return {
       frames: this.frames.length,
       evictedFrames: this.evictedFrames,
+      evictedFramesByBytes: this.evictedFramesByBytes,
+      retainedBytes: this.retainedBytes,
       audioChunks: this.audio.length,
       audioMs: this.totalAudioMs,
       a11y: this.a11y.length,
@@ -629,6 +717,7 @@ export class LiveIngest {
       audioAvailable: audio.length > 0,
       durationMs,
       evictedFrames: this.evictedFrames,
+      evictedFramesByBytes: this.evictedFramesByBytes,
     };
     if (this.snapshotWidth !== undefined && this.snapshotHeight !== undefined) {
       metadata.captureWidth = this.snapshotWidth;
@@ -657,6 +746,8 @@ export class LiveIngest {
     this.lastSnapshotTextKey = undefined;
     this.frameCounter = 0;
     this.evictedFrames = 0;
+    this.evictedFramesByBytes = 0;
+    this.retainedBytes = 0;
     this.audioClockMs = 0;
     this.totalAudioMs = 0;
   }
