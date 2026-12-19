@@ -22,9 +22,9 @@ class RestoreStateTest {
 
     private fun stateFor(dir: File, phase: String): Pair<RestoreState, File> {
         val target = File(dir, "target").apply { mkdirs() }
-        val staging = File(dir, "staging").apply { mkdirs() }
-        val old = File(staging, "old")
-        val staged = File(staging, "pkg")
+        val stagingRoot = File(dir, "clopsie-restore-test").apply { mkdirs() }
+        val old = File(stagingRoot, "old")
+        val staged = File(stagingRoot, "pkg")
         val state = RestoreState(
             id = "r-1",
             packageName = "com.example.app",

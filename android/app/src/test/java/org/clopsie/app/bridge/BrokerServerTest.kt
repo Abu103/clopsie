@@ -332,6 +332,7 @@ class BrokerServerTest {
             val callbacks = object : BridgeClientCallbacks {
                 override fun onIntent(journal: JournalEntry, audit: AuditDraft): Boolean {
                     intents.add(journal to audit)
+                    audits.add(audit)
                     return intentOk
                 }
 

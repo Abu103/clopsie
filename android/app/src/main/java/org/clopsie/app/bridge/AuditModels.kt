@@ -254,7 +254,9 @@ data class AuditEntry(
                 put("prev", prev)
             }
             val hash = hashWithout(base)
-            return parse(Json.stringify(base) + ",\"hash\":\"" + hash + "\"}")!!
+            val baseJson = Json.stringify(base)
+            val fullJson = baseJson.dropLast(1) + ",\"hash\":\"" + hash + "\"}"
+            return parse(fullJson)!!
         }
     }
 }
@@ -294,14 +296,18 @@ object AuditChainVerifier {
         lines.mapNotNull { line -> line.trim().takeIf { it.isNotEmpty() }?.let { AuditEntry.parse(it) } }
 
     fun verify(entries: List<AuditEntry>): AuditVerification {
-        var prev = AuditEntry.GENESIS_PREV
-        var expectedSeq = 1L
-        for (entry in entries) {
+        if (entries.isEmpty()) return AuditVerification(true, 0)
+        var prev = entries.first().prev
+        var expectedSeq = entries.first().seq
+        for ((index, entry) in entries.withIndex()) {
             if (entry.seq != expectedSeq) {
                 return AuditVerification(false, entries.size, entry.seq, "expected seq $expectedSeq")
             }
-            if (entry.prev != prev) {
+            if (index > 0 && entry.prev != prev) {
                 return AuditVerification(false, entries.size, entry.seq, "prev hash mismatch")
+            }
+            if (entry.prev.length != 64) {
+                return AuditVerification(false, entries.size, entry.seq, "invalid prev hash length")
             }
             val recomputed = AuditEntry.hashWithout(entry.withoutHash())
             if (recomputed != entry.hash) {

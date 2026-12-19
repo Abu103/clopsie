@@ -70,7 +70,7 @@ class Redactor {
 
         replace(
             line,
-            Regex("(?i)(\\\"(?:authorization|x-api-key|api[_-]?key|apikey|password|passwd|pwd|secret|token|access_token|refresh_token|session_id|cookie)\\\"\\s*:\\s*\\\\\")([^\"\\\\]{1,4096}+)(\\\\\")"),
+            Regex("(?i)(\\\\\"(?:authorization|x-api-key|api[_-]?key|apikey|password|passwd|pwd|secret|token|access_token|refresh_token|session_id|cookie)\\\\\"\\s*:\\s*\\\\\")([^\"\\\\]{1,4096}+)(\\\\\")"),
             "token",
         ) { match -> match.groupValues[1] + "[redacted]" + match.groupValues[3] }
             .let { line = it }
@@ -129,7 +129,7 @@ class Redactor {
 
         replace(
             line,
-            Regex("[A-Za-z0-9._%+-]{1,128}+@[A-Za-z0-9.-]{1,253}+\\.[A-Za-z]{2,63}+"),
+            Regex("[A-Za-z0-9._%+-]{1,128}+@(?:[A-Za-z0-9-]{1,63}+\\.){1,8}[A-Za-z]{2,63}+"),
             "email",
         ) { "[redacted-email]" }
             .let { line = it }

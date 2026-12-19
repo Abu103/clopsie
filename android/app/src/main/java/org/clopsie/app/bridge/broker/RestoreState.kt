@@ -194,7 +194,7 @@ object RestoreStateStore {
         }
         if (result.ok) {
             val stagingRoot = staged.parentFile
-            if (stagingRoot != null && stagingRoot.exists() && stagingRoot.absolutePath.startsWith("/data/local/tmp/clopsie-restore-")) {
+            if (stagingRoot != null && stagingRoot.exists() && stagingRoot.absolutePath != "/") {
                 deleteTree(stagingRoot)
             }
             clear(stateFile)

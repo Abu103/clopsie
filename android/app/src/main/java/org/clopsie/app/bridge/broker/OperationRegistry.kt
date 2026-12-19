@@ -272,7 +272,7 @@ class OperationRegistry(
             throw OperationException("BAD_PARAM", "state must be enabled, disabled or default.")
         }
         val details = requireInstalledAndDetails(pkg)
-        val softConfirm = typedConfirmFromSafety(pkg)
+        val softConfirm = safetyConfirmFor(pkg)
         val before = enabledStateJson(details.enabled, details.isDisabled)
         val after: JsonValue.Obj
         val summary: String
@@ -341,8 +341,7 @@ class OperationRegistry(
         val userSet = optBool(params, "userSet")
         val userFixed = optBool(params, "userFixed")
         requireInstalled(pkg)
-        safetyFor(pkg, typedConfirm = true)
-        val softConfirm = typedConfirmFromSafety(pkg)
+        val softConfirm = safetyConfirmFor(pkg)
         val details = requirePackageDetails(pkg)
         val permissionState = details.runtimePermissions[permission]
             ?: throw OperationException("NOT_RUNTIME_PERMISSION", "$permission is not a runtime permission of $pkg.")
@@ -414,8 +413,7 @@ class OperationRegistry(
             ?: throw OperationException("BAD_PARAM", "Unknown app-op mode.")
         if (mode !in catalog.allowedModes) throw OperationException("BAD_PARAM", "Mode $mode is not allowed for this app-op.")
         requireInstalled(pkg)
-        safetyFor(pkg, typedConfirm = true)
-        val softConfirm = typedConfirmFromSafety(pkg)
+        val softConfirm = safetyConfirmFor(pkg)
         val entry = readAppOpEntry(pkg, catalog.op)
             ?: throw OperationException("UNSUPPORTED_OP", "This Android build did not report ${catalog.op} for $pkg.")
         if (entry.mode == mode) throw OperationException("ALREADY_IN_STATE", "App-op is already in that mode.")
@@ -481,8 +479,7 @@ class OperationRegistry(
             throw OperationException("BAD_PARAM", "access must be default, whitelist or blacklist.")
         }
         requireInstalled(pkg)
-        safetyFor(pkg, typedConfirm = true)
-        val softConfirm = typedConfirmFromSafety(pkg)
+        val softConfirm = safetyConfirmFor(pkg)
         val uid = uidFor(pkg) ?: throw OperationException("UID_NOT_FOUND", "Could not resolve the UID of $pkg.")
         val lists = readNetLists()
             ?: throw OperationException("UNSUPPORTED_OP", "This Android build did not report background network lists.")
@@ -592,8 +589,7 @@ class OperationRegistry(
         checkKeys(params, setOf("package"))
         val pkg = requirePackageParam(params)
         requireInstalled(pkg)
-        safetyFor(pkg, typedConfirm = true)
-        val softConfirm = typedConfirmFromSafety(pkg)
+        val softConfirm = safetyConfirmFor(pkg)
         val details = requirePackageDetails(pkg)
         val appId = details.appId ?: uidFor(pkg) ?: throw OperationException("UID_NOT_FOUND", "Could not resolve appId.")
         val versionCode = details.versionCode ?: throw OperationException("UNSUPPORTED_OP", "Could not read versionCode.")
@@ -639,7 +635,7 @@ class OperationRegistry(
         }
         val versionCode = reqLong(params, "versionCode")
         requireInstalled(pkg)
-        safetyFor(pkg, typedConfirm = true)
+        safetyConfirmFor(pkg)
         val details = requirePackageDetails(pkg)
         val appId = details.appId ?: uidFor(pkg) ?: throw OperationException("UID_NOT_FOUND", "Could not resolve appId.")
         val context = fs.context("/data/user/0/$pkg")
@@ -1875,21 +1871,13 @@ class OperationRegistry(
         )
     }
 
-    private fun safetyFor(pkg: String, typedConfirm: Boolean): Any? {
+    private fun safetyConfirmFor(pkg: String): String? {
         val decision = PackageSafety.check(pkg, readGuards())
         return when (decision) {
             is SafetyDecision.Blocked -> throw OperationException(decision.code, decision.reason)
-            is SafetyDecision.SoftBlocked -> {
-                if (!typedConfirm) throw OperationException(decision.code, decision.reason)
-                decision
-            }
+            is SafetyDecision.SoftBlocked -> pkg
             is SafetyDecision.Allowed -> null
         }
-    }
-
-    private fun typedConfirmFromSafety(pkg: String): String? {
-        val decision = PackageSafety.check(pkg, readGuards())
-        return if (decision is SafetyDecision.SoftBlocked) pkg else null
     }
 
     private fun enabledStateJson(enabled: Int?, disabled: Boolean): JsonValue.Obj = buildJson {

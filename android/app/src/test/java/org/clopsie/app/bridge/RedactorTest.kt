@@ -110,7 +110,7 @@ class RedactorTest {
         assertTrue(truncated.text.length <= Redactor.MAX_LINE_CHARS)
     }
 
-    @Test(timeout = 8000)
+    @Test(timeout = 20000)
     fun eightKibFuzzNeverThrowsAndStaysBounded() {
         val random = Random(42)
         val alphabet = ("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" +

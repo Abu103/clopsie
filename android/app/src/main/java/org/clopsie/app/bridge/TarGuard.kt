@@ -190,6 +190,9 @@ object TarGuard {
     }
 
     fun normalizeAndValidatePath(rawName: String, packageName: String): String {
+        if (rawName.any { it == '\u0000' || it == '\n' || it == '\r' }) {
+            throw TarGuardException("BAD_NAME", "Entry name contains a control character.")
+        }
         if (rawName.startsWith("/")) throw TarGuardException("ABSOLUTE_PATH", "Absolute paths are not allowed.")
         if (rawName.contains('\\')) throw TarGuardException("BAD_NAME", "Backslash is not allowed in archive paths.")
         val stripped = rawName.trimEnd('/')
