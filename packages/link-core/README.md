@@ -12,7 +12,9 @@ Conformance vectors: `packages/link-core/test/fixtures/conformance/`.
 
 From `src/protocol.ts`:
 
-- `LINK_PROTOCOL_VERSION = 1`, `LINK_DEFAULT_PORT = 47923`, `LINK_MDNS_SERVICE = "_clopsie-link._tcp"`;
+- `LINK_PROTOCOL_VERSION = 1`, `LINK_DEFAULT_PORT = 47923`,
+  `LINK_ADB_REVERSE_PORT = 47925` (phone-side ADB reverse port, distinct from
+  the phone's 47923 Link listener), `LINK_MDNS_SERVICE = "_clopsie-link._tcp"`;
 - `LINK_MAX_CONTROL_FRAME = 1048576`, `LINK_MAX_BINARY_FRAME = 1048576`,
   `LINK_BINARY_HEADER_BYTES = 44`, `LINK_MAX_BINARY_DATA = 1048532`,
   `LINK_DEFAULT_CHUNK_SIZE = 262144`, `LINK_MAX_TEXT_BYTES = 65536`;
@@ -119,12 +121,20 @@ broadcast payload fields.
   merges/orders candidates, and caches LAN hints. `LinkNode.explainDiscovery()`
   returns a `DiscoveryReport` (`peers`, `sources`, `diagnostics`) and
   `LinkNode.lastDiscovery()` returns the last report.
-- `diagnoseDiscovery()` and `inspectWindowsFirewall()` power
-  `link devices --explain` with diagnostics for mDNS multicast blocked,
+- `diagnoseDiscovery()` and `inspectWindowsFirewall(runner, { executablePath })`
+  power `link devices --explain` with diagnostics for mDNS multicast blocked,
   broadcast blocked, AP/client isolation, Windows firewall, VPN interface,
   Android local-network permission, Link service off, and Tailscale
-  unavailable. All probes (interfaces, command runner, firewall inspection)
-  are injectable.
+  unavailable. On Windows the firewall probe parses `netsh` inbound rules per
+  rule block to detect enabled Block rules for the running executable, parses
+  `allprofiles state` instead of treating any ON/OFF mix as "off", and queries
+  `Get-NetConnectionProfile` (via PowerShell) for Public active network
+  profiles. Diagnostics carry exact `commands` for remediation (delete the
+  Block rule, add an inbound allow rule for the executable on Private, or
+  `Set-NetConnectionProfile ... -NetworkCategory Private`). Probes are
+  best-effort: unavailable `netsh`/PowerShell commands produce explicit
+  "unknown" diagnostics instead of silent success or failure. All probes
+  (interfaces, command runner, firewall inspection) are injectable.
 - `LinkNode.status()` includes `discoverySources` and `lastDiscovery` so
   `link status` reports where discovery looked alongside the chosen transport
   and reason.
@@ -150,11 +160,16 @@ broadcast payload fields.
   `pair.confirm` with cA; host verifies cA, persists the peer, and sends
   `pair.accept` with cB. The client verifies cB before persisting. Legacy
   `pair.request` carrying a plaintext `code` is rejected.
-- `LinkNode.beginPairing({ ttlMs, maxAttempts, codeLength, qr, secret })`
-  returns `{ code, expiresAt, maxAttempts, fingerprint, secret?, qr? }`.
+- `LinkNode.beginPairing({ ttlMs, maxAttempts, codeLength, qr, secret,
+  expectedSas, confirmSas })` returns `{ code, expiresAt, maxAttempts,
+  fingerprint, secret?, qr? }`.
   `LinkNode.pairWithPeer({ code | qr | secret, manual, tailscale, host, port,
-  serial, fingerprint, expectedSas, onSas, transport })` supports numeric codes,
-  QR payloads, manual endpoints, Tailscale names, ADB serials, and SAS checks.
+  serial, fingerprint, expectedSas, onSas, confirmSas, transport })` supports
+  numeric codes, QR payloads, manual endpoints, Tailscale names, ADB serials,
+  and SAS checks. `expectedSas` and the async `confirmSas` hook run before
+  `pair.confirm` is sent, so a mismatch or declined prompt aborts with
+  `sas_mismatch` before either peer persists the pairing. The host side
+  supports the same guard in `beginPairing` before `peerStore.add`.
   The host emits `pairingSas` / calls `onPairingSas` for out-of-band comparison.
 - `PairingManager` keeps one-time codes, TTL expiry, attempt limits, an
   optional QR secret, and sliding-window rate limiting
@@ -173,12 +188,18 @@ broadcast payload fields.
   permissions`.
 - `allocateAdbForward(runner, serial, devicePort)` runs
   `adb -s <serial> forward tcp:0 tcp:<devicePort>` and parses the allocated
-  loopback port. `allocateAdbReverse(runner, serial, pcPort)` runs
-  `adb -s <serial> reverse tcp:0 tcp:<pcPort>` for phone-initiated connections.
+  loopback port (PC-to-phone direction, unchanged).
+  `allocateAdbReverse(runner, serial, pcPort = 47923, reversePort = LINK_ADB_REVERSE_PORT)`
+  runs `adb -s <serial> reverse tcp:<reversePort> tcp:<pcPort>` for
+  phone-initiated connections. The phone-side reverse port defaults to 47925
+  so it does not conflict with the phone's own 0.0.0.0:47923 Link listener;
+  pass an explicit `reversePort` when the default is taken.
   `removeAdbTunnel` removes via `<forward|reverse> --remove tcp:<allocated>`.
-- `AdbTunnelManager` tracks allocated tunnels and cleans them up on
-  `release`, `releaseAll`, and `LinkNode.close()`. `discoverAdbEndpoints`
-  allocates forward tunnels for every authorized device.
+- `AdbTunnelManager(runner, devicePort = 47923, reversePort = 47925)` tracks
+  allocated tunnels, exposes `reversePort`, and cleans them up on `release`,
+  `releaseAll`, and `LinkNode.close()`. `LinkNodeOptions.adb.reversePort`
+  configures it (CLI `--reverse-port`). `discoverAdbEndpoints` allocates
+  forward tunnels for every authorized device.
 - `LinkNode` uses TLS 1.3 and certificate pinning over ADB loopback tunnels too,
   so ADB is never a plaintext bypass.
 
@@ -241,7 +262,7 @@ const node = await createLinkNode({
   device: { id: "...", name: "Studio PC", platform: "windows", version: "0.1.0" },
   stateDir: "C:/Users/me/.clopsie/link",       // default: CLOPSIE_LINK_STATE_DIR or ~/.clopsie/link
   destinationDir: "C:/Users/me/Clopsie/incoming",
-  adb: { runner, devicePort: 47923, enabled: true },
+  adb: { runner, devicePort: 47923, reversePort: 47925, enabled: true },
   mdns,                                          // optional injectable MdnsDiscoveryService
   autoAccept: true,                              // boolean or (offer, remoteDevice) => boolean
   maxTransferBytes: undefined,
@@ -262,7 +283,7 @@ Methods:
 - `beginPairing({ ttlMs?, maxAttempts?, codeLength?, qr?, secret? }) -> { code, expiresAt, maxAttempts, fingerprint, secret?, qr? }`
   creates a one-time host pairing code (and optional high-entropy QR secret).
   Start `listen()` so the other device can connect and run SPAKE2 pairing.
-- `pairWithPeer({ code? | qr? | secret?, host?, port?, manual?, tailscale?, serial?, devicePort?, fingerprint?, transport?, timeoutMs?, expectedSas?, onSas? })`
+- `pairWithPeer({ code? | qr? | secret?, host?, port?, manual?, tailscale?, serial?, devicePort?, fingerprint?, transport?, timeoutMs?, expectedSas?, onSas?, confirmSas? })`
   performs client-side TLS pinning + `hello` + SPAKE2 and persists the host on
   `pair.accept` with the host confirmation MAC verified. The host persists
   the client's observed remote IP (normalizing IPv4-mapped IPv6) with the

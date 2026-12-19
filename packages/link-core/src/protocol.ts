@@ -5,6 +5,12 @@
 
 export const LINK_PROTOCOL_VERSION = 1 as const;
 export const LINK_DEFAULT_PORT = 47923;
+/**
+ * Device-side port for `adb reverse` tunnels used when the phone initiates a
+ * connection to a PC listener. It must stay distinct from LINK_DEFAULT_PORT
+ * because the Android app binds 0.0.0.0:47923 for its own Link server.
+ */
+export const LINK_ADB_REVERSE_PORT = 47925;
 export const LINK_MDNS_SERVICE = "_clopsie-link._tcp";
 export const LINK_UDP_BEACON_PORT = 47923;
 export const LINK_MAX_CONTROL_FRAME = 1024 * 1024;

@@ -2,7 +2,7 @@
 
 import { execFile } from "node:child_process";
 import { LinkError } from "./errors.js";
-import { LINK_DEFAULT_PORT } from "./protocol.js";
+import { LINK_ADB_REVERSE_PORT, LINK_DEFAULT_PORT } from "./protocol.js";
 
 export interface AdbCommandResult {
   stdout: string;
@@ -134,7 +134,11 @@ export type AdbTunnelDirection = "forward" | "reverse";
 export interface AdbTunnel {
   serial: string;
   direction: AdbTunnelDirection;
-  /** Port allocated by `tcp:0`: PC loopback port for forward, device port for reverse. */
+  /**
+   * Forward: PC loopback port allocated by `tcp:0`. Reverse: phone-side port
+   * (`reversePort`, default LINK_ADB_REVERSE_PORT = 47925) that the Android app
+   * connects to; it is distinct from the phone's 47923 Link listener.
+   */
   allocatedPort: number;
   /** Peer-side target port: phone Link port for forward, PC listener port for reverse. */
   targetPort: number;
@@ -191,24 +195,30 @@ export async function allocateAdbForward(
 export async function allocateAdbReverse(
   runner: AdbRunner,
   serial: string,
-  pcPort: number,
+  pcPort: number = LINK_DEFAULT_PORT,
+  reversePort: number = LINK_ADB_REVERSE_PORT,
 ): Promise<AdbTunnel> {
   validateSerial(serial);
   validatePort(pcPort, "pcPort");
-  const result = await runner.run(["-s", serial, "reverse", "tcp:0", `tcp:${pcPort}`]);
+  validatePort(reversePort, "reversePort");
+  const result = await runner.run(["-s", serial, "reverse", `tcp:${reversePort}`, `tcp:${pcPort}`]);
   if (result.exitCode !== 0) {
+    const raw = (result.stderr || result.stdout || "adb reverse failed").trim();
+    const bindConflict = /address already in use|cannot bind listener/i.test(raw);
+    const hint = bindConflict
+      ? `; phone port ${reversePort} is busy (the phone's Link server uses ${LINK_DEFAULT_PORT}); pick another phone-side port with --reverse-port`
+      : "";
     throw new LinkError(
       "adb_reverse_failed",
-      `adb reverse failed for ${serial}: ${(result.stderr || result.stdout).trim()}`,
+      `adb reverse failed for ${serial} (phone tcp:${reversePort} -> PC tcp:${pcPort}): ${raw}${hint}`,
     );
   }
-  const allocatedPort = parseAllocatedPort(result.stdout);
   return {
     serial,
     direction: "reverse",
-    allocatedPort,
+    allocatedPort: reversePort,
     targetPort: pcPort,
-    spec: `tcp:${allocatedPort}`,
+    spec: `tcp:${reversePort}`,
   };
 }
 
@@ -227,12 +237,20 @@ export async function removeAdbTunnel(runner: AdbRunner, tunnel: AdbTunnel): Pro
 export class AdbTunnelManager {
   readonly runner: AdbRunner;
   readonly devicePort: number;
+  /** Phone-side port for reverse (phone-to-PC) tunnels; distinct from devicePort. */
+  readonly reversePort: number;
   private readonly tunnels = new Set<AdbTunnel>();
 
-  constructor(runner: AdbRunner = new NodeAdbRunner(), devicePort: number = LINK_DEFAULT_PORT) {
+  constructor(
+    runner: AdbRunner = new NodeAdbRunner(),
+    devicePort: number = LINK_DEFAULT_PORT,
+    reversePort: number = LINK_ADB_REVERSE_PORT,
+  ) {
     validatePort(devicePort, "devicePort");
+    validatePort(reversePort, "reversePort");
     this.runner = runner;
     this.devicePort = devicePort;
+    this.reversePort = reversePort;
   }
 
   list(): AdbTunnel[] {
@@ -245,8 +263,12 @@ export class AdbTunnelManager {
     return tunnel;
   }
 
-  async allocateReverse(serial: string, pcPort: number): Promise<AdbTunnel> {
-    const tunnel = await allocateAdbReverse(this.runner, serial, pcPort);
+  async allocateReverse(
+    serial: string,
+    pcPort: number = LINK_DEFAULT_PORT,
+    reversePort: number = this.reversePort,
+  ): Promise<AdbTunnel> {
+    const tunnel = await allocateAdbReverse(this.runner, serial, pcPort, reversePort);
     this.tunnels.add(tunnel);
     return tunnel;
   }

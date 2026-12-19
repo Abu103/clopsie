@@ -1,4 +1,4 @@
-import { LINK_DEFAULT_PORT } from "@clopsie/link-core";
+import { LINK_ADB_REVERSE_PORT, LINK_DEFAULT_PORT } from "@clopsie/link-core";
 
 export type HelpTopic = "ai" | "link";
 
@@ -33,13 +33,13 @@ AI commands:
   clopsie ai analyze <file.arec|text.txt> [--json]
 
 Link commands:
-  clopsie link status [--json] [--state-dir <dir>]
-  clopsie link devices [--json] [--explain] [--manual <host[:port]>]... [--no-mdns] [--no-adb] [--no-broadcast] [--no-sweep] [--no-tailscale] [--cidr <a.b.c.d/24>] [--timeout-ms <ms>]
-  clopsie link pair [--port ${LINK_DEFAULT_PORT}] [--code-length <4-12>] [--ttl-ms <ms>] [--timeout-ms <ms>] [--qr] [--sas]
-  clopsie link pair --host <host> --code <code> [--fingerprint <sha256>] [--transport auto|adb|lan] [--sas]
+  clopsie link status [--json] [--state-dir <dir>] [--reverse-port <n>]
+  clopsie link devices [--json] [--explain] [--manual <host[:port]>]... [--no-mdns] [--no-adb] [--no-broadcast] [--no-sweep] [--no-tailscale] [--cidr <a.b.c.d/24>] [--timeout-ms <ms>] [--reverse-port <n>]
+  clopsie link pair [--port ${LINK_DEFAULT_PORT}] [--code-length <4-12>] [--ttl-ms <ms>] [--timeout-ms <ms>] [--qr] [--sas [<digits>]] [--reverse-port <n>]
+  clopsie link pair --host <host> --code <code> [--fingerprint <sha256>] [--transport auto|adb|lan] [--sas [<digits>]]
   clopsie link pair --manual <host:port> --code <code> | --tailscale <name> --code <code> | --qr <payload> | --serial <serial> --code <code>
-  clopsie link listen [--port ${LINK_DEFAULT_PORT}] [--out <dir>] [--timeout-ms <ms>]
-  clopsie link watch [--adb] [--interval-ms <ms>] [--timeout-ms <ms>] [--once] [--out <dir>]
+  clopsie link listen [--port ${LINK_DEFAULT_PORT}] [--out <dir>] [--timeout-ms <ms>] [--reverse-port <n>]
+  clopsie link watch [--adb] [--interval-ms <ms>] [--timeout-ms <ms>] [--once] [--out <dir>] [--reverse-port <n>]
   clopsie link send <path> --to <device> [--transport auto|adb|lan] [--bundle]
   clopsie link pull --to <device> [--latest|--all] [--transport auto|adb|lan] [--timeout-ms <ms>]
   clopsie link text <message> --to <device> [--transport auto|adb|lan]
@@ -86,13 +86,13 @@ Config:
 const LINK_HELP = `clopsie ${VERSION} link - direct phone-to-PC Link (protocol v1)
 
 Usage:
-  clopsie link status [--json] [--state-dir <dir>] [--transport auto|adb|lan]
-  clopsie link devices [--json] [--explain] [--manual <host[:port]>]... [--no-mdns] [--no-adb] [--no-broadcast] [--no-sweep] [--no-tailscale] [--cidr <a.b.c.d/24>] [--timeout-ms <ms>]
-  clopsie link pair [--port ${LINK_DEFAULT_PORT}] [--code-length <4-12>] [--ttl-ms <ms>] [--timeout-ms <ms>] [--qr] [--sas]
-  clopsie link pair --host <host> [--port ${LINK_DEFAULT_PORT}] --code <code> [--fingerprint <sha256>] [--transport auto|adb|lan] [--sas]
+  clopsie link status [--json] [--state-dir <dir>] [--transport auto|adb|lan] [--reverse-port <n>]
+  clopsie link devices [--json] [--explain] [--manual <host[:port]>]... [--no-mdns] [--no-adb] [--no-broadcast] [--no-sweep] [--no-tailscale] [--cidr <a.b.c.d/24>] [--timeout-ms <ms>] [--reverse-port <n>]
+  clopsie link pair [--port ${LINK_DEFAULT_PORT}] [--code-length <4-12>] [--ttl-ms <ms>] [--timeout-ms <ms>] [--qr] [--sas [<digits>]] [--reverse-port <n>]
+  clopsie link pair --host <host> [--port ${LINK_DEFAULT_PORT}] --code <code> [--fingerprint <sha256>] [--transport auto|adb|lan] [--sas [<digits>]]
   clopsie link pair --manual <host:port> --code <code> | --tailscale <name> --code <code> | --qr <payload> | --serial <serial> --code <code>
-  clopsie link listen [--port ${LINK_DEFAULT_PORT}] [--out <dir>] [--timeout-ms <ms>]
-  clopsie link watch [--adb] [--interval-ms <ms>] [--timeout-ms <ms>] [--once] [--out <dir>]
+  clopsie link listen [--port ${LINK_DEFAULT_PORT}] [--out <dir>] [--timeout-ms <ms>] [--reverse-port <n>]
+  clopsie link watch [--adb] [--interval-ms <ms>] [--timeout-ms <ms>] [--once] [--out <dir>] [--reverse-port <n>]
   clopsie link send <path> --to <device> [--transport auto|adb|lan] [--bundle]
   clopsie link pull --to <device> [--latest|--all] [--transport auto|adb|lan] [--timeout-ms <ms>] [--out <dir>]
   clopsie link text <message> --to <device> [--transport auto|adb|lan]
@@ -101,22 +101,43 @@ Common options:
   --state-dir <dir>    Link state dir (default: CLOPSIE_LINK_STATE_DIR or ~/.clopsie/link)
   --out <dir>          Destination for received files (default: ~/Clopsie/incoming)
   --transport <mode>   auto (default), adb, or lan
-  --port <number>      TCP port for pair/listen (default: ${LINK_DEFAULT_PORT})
+  --port <number>      TCP port for pair/listen on the PC (default: ${LINK_DEFAULT_PORT})
+  --reverse-port <n>   Phone-side ADB reverse port for phone-to-PC transfers (default: ${LINK_ADB_REVERSE_PORT}); keep it distinct from the phone's Link listener on ${LINK_DEFAULT_PORT}
   --json               Print machine-readable output (status, devices)
-  --explain            Include discovery diagnostics for mDNS multicast, AP isolation, firewall, VPN, Android permission, and Link service state
+  --explain            Include discovery diagnostics for mDNS multicast, AP isolation, Windows firewall block rules/Public network profile, VPN, Android permission, and Link service state
   --cidr <cidr>        Subnet sweep target (default: local /24)
   --manual <host:port> Manual endpoint when multicast/broadcast is blocked
   --tailscale <name>   Resolve a Tailscale peer name/MagicDNS name
+
+ADB tunnel directions:
+  PC to phone (unchanged): adb -s <serial> forward tcp:0 tcp:${LINK_DEFAULT_PORT}
+    The PC connects to the allocated 127.0.0.1:<port>; the phone Link server stays on ${LINK_DEFAULT_PORT}.
+  Phone to PC: adb -s <serial> reverse tcp:${LINK_ADB_REVERSE_PORT} tcp:${LINK_DEFAULT_PORT}
+    The phone connects to 127.0.0.1:${LINK_ADB_REVERSE_PORT}, which adbd forwards to the PC listener on ${LINK_DEFAULT_PORT}.
+    The phone-side port is ${LINK_ADB_REVERSE_PORT} by default (--reverse-port) so it does not collide with the phone's own 0.0.0.0:${LINK_DEFAULT_PORT} Link listener.
 
 Pairing (SPAKE2, RFC 9382):
   The one-time code or QR secret never crosses the wire; SPAKE2 derives a
   shared key with confirmation MACs in both directions, so an active MITM with
   a wrong code fails. Host mode prints a one-time code, local fingerprint, and
   endpoint, and waits for a device to pair. --qr prints a QR payload URI with
-  host, port, fingerprint, and a high-entropy secret; --sas prints a numeric
-  short authentication string after the exchange for out-of-band comparison.
+  host, port, fingerprint, and a high-entropy secret.
+  Both sides derive the same 6-digit SAS. Pairing prints SAS: <digits> so you
+  can compare it with the phone. --sas <digits> aborts before saving the peer
+  unless the derived SAS matches; --sas (or an interactive terminal) prompts
+  you to type the SAS shown on the phone, and a mismatch aborts first.
   Client mode connects with --host/--port, --manual <host:port>, --tailscale
   <name>, --qr <payload>, or an ADB --serial, using --code or the QR secret.
+
+Windows firewall and network profile:
+  Phone-to-PC transfers need inbound TCP ${LINK_DEFAULT_PORT} to reach the running
+  clopsie executable on a Private network. A dismissed Windows prompt can
+  leave an inbound Block rule for the executable, and a Public Wi-Fi profile
+  blocks inbound phone-to-PC connections while PC-to-phone still works.
+  clopsie link devices --explain detects both and prints exact remediation
+  commands (delete the Block rule, add the allow rule, or run
+  Set-NetConnectionProfile -NetworkCategory Private). If netsh/PowerShell are
+  unavailable it reports the state as unknown.
 
 Receive and transfer:
   listen accepts incoming files, bundles, and text into the destination dir.

@@ -5,6 +5,8 @@ import {
   allocateAdbReverse,
   discoverAdbEndpoints,
   isAdbAvailable,
+  LINK_ADB_REVERSE_PORT,
+  LINK_DEFAULT_PORT,
   LinkError,
   parseAdbDevices,
   probeAdb,
@@ -86,10 +88,11 @@ describe("ADB device discovery", () => {
 });
 
 describe("ADB tunnel management", () => {
-  it("allocates forward and reverse tcp:0 tunnels and parses allocated ports", async () => {
+  it("keeps the forward path on 47923 and defaults reverse to a distinct phone-side port", async () => {
+    expect(LINK_ADB_REVERSE_PORT).toBe(47925);
+    expect(LINK_ADB_REVERSE_PORT).not.toBe(LINK_DEFAULT_PORT);
     const runner = new FakeAdbRunner((args) => {
       if (args.includes("forward") && args.includes("tcp:0")) return ok("54321\n");
-      if (args.includes("reverse") && args.includes("tcp:0")) return ok("54322\n");
       return ok();
     });
     const forward = await allocateAdbForward(runner, "192.168.1.50:5555");
@@ -106,36 +109,56 @@ describe("ADB tunnel management", () => {
     expect(reverse).toEqual({
       serial: "R58M123",
       direction: "reverse",
-      allocatedPort: 54322,
+      allocatedPort: LINK_ADB_REVERSE_PORT,
       targetPort: 48000,
-      spec: "tcp:54322",
+      spec: `tcp:${LINK_ADB_REVERSE_PORT}`,
     });
-    expect(runner.calls[1]).toEqual(["-s", "R58M123", "reverse", "tcp:0", "tcp:48000"]);
+    expect(runner.calls[1]).toEqual(["-s", "R58M123", "reverse", "tcp:47925", "tcp:48000"]);
+
+    const customReverse = await allocateAdbReverse(runner, "R58M123", LINK_DEFAULT_PORT, 48002);
+    expect(customReverse).toEqual({
+      serial: "R58M123",
+      direction: "reverse",
+      allocatedPort: 48002,
+      targetPort: LINK_DEFAULT_PORT,
+      spec: "tcp:48002",
+    });
+    expect(runner.calls[2]).toEqual(["-s", "R58M123", "reverse", "tcp:48002", "tcp:47923"]);
   });
 
-  it("reports allocation failures and validates inputs", async () => {
+  it("reports allocation failures with reverse bind-conflict guidance and validates inputs", async () => {
     const failing = new FakeAdbRunner((args) => {
       if (args.includes("forward")) return fail("error: cannot bind listener");
       return ok();
     });
     await expect(allocateAdbForward(failing, "R58M123")).rejects.toBeInstanceOf(LinkError);
+    const conflict = new FakeAdbRunner(() => fail("error: cannot bind listener: Address already in use"));
+    await expect(allocateAdbReverse(conflict, "R58M123", 47923)).rejects.toMatchObject({
+      code: "adb_reverse_failed",
+      message: expect.stringContaining("--reverse-port"),
+    });
     const badOutput = new FakeAdbRunner(() => ok("not-a-port\n"));
     await expect(allocateAdbForward(badOutput, "R58M123")).rejects.toMatchObject({ code: "adb_port_alloc_failed" });
     await expect(allocateAdbForward(badOutput, "")).rejects.toMatchObject({ code: "adb_invalid_serial" });
     await expect(allocateAdbForward(badOutput, "R58M123", 0)).rejects.toMatchObject({ code: "adb_invalid_port" });
     await expect(allocateAdbReverse(badOutput, "R58M123", 70000)).rejects.toMatchObject({ code: "adb_invalid_port" });
+    await expect(allocateAdbReverse(badOutput, "R58M123", 47923, 0)).rejects.toMatchObject({
+      code: "adb_invalid_port",
+    });
   });
 
-  it("cleans up allocated tunnels and is idempotent", async () => {
+  it("cleans up allocated tunnels, honors reversePort, and is idempotent", async () => {
     let nextPort = 40000;
     const runner = new FakeAdbRunner((args) => {
       if (args.includes("forward") && args.includes("tcp:0")) return ok(`${nextPort++}\n`);
-      if (args.includes("reverse") && args.includes("tcp:0")) return ok(`${nextPort++}\n`);
       return ok();
     });
     const manager = new AdbTunnelManager(runner);
+    expect(manager.reversePort).toBe(LINK_ADB_REVERSE_PORT);
     const forward = await manager.allocateForward("SERIAL1");
     const reverse = await manager.allocateReverse("SERIAL2", 47924);
+    expect(runner.calls[1]).toEqual(["-s", "SERIAL2", "reverse", "tcp:47925", "tcp:47924"]);
+    expect(reverse.allocatedPort).toBe(47925);
     expect(manager.list()).toHaveLength(2);
     await manager.release(forward);
     expect(runner.calls[runner.calls.length - 1]).toEqual([
@@ -153,9 +176,22 @@ describe("ADB tunnel management", () => {
       "SERIAL2",
       "reverse",
       "--remove",
-      "tcp:40001",
+      "tcp:47925",
     ]);
     expect(manager.list()).toEqual([]);
+
+    const customManager = new AdbTunnelManager(runner, LINK_DEFAULT_PORT, 48003);
+    expect(customManager.reversePort).toBe(48003);
+    const custom = await customManager.allocateReverse("SERIAL3");
+    expect(custom).toMatchObject({ allocatedPort: 48003, targetPort: 47923, spec: "tcp:48003" });
+    expect(runner.calls[runner.calls.length - 1]).toEqual([
+      "-s",
+      "SERIAL3",
+      "reverse",
+      "tcp:48003",
+      "tcp:47923",
+    ]);
+    await customManager.releaseAll();
   });
 
   it("discovers authorized devices by allocating forward tunnels", async () => {

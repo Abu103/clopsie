@@ -198,6 +198,64 @@ describe("LinkNode SPAKE2 pairing and QR", () => {
     expect(host.peerStore.list()).toEqual([]);
   });
 
+  it("aborts before persisting when the client declines the SAS confirm prompt", async () => {
+    const host = await makeNode(phoneDevice);
+    const client = await makeNode(pcDevice);
+    const listen = await host.listen({ host: "127.0.0.1", port: 0 });
+    const invite = host.beginPairing();
+    let promptedSas = "";
+    await expect(
+      client.pairWithPeer({
+        host: "127.0.0.1",
+        port: listen.port,
+        code: invite.code,
+        fingerprint: host.fingerprint,
+        confirmSas: (sas) => {
+          promptedSas = sas;
+          return false;
+        },
+      }),
+    ).rejects.toMatchObject({ code: "sas_mismatch" });
+    expect(promptedSas).toMatch(/^\d{6}$/);
+    await delay(20);
+    expect(client.peerStore.list()).toEqual([]);
+    expect(host.peerStore.list()).toEqual([]);
+  });
+
+  it("supports host-side SAS confirmation and aborts before persisting on mismatch", async () => {
+    const declinedHost = await makeNode(phoneDevice);
+    const declinedClient = await makeNode(pcDevice);
+    const declinedListen = await declinedHost.listen({ host: "127.0.0.1", port: 0 });
+    const declinedInvite = declinedHost.beginPairing({ confirmSas: () => false });
+    await expect(
+      declinedClient.pairWithPeer({
+        host: "127.0.0.1",
+        port: declinedListen.port,
+        code: declinedInvite.code,
+        fingerprint: declinedHost.fingerprint,
+      }),
+    ).rejects.toMatchObject({ code: "pair_rejected" });
+    await delay(20);
+    expect(declinedHost.peerStore.list()).toEqual([]);
+    expect(declinedClient.peerStore.list()).toEqual([]);
+
+    const mismatchHost = await makeNode(phoneDevice);
+    const mismatchClient = await makeNode(pcDevice);
+    const mismatchListen = await mismatchHost.listen({ host: "127.0.0.1", port: 0 });
+    const mismatchInvite = mismatchHost.beginPairing({ expectedSas: "12345" });
+    await expect(
+      mismatchClient.pairWithPeer({
+        host: "127.0.0.1",
+        port: mismatchListen.port,
+        code: mismatchInvite.code,
+        fingerprint: mismatchHost.fingerprint,
+      }),
+    ).rejects.toMatchObject({ code: "pair_rejected" });
+    await delay(20);
+    expect(mismatchHost.peerStore.list()).toEqual([]);
+    expect(mismatchClient.peerStore.list()).toEqual([]);
+  });
+
   it("rejects legacy plaintext pair.request and does not leak the code on the wire", async () => {
     const host = await makeNode(phoneDevice);
     const invite = host.beginPairing();

@@ -39,13 +39,21 @@ export type AiCommand =
   | { kind: "ai"; action: "analyze"; file: string; json: boolean };
 
 export type LinkCommand =
-  | { kind: "link"; action: "status"; json: boolean; transport: TransportPreference; stateDir?: string }
+  | {
+      kind: "link";
+      action: "status";
+      json: boolean;
+      transport: TransportPreference;
+      stateDir?: string;
+      reversePort?: number;
+    }
   | {
       kind: "link";
       action: "devices";
       json: boolean;
       transport: TransportPreference;
       stateDir?: string;
+      reversePort?: number;
       manual: string[];
       includeMdns: boolean;
       includeAdb: boolean;
@@ -63,11 +71,12 @@ export type LinkCommand =
       port: number;
       transport: TransportPreference;
       stateDir?: string;
+      reversePort?: number;
       codeLength?: number;
       ttlMs?: number;
       timeoutMs?: number;
       qr?: boolean;
-      sas?: boolean;
+      sas?: boolean | string;
     }
   | {
       kind: "link";
@@ -76,6 +85,7 @@ export type LinkCommand =
       port: number;
       transport: TransportPreference;
       stateDir?: string;
+      reversePort?: number;
       host?: string;
       serial?: string;
       manual?: string;
@@ -84,7 +94,7 @@ export type LinkCommand =
       code?: string;
       fingerprint?: string;
       timeoutMs?: number;
-      sas?: boolean;
+      sas?: boolean | string;
     }
   | {
       kind: "link";
@@ -92,6 +102,7 @@ export type LinkCommand =
       port: number;
       transport: TransportPreference;
       stateDir?: string;
+      reversePort?: number;
       out?: string;
       timeoutMs?: number;
     }
@@ -101,6 +112,7 @@ export type LinkCommand =
       adb: boolean;
       transport: TransportPreference;
       stateDir?: string;
+      reversePort?: number;
       out?: string;
       intervalMs: number;
       timeoutMs?: number;
@@ -113,6 +125,7 @@ export type LinkCommand =
       to: string;
       transport: TransportPreference;
       stateDir?: string;
+      reversePort?: number;
       bundle: boolean;
     }
   | {
@@ -122,6 +135,7 @@ export type LinkCommand =
       scope: "latest" | "all";
       transport: TransportPreference;
       stateDir?: string;
+      reversePort?: number;
       out?: string;
       timeoutMs?: number;
     }
@@ -132,6 +146,7 @@ export type LinkCommand =
       to: string;
       transport: TransportPreference;
       stateDir?: string;
+      reversePort?: number;
     };
 
 const HELP_FLAGS = new Set(["--help", "-h"]);
@@ -353,6 +368,11 @@ function optionalTimeout(scanned: ScannedLinkArgs): number | undefined {
   return raw === undefined ? undefined : positiveInteger(raw, "--timeout-ms");
 }
 
+function optionalReversePort(scanned: ScannedLinkArgs): number | undefined {
+  const raw = lastValue(scanned, "--reverse-port");
+  return raw === undefined ? undefined : portNumber(raw, "--reverse-port");
+}
+
 function parsePairArgs(rest: string[]): Command {
   const normalized: string[] = [];
   for (let i = 0; i < rest.length; i += 1) {
@@ -371,6 +391,23 @@ function parsePairArgs(rest: string[]): Command {
       }
     } else if (arg.startsWith("--qr=")) {
       normalized.push("--qr-payload", arg.slice("--qr=".length));
+    } else if (arg === "--sas") {
+      const next = rest[i + 1];
+      if (next !== undefined && !next.startsWith("-")) {
+        if (!/^\d{6}$/.test(next)) {
+          throw new Error("--sas must be a 6-digit numeric SAS");
+        }
+        normalized.push("--sas-value", next);
+        i += 1;
+      } else {
+        normalized.push("--sas");
+      }
+    } else if (arg.startsWith("--sas=")) {
+      const value = arg.slice("--sas=".length);
+      if (!/^\d{6}$/.test(value)) {
+        throw new Error("--sas must be a 6-digit numeric SAS");
+      }
+      normalized.push("--sas-value", value);
     } else {
       normalized.push(arg);
     }
@@ -391,6 +428,8 @@ function parsePairArgs(rest: string[]): Command {
       "--qr-payload",
       "--code",
       "--fingerprint",
+      "--sas-value",
+      "--reverse-port",
     ],
     ["--qr", "--sas"],
   );
@@ -399,6 +438,7 @@ function parsePairArgs(rest: string[]): Command {
   const port = portRaw === undefined ? LINK_DEFAULT_PORT : portNumber(portRaw);
   const transport = transportFrom(scanned);
   const stateDir = lastValue(scanned, "--state-dir");
+  const reversePort = optionalReversePort(scanned);
   const timeoutMs = optionalTimeout(scanned);
   const codeLengthRaw = lastValue(scanned, "--code-length");
   const ttlRaw = lastValue(scanned, "--ttl-ms");
@@ -408,7 +448,12 @@ function parsePairArgs(rest: string[]): Command {
   const tailscale = lastValue(scanned, "--tailscale");
   const qrPayload = lastValue(scanned, "--qr-payload");
   const qrFlag = scanned.flags.has("--qr");
-  const sas = scanned.flags.has("--sas");
+  const sasFlag = scanned.flags.has("--sas");
+  const sasValue = lastValue(scanned, "--sas-value");
+  if (sasFlag && sasValue !== undefined) {
+    throw new Error("--sas cannot be combined with --sas <digits>");
+  }
+  const sas: boolean | string | undefined = sasValue ?? (sasFlag ? true : undefined);
   const code = lastValue(scanned, "--code");
   const fingerprint = lastValue(scanned, "--fingerprint");
   const clientMode =
@@ -465,6 +510,7 @@ function parsePairArgs(rest: string[]): Command {
       port: resolvedPort,
       transport,
       ...(stateDir === undefined ? {} : { stateDir }),
+      ...(reversePort === undefined ? {} : { reversePort }),
       ...(resolvedHost === undefined ? {} : { host: resolvedHost }),
       ...(serial === undefined ? {} : { serial }),
       ...(manual === undefined ? {} : { manual }),
@@ -473,7 +519,7 @@ function parsePairArgs(rest: string[]): Command {
       ...(code === undefined ? {} : { code }),
       ...(fingerprint === undefined ? {} : { fingerprint }),
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
-      ...(sas ? { sas: true } : {}),
+      ...(sas === undefined ? {} : { sas }),
     };
   }
 
@@ -489,11 +535,12 @@ function parsePairArgs(rest: string[]): Command {
     port,
     transport,
     ...(stateDir === undefined ? {} : { stateDir }),
+    ...(reversePort === undefined ? {} : { reversePort }),
     ...(codeLength === undefined ? {} : { codeLength }),
     ...(ttlMs === undefined ? {} : { ttlMs }),
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
     ...(qrFlag ? { qr: true } : {}),
-    ...(sas ? { sas: true } : {}),
+    ...(sas === undefined ? {} : { sas }),
   };
 }
 
@@ -504,26 +551,29 @@ function parseLinkArgs(args: string[]): Command {
   const rest = args.slice(1);
 
   if (action === "status") {
-    const scanned = scanLinkArgs(rest, ["--state-dir", "--transport"], ["--json"]);
+    const scanned = scanLinkArgs(rest, ["--state-dir", "--transport", "--reverse-port"], ["--json"]);
     requireNoPositionals(scanned, "status");
     const stateDir = lastValue(scanned, "--state-dir");
+    const reversePort = optionalReversePort(scanned);
     return {
       kind: "link",
       action: "status",
       json: scanned.flags.has("--json"),
       transport: transportFrom(scanned),
       ...(stateDir === undefined ? {} : { stateDir }),
+      ...(reversePort === undefined ? {} : { reversePort }),
     };
   }
 
   if (action === "devices") {
     const scanned = scanLinkArgs(
       rest,
-      ["--state-dir", "--transport", "--manual", "--timeout-ms", "--cidr", "--tailscale"],
+      ["--state-dir", "--transport", "--manual", "--timeout-ms", "--cidr", "--tailscale", "--reverse-port"],
       ["--json", "--no-mdns", "--no-adb", "--no-broadcast", "--no-sweep", "--no-tailscale", "--explain"],
     );
     requireNoPositionals(scanned, "devices");
     const stateDir = lastValue(scanned, "--state-dir");
+    const reversePort = optionalReversePort(scanned);
     const timeoutMs = optionalTimeout(scanned);
     const cidr = lastValue(scanned, "--cidr");
     const manual = allValues(scanned, "--manual");
@@ -535,6 +585,7 @@ function parseLinkArgs(args: string[]): Command {
       json: scanned.flags.has("--json"),
       transport: transportFrom(scanned),
       ...(stateDir === undefined ? {} : { stateDir }),
+      ...(reversePort === undefined ? {} : { reversePort }),
       manual,
       includeMdns: !scanned.flags.has("--no-mdns"),
       includeAdb: !scanned.flags.has("--no-adb"),
@@ -550,10 +601,15 @@ function parseLinkArgs(args: string[]): Command {
   if (action === "pair") return parsePairArgs(rest);
 
   if (action === "listen") {
-    const scanned = scanLinkArgs(rest, ["--port", "--state-dir", "--transport", "--out", "--timeout-ms"], []);
+    const scanned = scanLinkArgs(
+      rest,
+      ["--port", "--state-dir", "--transport", "--out", "--timeout-ms", "--reverse-port"],
+      [],
+    );
     requireNoPositionals(scanned, "listen");
     const portRaw = lastValue(scanned, "--port");
     const stateDir = lastValue(scanned, "--state-dir");
+    const reversePort = optionalReversePort(scanned);
     const out = lastValue(scanned, "--out");
     const timeoutMs = optionalTimeout(scanned);
     return {
@@ -562,6 +618,7 @@ function parseLinkArgs(args: string[]): Command {
       port: portRaw === undefined ? LINK_DEFAULT_PORT : portNumber(portRaw),
       transport: transportFrom(scanned),
       ...(stateDir === undefined ? {} : { stateDir }),
+      ...(reversePort === undefined ? {} : { reversePort }),
       ...(out === undefined ? {} : { out }),
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
     };
@@ -570,11 +627,12 @@ function parseLinkArgs(args: string[]): Command {
   if (action === "watch") {
     const scanned = scanLinkArgs(
       rest,
-      ["--state-dir", "--transport", "--out", "--interval-ms", "--timeout-ms"],
+      ["--state-dir", "--transport", "--out", "--interval-ms", "--timeout-ms", "--reverse-port"],
       ["--adb", "--once"],
     );
     requireNoPositionals(scanned, "watch");
     const stateDir = lastValue(scanned, "--state-dir");
+    const reversePort = optionalReversePort(scanned);
     const out = lastValue(scanned, "--out");
     const intervalRaw = lastValue(scanned, "--interval-ms");
     const intervalMs = intervalRaw === undefined ? 5000 : positiveInteger(intervalRaw, "--interval-ms");
@@ -590,6 +648,7 @@ function parseLinkArgs(args: string[]): Command {
       adb: scanned.flags.has("--adb"),
       transport,
       ...(stateDir === undefined ? {} : { stateDir }),
+      ...(reversePort === undefined ? {} : { reversePort }),
       ...(out === undefined ? {} : { out }),
       intervalMs,
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
@@ -598,12 +657,13 @@ function parseLinkArgs(args: string[]): Command {
   }
 
   if (action === "send") {
-    const scanned = scanLinkArgs(rest, ["--to", "--state-dir", "--transport"], ["--bundle"]);
+    const scanned = scanLinkArgs(rest, ["--to", "--state-dir", "--transport", "--reverse-port"], ["--bundle"]);
     if (scanned.positionals.length === 0) throw new Error("clopsie link send needs a path");
     if (scanned.positionals.length > 1) throw new Error(`unexpected argument: ${scanned.positionals[1]}`);
     const to = lastValue(scanned, "--to");
     if (!to) throw new Error("clopsie link send needs --to <device>");
     const stateDir = lastValue(scanned, "--state-dir");
+    const reversePort = optionalReversePort(scanned);
     return {
       kind: "link",
       action: "send",
@@ -611,6 +671,7 @@ function parseLinkArgs(args: string[]): Command {
       to,
       transport: transportFrom(scanned),
       ...(stateDir === undefined ? {} : { stateDir }),
+      ...(reversePort === undefined ? {} : { reversePort }),
       bundle: scanned.flags.has("--bundle"),
     };
   }
@@ -618,7 +679,7 @@ function parseLinkArgs(args: string[]): Command {
   if (action === "pull") {
     const scanned = scanLinkArgs(
       rest,
-      ["--to", "--state-dir", "--transport", "--out", "--timeout-ms"],
+      ["--to", "--state-dir", "--transport", "--out", "--timeout-ms", "--reverse-port"],
       ["--latest", "--all"],
     );
     requireNoPositionals(scanned, "pull");
@@ -628,6 +689,7 @@ function parseLinkArgs(args: string[]): Command {
       throw new Error("--latest and --all cannot be used together");
     }
     const stateDir = lastValue(scanned, "--state-dir");
+    const reversePort = optionalReversePort(scanned);
     const out = lastValue(scanned, "--out");
     const timeoutMs = optionalTimeout(scanned);
     return {
@@ -637,19 +699,21 @@ function parseLinkArgs(args: string[]): Command {
       scope: scanned.flags.has("--all") ? "all" : "latest",
       transport: transportFrom(scanned),
       ...(stateDir === undefined ? {} : { stateDir }),
+      ...(reversePort === undefined ? {} : { reversePort }),
       ...(out === undefined ? {} : { out }),
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
     };
   }
 
   if (action === "text") {
-    const scanned = scanLinkArgs(rest, ["--to", "--state-dir", "--transport"], []);
+    const scanned = scanLinkArgs(rest, ["--to", "--state-dir", "--transport", "--reverse-port"], []);
     if (scanned.positionals.length === 0) throw new Error("clopsie link text needs a message");
     const to = lastValue(scanned, "--to");
     if (!to) throw new Error("clopsie link text needs --to <device>");
     const message = scanned.positionals.join(" ").trim();
     if (message === "") throw new Error("clopsie link text needs a message");
     const stateDir = lastValue(scanned, "--state-dir");
+    const reversePort = optionalReversePort(scanned);
     return {
       kind: "link",
       action: "text",
@@ -657,6 +721,7 @@ function parseLinkArgs(args: string[]): Command {
       to,
       transport: transportFrom(scanned),
       ...(stateDir === undefined ? {} : { stateDir }),
+      ...(reversePort === undefined ? {} : { reversePort }),
     };
   }
 
