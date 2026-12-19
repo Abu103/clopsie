@@ -39,13 +39,13 @@ clopsie ai status [--json]
 clopsie ai test [--json]
 clopsie ai analyze <file.arec|text.txt> [--json]
 
-clopsie link status [--json] [--state-dir <dir>]
-clopsie link devices [--json] [--manual <host[:port]>]... [--no-mdns] [--no-adb] [--timeout-ms <ms>]
-clopsie link pair [--port 47923] [--code-length <4-12>] [--ttl-ms <ms>] [--timeout-ms <ms>]
-clopsie link pair --host <host> [--port 47923] --code <code> [--fingerprint <sha256>]
-clopsie link pair --serial <adb-serial> --code <code> [--fingerprint <sha256>]
-clopsie link listen [--port 47923] [--out <dir>] [--timeout-ms <ms>]
-clopsie link watch [--adb] [--interval-ms <ms>] [--timeout-ms <ms>] [--once] [--out <dir>]
+clopsie link status [--json] [--state-dir <dir>] [--reverse-port 47925]
+clopsie link devices [--json] [--explain] [--manual <host[:port]>]... [--no-mdns] [--no-adb] [--timeout-ms <ms>] [--reverse-port 47925]
+clopsie link pair [--port 47923] [--code-length <4-12>] [--ttl-ms <ms>] [--timeout-ms <ms>] [--sas [<digits>]] [--reverse-port 47925]
+clopsie link pair --host <host> [--port 47923] --code <code> [--fingerprint <sha256>] [--sas [<digits>]]
+clopsie link pair --serial <adb-serial> --code <code> [--fingerprint <sha256>] [--sas [<digits>]]
+clopsie link listen [--port 47923] [--out <dir>] [--timeout-ms <ms>] [--reverse-port 47925]
+clopsie link watch [--adb] [--interval-ms <ms>] [--timeout-ms <ms>] [--once] [--out <dir>] [--reverse-port 47925]
 clopsie link send <path> --to <device> [--transport auto|adb|lan] [--bundle]
 clopsie link pull --to <device> [--latest|--all] [--transport auto|adb|lan] [--timeout-ms <ms>] [--out <dir>]
 clopsie link text <message> --to <device> [--transport auto|adb|lan]
@@ -72,13 +72,36 @@ API keys are read only from `CLOPSIE_API_KEY_<PROVIDER>` (for example `CLOPSIE_A
 `clopsie link` uses the real `LinkNode` API from `@clopsie/link-core` (`createLinkNode`) and keeps `--transport auto|adb|lan`. The CLI default creates the node with mDNS discovery enabled (`MdnsDiscovery`) and no telemetry or hosted service. A stable device identity is stored in `device.json` under the Link state dir (default `CLOPSIE_LINK_STATE_DIR` or `~/.clopsie/link`; override with `--state-dir`). Received files/bundles go to `~/Clopsie/incoming` by default or `--out <dir>`.
 
 - `link status [--json]`: reads node state and reports device/fingerprint, paired peers, listener info, ADB transport availability, chosen transport/reason, last selection (including sticky), and active sessions; closes the node cleanly.
-- `link devices [--json]`: calls `discover({ manual, includeMdns, includeAdb })` and prints LAN, manual, and ADB peers with transport, address, and fingerprint. Supports repeatable `--manual host[:port]`, `--no-mdns`, `--no-adb`, and `--timeout-ms`.
+- `link devices [--json] [--explain]`: calls `discover({ manual, includeMdns, includeAdb })` and prints LAN, manual, and ADB peers with transport, address, and fingerprint. Supports repeatable `--manual host[:port]`, `--no-mdns`, `--no-adb`, and `--timeout-ms`. `--explain` prints diagnostics and, for Windows firewall/network issues, exact `fix:` remediation commands.
 - `link pair`: host mode calls `beginPairing` + `listen`, prints the pairing code, local fingerprint, and endpoint, waits until paired or timeout (`--timeout-ms`, `--ttl-ms`, `--code-length`), then closes. Client mode uses `pairWithPeer` with `--host` + `--port` or `--serial`, plus `--code` and optional `--fingerprint`.
 - `link listen [--port] [--out]`: runs the TLS listener with auto-accept for files, bundles, and text into the destination dir, prints incoming text/transfer/cancel events, and stays until Ctrl-C/SIGINT or `--timeout-ms`.
 - `link watch [--adb]`: polls discover/ADB, then calls `LinkNode.pull` for paired peers to collect peer-initiated offers/text. Supports `--interval-ms`, `--timeout-ms`, `--once`, and `--out`.
 - `link send <path> --to <device>`: resolves the paired target, uses `sendFile` for a file and `sendBundle` automatically for a directory (or when `--bundle` is set); `--bundle` with a file is rejected.
 - `link pull --to <device> [--latest|--all]`: calls `LinkNode.pull` and prints received texts/transfers. Link v1 has no pull-request control message, so the peer must push offers/text on connect (for example Android pushing new recordings). `--latest`/`--all` cannot request items directly; do not invent wire messages. When nothing is offered, the CLI prints this limitation explicitly.
 - `link text <message> --to <device>`: calls `sendText`.
+
+### SAS confirmation
+
+Pairing always prints `SAS: <6 digits>` derived by SPAKE2 so it can be compared with the digits shown on the phone. `--sas <digits>` passes the expected SAS to link-core; a mismatch aborts with `sas_mismatch` before either side persists the peer. On an interactive terminal (or bare `--sas`) the CLI prompts you to type the SAS shown on the phone and aborts before saving the peer if it does not match. `link-core` also accepts `confirmSas` for async prompts on both client and host pairing.
+
+### ADB tunnel directions
+
+- PC to phone (existing forward path, unchanged): `adb -s <serial> forward tcp:0 tcp:47923`. The PC connects to the allocated `127.0.0.1:<port>`; the phone Link server remains on 47923.
+- Phone to PC: `adb -s <serial> reverse tcp:47925 tcp:47923`. The phone connects to `127.0.0.1:47925`, which adbd forwards to the PC listener on 47923. The default phone-side reverse port is 47925 (`LINK_ADB_REVERSE_PORT`) because binding 47923 on the phone collides with the phone's own `0.0.0.0:47923` Link listener. Override it with `--reverse-port <n>` (mapped to `LinkNodeOptions.adb.reversePort`).
+
+### Windows firewall and network profile
+
+Phone-to-PC transfers need inbound reachability to the running `clopsie` executable on a Private network. A dismissed Windows prompt can leave an enabled inbound **Block** rule for the executable, and a **Public** Wi-Fi network profile blocks inbound phone-to-PC connections while PC-to-phone transfers still work.
+
+`clopsie link devices --explain` detects an enabled inbound Block rule for the running executable (matching the executable path/name, Clopsie rule names, or TCP 47923), a missing inbound allow rule, and Public active network profiles. It prints exact remediation commands, for example:
+
+```powershell
+netsh advfirewall firewall delete rule name="<block rule name>"
+netsh advfirewall firewall add rule name="Clopsie Link" dir=in action=allow program="C:\path\to\clopsie-windows-x64.exe" protocol=TCP localport=47923 profile=private enable=yes
+powershell -NoProfile -Command "Set-NetConnectionProfile -InterfaceAlias 'Wi-Fi' -NetworkCategory Private"
+```
+
+Run the firewall commands in an elevated Command Prompt or PowerShell. If `netsh` or `PowerShell` are unavailable, `--explain` reports the firewall or network profile state as **unknown** instead of silently assuming it is fine.
 
 ## Tests
 

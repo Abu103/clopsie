@@ -49,6 +49,7 @@ import {
   type PairingCode,
 } from "./pairing.js";
 import {
+  LINK_ADB_REVERSE_PORT,
   LINK_DEFAULT_PORT,
   type LinkDevice,
   type OfferMessage,
@@ -150,6 +151,7 @@ export interface LinkDiscoveryDiagnosticsOptions {
   firewall?: WindowsFirewallInspection | null;
   firewallCheck?: () => Promise<WindowsFirewallInspection | null> | WindowsFirewallInspection | null;
   firewallRunner?: DiagnosticCommandRunner;
+  executablePath?: string;
 }
 
 export interface LinkDiscoveryOptions {
@@ -170,7 +172,7 @@ export interface LinkNodeOptions {
   peerStore?: FilePairedPeerStore;
   pairingManager?: PairingManager;
   mdns?: MdnsDiscoveryService;
-  adb?: { runner?: AdbRunner; devicePort?: number; enabled?: boolean };
+  adb?: { runner?: AdbRunner; devicePort?: number; reversePort?: number; enabled?: boolean };
   discovery?: LinkDiscoveryOptions;
   tailscale?: { runner?: TailscaleRunner };
   autoAccept?: boolean | ((offer: OfferMessage, remoteDevice?: LinkDevice) => boolean | Promise<boolean>);
@@ -232,6 +234,12 @@ export interface PairWithPeerOptions {
   expectedSas?: string;
   /** Receives the derived numeric SAS for out-of-band comparison. */
   onSas?: (sas: string) => void;
+  /**
+   * Optional interactive SAS confirmation hook called after the SAS is derived
+   * and before pair.confirm is sent. Return false (or throw) to abort before
+   * either peer persists the pairing.
+   */
+  confirmSas?: (sas: string) => boolean | Promise<boolean>;
 }
 
 export interface DiscoverOptions {
@@ -420,6 +428,10 @@ export class LinkNode extends EventEmitter {
   private readonly activeSockets = new Set<TLSSocket>();
   private readonly serverSessions = new Map<SyncSession, { peerId?: string }>();
   private listenHandle: LinkListenHandle | null = null;
+  private pairingSasGuard: {
+    expectedSas?: string;
+    confirmSas?: (sas: string) => boolean | Promise<boolean>;
+  } | null = null;
   private lastSelection: LinkSelectionStatus | null = null;
   private lastAdbAvailable: boolean | null = null;
   private lastAdbError: string | null = null;
@@ -449,7 +461,11 @@ export class LinkNode extends EventEmitter {
     this.discoveryDiagnostics = discovery?.diagnostics;
     this.adbRunner = options.adb?.runner ?? new NodeAdbRunner();
     this.adbEnabled = options.adb?.enabled !== false;
-    this.adbManager = new AdbTunnelManager(this.adbRunner, options.adb?.devicePort ?? LINK_DEFAULT_PORT);
+    this.adbManager = new AdbTunnelManager(
+      this.adbRunner,
+      options.adb?.devicePort ?? LINK_DEFAULT_PORT,
+      options.adb?.reversePort ?? LINK_ADB_REVERSE_PORT,
+    );
     this.autoAccept = options.autoAccept ?? true;
     this.maxTransferBytes = options.maxTransferBytes;
     this.chunkSize = options.chunkSize;
@@ -492,8 +508,17 @@ export class LinkNode extends EventEmitter {
       codeLength?: number;
       qr?: boolean | { host?: string; port?: number };
       secret?: string;
+      expectedSas?: string;
+      confirmSas?: (sas: string) => boolean | Promise<boolean>;
     } = {},
   ): LinkPairingInvite {
+    this.pairingSasGuard =
+      options.expectedSas !== undefined || options.confirmSas
+        ? {
+            ...(options.expectedSas !== undefined ? { expectedSas: options.expectedSas } : {}),
+            ...(options.confirmSas ? { confirmSas: options.confirmSas } : {}),
+          }
+        : null;
     const secret =
       options.secret ?? (options.qr ? createPairingSecret() : undefined);
     if (options.ttlMs !== undefined || options.maxAttempts !== undefined || options.codeLength !== undefined) {
@@ -831,6 +856,9 @@ export class LinkNode extends EventEmitter {
         ...(this.discoveryDiagnostics?.firewallRunner
           ? { firewallRunner: this.discoveryDiagnostics.firewallRunner }
           : {}),
+        ...(this.discoveryDiagnostics?.executablePath
+          ? { executablePath: this.discoveryDiagnostics.executablePath }
+          : {}),
         pairedPeerCount: this.peerStore.list().length,
         linkServiceListening: this.listenHandle !== null,
         ...(mdnsSource?.error ? { mdnsError: mdnsSource.error } : {}),
@@ -1092,6 +1120,23 @@ export class LinkNode extends EventEmitter {
         await rejectPairing("pairing confirmation failed");
         return;
       }
+      const sasGuard = this.pairingSasGuard;
+      try {
+        if (sasGuard?.expectedSas !== undefined) spake2.requireSas(sasGuard.expectedSas);
+        if (sasGuard?.confirmSas) {
+          const confirmed = await sasGuard.confirmSas(spake2.sas);
+          if (!confirmed) {
+            throw new PairingError(
+              "sas_mismatch",
+              "SAS was not confirmed: pairing aborted before persisting the peer",
+            );
+          }
+        }
+      } catch (error) {
+        this.pairingManager.failSpake2Attempt();
+        await rejectPairing(toError(error).message);
+        return;
+      }
       const result = this.pairingManager.completeSpake2(hello.device, peerFingerprint);
       if (!result.ok) {
         await rejectPairing(result.reason);
@@ -1119,6 +1164,7 @@ export class LinkNode extends EventEmitter {
         ...(remoteHost === undefined ? {} : { lastLan: { host: remoteHost, port: LINK_DEFAULT_PORT } }),
         ...(endpoints.length > 0 ? { endpoints } : {}),
       });
+      this.pairingSasGuard = null;
       this.dispatchPairingSas({ sas: spake2.sas, peerId: stored.device.id, fingerprint: stored.fingerprint });
       await stream.sendControl({
         type: "pair.accept",
@@ -1257,9 +1303,19 @@ export class LinkNode extends EventEmitter {
         }
         const keyResult = spake2.finish(reply.message);
         const frontierPeerId = hello.device.id;
-        options.onSas?.(keyResult.sas);
-        this.dispatchPairingSas({ sas: keyResult.sas, peerId: frontierPeerId, fingerprint: normalizeFingerprint(peerFingerprint) });
+        const derivedSas = keyResult.sas;
+        options.onSas?.(derivedSas);
+        this.dispatchPairingSas({ sas: derivedSas, peerId: frontierPeerId, fingerprint: normalizeFingerprint(peerFingerprint) });
         if (options.expectedSas !== undefined) spake2.requireSas(options.expectedSas);
+        if (options.confirmSas) {
+          const confirmed = await options.confirmSas(derivedSas);
+          if (!confirmed) {
+            throw new PairingError(
+              "sas_mismatch",
+              "SAS was not confirmed: pairing aborted before persisting the peer",
+            );
+          }
+        }
         await stream.sendControl({ type: "pair.confirm", mac: spake2.ownConfirmationHex() });
         const frame = await withTimeout(stream.nextFrame(), timeoutMs, "timed out waiting for pairing response");
         if (frame.kind !== "J") throw new PairingError("pair_protocol_error", "expected a JSON pairing response");

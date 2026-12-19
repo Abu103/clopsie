@@ -412,22 +412,167 @@ describe("discovery --explain diagnostics", () => {
   it("inspects Windows firewall state via an injectable command runner", async () => {
     const runner = {
       async run(command: string, args: string[]) {
-        if (args.includes("state")) {
-          return { stdout: "Domain Profile Settings:\nState ON\nPrivate Profile Settings:\nState ON\n", stderr: "", exitCode: 0 };
+        if (command === "netsh" && args.includes("state")) {
+          return {
+            stdout:
+              "Domain Profile Settings:\nState ON\nPrivate Profile Settings:\nState ON\nPublic Profile Settings:\nState ON\n",
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        if (command === "powershell.exe") {
+          return { stdout: "Wi-Fi|Home Wi-Fi|Private\n", stderr: "", exitCode: 0 };
         }
         return {
-          stdout: "Rule Name: Clopsie Link\nEnabled: Yes\nAction: Allow\nLocalPort: 47923\n",
+          stdout:
+            "Rule Name: Clopsie Link\nEnabled: Yes\nDirection: In\nAction: Allow\nLocalPort: 47923\n",
           stderr: "",
           exitCode: 0,
         };
       },
     };
     const inspection = await inspectWindowsFirewall(runner);
-    expect(inspection).toEqual({
+    expect(inspection).toMatchObject({
       enabled: true,
       rulesAllowLink: true,
-      detail: expect.stringContaining("Clopsie"),
+      firewallStateKnown: true,
+      rulesKnown: true,
+      profilesKnown: true,
+      unknown: false,
+      networkProfiles: [{ interfaceAlias: "Wi-Fi", name: "Home Wi-Fi", category: "private" }],
+      firewallCommands: [],
+      networkCommands: [],
     });
+    expect(inspection.detail).toContain("Clopsie");
+    expect(inspection.inboundBlockRules).toEqual([]);
+    expect(inspection.inboundAllowRules?.[0]?.name).toBe("Clopsie Link");
+  });
+
+  it("detects an inbound Block rule for the running executable and a Public Wi-Fi profile with exact fixes", async () => {
+    const executablePath = "C:\\Tools\\clopsie-windows-x64.exe";
+    const rulesOutput = [
+      "Rule Name:                            Clopsie Link",
+      "----------------------------------------------------------------------",
+      "Enabled:                              Yes",
+      "Direction:                            In",
+      "Profiles:                             Domain,Private,Public",
+      "LocalPort:                            47923",
+      "Action:                               Allow",
+      "",
+      "Rule Name:                            Clopsie Blocked",
+      "----------------------------------------------------------------------",
+      "Enabled:                              Yes",
+      "Direction:                            In",
+      "Profiles:                             Public",
+      "LocalPort:                            Any",
+      "Program:                              C:\\Tools\\clopsie-windows-x64.exe",
+      "Action:                               Block",
+      "",
+    ].join("\r\n");
+    const runner = {
+      calls: [] as Array<{ command: string; args: string[] }>,
+      async run(command: string, args: string[]) {
+        this.calls.push({ command, args });
+        if (command === "netsh" && args.includes("state")) {
+          return {
+            stdout:
+              "Domain Profile Settings:\nState ON\nPrivate Profile Settings:\nState ON\nPublic Profile Settings:\nState ON\n",
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        if (command === "powershell.exe") {
+          return { stdout: "Wi-Fi|Home Wi-Fi|Public\n", stderr: "", exitCode: 0 };
+        }
+        return { stdout: rulesOutput, stderr: "", exitCode: 0 };
+      },
+    };
+    const inspection = await inspectWindowsFirewall(runner, { executablePath });
+    expect(inspection.rulesAllowLink).toBe(false);
+    expect(inspection.inboundBlockRules).toEqual([
+      {
+        name: "Clopsie Blocked",
+        action: "block",
+        program: executablePath,
+        localPort: "Any",
+        profiles: "Public",
+      },
+    ]);
+    expect(inspection.inboundAllowRules?.[0]?.name).toBe("Clopsie Link");
+    expect(inspection.publicNetworkProfiles).toEqual([
+      { interfaceAlias: "Wi-Fi", name: "Home Wi-Fi", category: "public" },
+    ]);
+    expect(inspection.firewallCommands).toEqual([
+      'netsh advfirewall firewall delete rule name="Clopsie Blocked"',
+      'netsh advfirewall firewall add rule name="Clopsie Link" dir=in action=allow program="C:\\Tools\\clopsie-windows-x64.exe" protocol=TCP localport=47923 profile=private enable=yes',
+    ]);
+    expect(inspection.networkCommands).toEqual([
+      `powershell -NoProfile -Command "Set-NetConnectionProfile -InterfaceAlias 'Wi-Fi' -NetworkCategory Private"`,
+    ]);
+
+    const diagnostics = await diagnoseDiscovery({
+      peers: [],
+      sources: [{ source: "mdns", ok: true, count: 0, durationMs: 1 }],
+      platform: "win32",
+      interfaces: [],
+      firewallRunner: runner,
+      executablePath,
+    });
+    const firewall = diagnostics.find((entry) => entry.code === "windows_firewall");
+    expect(firewall?.severity).toBe("warning");
+    expect(firewall?.message).toContain("Block rule");
+    expect(firewall?.message).toContain("Clopsie Blocked");
+    expect(firewall?.commands).toEqual(inspection.firewallCommands);
+    expect(firewall?.commands?.join("\n")).toContain("netsh advfirewall firewall delete rule");
+    expect(firewall?.commands?.join("\n")).toContain("dir=in action=allow");
+    const network = diagnostics.find((entry) => entry.code === "windows_network_profile");
+    expect(network?.severity).toBe("warning");
+    expect(network?.message).toContain("Public");
+    expect(network?.commands).toEqual(inspection.networkCommands);
+    expect(network?.commands?.[0]).toContain("Set-NetConnectionProfile");
+    expect(network?.commands?.[0]).toContain("-NetworkCategory Private");
+  });
+
+  it("reports unknown Windows firewall and network profile state when commands are unavailable", async () => {
+    const unavailable = {
+      async run() {
+        return { stdout: "", stderr: "not found", exitCode: 127 };
+      },
+    };
+    const inspection = await inspectWindowsFirewall(unavailable, { executablePath: "C:\\Tools\\clopsie.exe" });
+    expect(inspection.unknown).toBe(true);
+    expect(inspection.firewallStateKnown).toBe(false);
+    expect(inspection.rulesKnown).toBe(false);
+    expect(inspection.profilesKnown).toBe(false);
+    expect(inspection.unknownReasons?.join(" ")).toContain("Windows Firewall state unavailable");
+    expect(inspection.unknownReasons?.join(" ")).toContain("active network profile unavailable");
+    expect(inspection.firewallCommands).toEqual([]);
+    expect(inspection.networkCommands).toEqual([]);
+
+    const diagnostics = await diagnoseDiscovery({
+      peers: [],
+      sources: [{ source: "mdns", ok: true, count: 0, durationMs: 1 }],
+      platform: "win32",
+      interfaces: [],
+      firewallRunner: unavailable,
+    });
+    const firewall = diagnostics.find((entry) => entry.code === "windows_firewall");
+    expect(firewall?.severity).toBe("info");
+    expect(firewall?.message).toContain("unknown");
+    const network = diagnostics.find((entry) => entry.code === "windows_network_profile");
+    expect(network?.severity).toBe("info");
+    expect(network?.message).toContain("unknown");
+
+    const thrown = await diagnoseDiscovery({
+      peers: [],
+      platform: "win32",
+      interfaces: [],
+      firewallCheck: () => {
+        throw new Error("netsh missing");
+      },
+    });
+    expect(thrown.find((entry) => entry.code === "windows_firewall")?.message).toContain("unknown");
+    expect(thrown.find((entry) => entry.code === "windows_network_profile")?.message).toContain("unknown");
   });
 });
 

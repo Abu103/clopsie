@@ -459,4 +459,61 @@ describe("parseArgs link commands", () => {
       "cannot be used together",
     );
   });
+
+  it("parses --reverse-port for ADB reverse tunnels and --sas <digits> confirmation", () => {
+    expect(parseArgs(["link", "listen", "--reverse-port", "47926"])).toEqual({
+      kind: "link",
+      action: "listen",
+      port: 47923,
+      transport: "auto",
+      reversePort: 47926,
+    });
+    expect(
+      parseArgs(["link", "pair", "--host", "192.168.1.5", "--code", "123456", "--reverse-port", "48010"]),
+    ).toEqual({
+      kind: "link",
+      action: "pair",
+      mode: "client",
+      port: 47923,
+      transport: "auto",
+      host: "192.168.1.5",
+      code: "123456",
+      reversePort: 48010,
+    });
+    expect(parseArgs(["link", "devices", "--explain", "--reverse-port", "47927"])).toMatchObject({
+      action: "devices",
+      explain: true,
+      reversePort: 47927,
+    });
+    expect(() => parseArgs(["link", "listen", "--reverse-port", "70000"])).toThrow("between 1 and 65535");
+
+    expect(parseArgs(["link", "pair", "--host", "192.168.1.5", "--code", "123456", "--sas", "123456"])).toEqual({
+      kind: "link",
+      action: "pair",
+      mode: "client",
+      port: 47923,
+      transport: "auto",
+      host: "192.168.1.5",
+      code: "123456",
+      sas: "123456",
+    });
+    expect(parseArgs(["link", "pair", "--host", "192.168.1.5", "--code", "123456", "--sas=654321"])).toMatchObject({
+      mode: "client",
+      sas: "654321",
+    });
+    expect(parseArgs(["link", "pair", "--sas", "123456"])).toEqual({
+      kind: "link",
+      action: "pair",
+      mode: "host",
+      port: 47923,
+      transport: "auto",
+      sas: "123456",
+    });
+    expect(() =>
+      parseArgs(["link", "pair", "--host", "192.168.1.5", "--code", "123456", "--sas", "12345"]),
+    ).toThrow("--sas must be a 6-digit numeric SAS");
+    expect(() =>
+      parseArgs(["link", "pair", "--host", "192.168.1.5", "--code", "123456", "--sas", "abcdef"]),
+    ).toThrow("--sas must be a 6-digit numeric SAS");
+  });
 });

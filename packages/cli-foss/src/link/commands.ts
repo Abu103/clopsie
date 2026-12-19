@@ -3,6 +3,7 @@ import type { Stats } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { join, resolve } from "node:path";
+import { createInterface } from "node:readline/promises";
 import {
   BroadcastBeaconDiscovery,
   createLinkNode,
@@ -54,6 +55,8 @@ export interface LinkNodeLike {
     codeLength?: number;
     qr?: boolean | { host?: string; port?: number };
     secret?: string;
+    expectedSas?: string;
+    confirmSas?: (sas: string) => boolean | Promise<boolean>;
   }): LinkPairingInvite;
   pairWithPeer(options: PairWithPeerOptions): Promise<PairedPeerRecord>;
   discover(options?: DiscoverOptions): Promise<DiscoveredPeer[]>;
@@ -82,6 +85,8 @@ export interface LinkCommandContext {
   broadcast?: BroadcastBeaconDiscovery | false;
   sweep?: SubnetSweepDiscovery | false;
   tailscale?: TailscaleDiscovery | false;
+  /** Injectable line prompt for interactive SAS confirmation. */
+  prompt?: (question: string) => Promise<string | null> | string | null;
 }
 
 function write(context: LinkCommandContext, text: string): void {
@@ -228,11 +233,13 @@ async function createNodeForCommand(command: LinkCommand, context: LinkCommandCo
   const stateDir = resolveStateDir(command, context);
   const destinationDir = resolveDestinationDir(destinationFor(command), context);
   const device = await resolveDevice(stateDir, context.platform ?? process.platform);
+  const reversePort = (command as { reversePort?: number }).reversePort;
   const options: LinkNodeOptions = {
     device,
     stateDir,
     destinationDir,
     autoAccept: true,
+    ...(reversePort === undefined ? {} : { adb: { reversePort } }),
   };
   if (context.createNode) return await context.createNode(options);
   return defaultCreateNode(options, context, command);
@@ -382,6 +389,39 @@ function printPullResult(context: LinkCommandContext, result: PullResult): void 
   for (const event of result.transfers) {
     write(context, `${formatTransferLine(event)}\n`);
   }
+}
+
+function canPromptInteractively(context: LinkCommandContext): boolean {
+  if (context.prompt) return true;
+  return Boolean(process.stdin.isTTY && process.stdout.isTTY);
+}
+
+async function promptLine(context: LinkCommandContext, question: string): Promise<string | null> {
+  if (context.prompt) return await context.prompt(question);
+  if (!process.stdin.isTTY) return null;
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    return await rl.question(question);
+  } finally {
+    rl.close();
+  }
+}
+
+async function confirmSasWithPrompt(context: LinkCommandContext, sas: string): Promise<boolean> {
+  const answer = await promptLine(context, "Type the SAS shown on the phone to confirm pairing: ");
+  if (answer === null) {
+    writeError(context, "SAS confirmation cancelled; pairing aborted before saving the peer.\n");
+    return false;
+  }
+  if (answer.trim() !== sas) {
+    writeError(context, "SAS mismatch: pairing aborted before saving the peer.\n");
+    return false;
+  }
+  return true;
+}
+
+function formatSasLine(sas: string): string {
+  return `SAS: ${sas}\nCompare this SAS with the one shown on the phone.\n`;
 }
 
 function attachListenPrinters(node: LinkNodeLike, context: LinkCommandContext): void {
@@ -540,6 +580,9 @@ async function runDevices(command: Extract<LinkCommand, { action: "devices" }>, 
         write(context, `Diagnostics (${report.diagnostics.length}):\n`);
         for (const diagnostic of report.diagnostics) {
           write(context, `- [${diagnostic.severity}] ${diagnostic.code}: ${diagnostic.message}\n  hint: ${diagnostic.hint}\n`);
+          for (const fix of diagnostic.commands ?? []) {
+            write(context, `  fix: ${fix}\n`);
+          }
         }
       }
     }
@@ -551,21 +594,36 @@ async function runPairHost(command: Extract<LinkCommand, { action: "pair"; mode:
   const node = await createNodeForCommand(command, context);
   const stop = stopSignalFor(context);
   try {
+    const expectedSas = typeof command.sas === "string" ? command.sas : undefined;
+    const wantsInteractiveConfirm = expectedSas === undefined && canPromptInteractively(context);
+    let sasPrinted = false;
+    const printSas = (sas: string) => {
+      if (sasPrinted) return;
+      sasPrinted = true;
+      write(context, formatSasLine(sas));
+    };
     const pairingOptions = {
       ...(command.codeLength === undefined ? {} : { codeLength: command.codeLength }),
       ...(command.ttlMs === undefined ? {} : { ttlMs: command.ttlMs }),
       ...(command.qr
         ? { qr: command.port === LINK_DEFAULT_PORT ? true : { port: command.port } }
         : {}),
+      ...(expectedSas === undefined ? {} : { expectedSas }),
+      ...(wantsInteractiveConfirm
+        ? {
+            confirmSas: async (sas: string) => {
+              printSas(sas);
+              return confirmSasWithPrompt(context, sas);
+            },
+          }
+        : {}),
     };
     const pairing = node.beginPairing(pairingOptions);
     const timeoutMs = command.timeoutMs ?? Math.max(1, pairing.expiresAt - Date.now());
     const waiter = createPairedWaiter(node, timeoutMs, stop.signal);
-    if (command.sas) {
-      node.on("pairingSas", (event: { sas?: string }) => {
-        if (event && typeof event.sas === "string") write(context, `SAS: ${event.sas}\n`);
-      });
-    }
+    node.on("pairingSas", (event: { sas?: string }) => {
+      if (event && typeof event.sas === "string") printSas(event.sas);
+    });
     let handle: LinkListenHandle;
     try {
       handle = await node.listen({ port: command.port });
@@ -590,6 +648,8 @@ async function runPairHost(command: Extract<LinkCommand, { action: "pair"; mode:
 
 async function runPairClient(command: Extract<LinkCommand, { action: "pair"; mode: "client" }>, context: LinkCommandContext): Promise<number> {
   return withNode(command, context, async (node) => {
+    const expectedSas = typeof command.sas === "string" ? command.sas : undefined;
+    const wantsInteractiveConfirm = expectedSas === undefined && canPromptInteractively(context);
     const options: PairWithPeerOptions = {
       ...(command.code === undefined ? {} : { code: command.code }),
       ...(command.qr === undefined ? {} : { qr: command.qr }),
@@ -598,11 +658,13 @@ async function runPairClient(command: Extract<LinkCommand, { action: "pair"; mod
       ...(command.transport === "auto" || command.serial !== undefined
         ? {}
         : { transport: command.transport }),
-      ...(command.sas
+      onSas: (sas: string) => {
+        write(context, formatSasLine(sas));
+      },
+      ...(expectedSas === undefined ? {} : { expectedSas }),
+      ...(wantsInteractiveConfirm
         ? {
-            onSas: (sas: string) => {
-              write(context, `SAS: ${sas}\n`);
-            },
+            confirmSas: async (sas: string) => confirmSasWithPrompt(context, sas),
           }
         : {}),
     };

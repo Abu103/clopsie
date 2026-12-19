@@ -19,6 +19,8 @@ export interface DiscoveryDiagnostic {
   message: string;
   hint: string;
   source?: DiscoverySource;
+  /** Exact remediation commands to print for actionable Windows diagnostics. */
+  commands?: string[];
 }
 
 export type DiscoveryDiagnosticCode =
@@ -26,6 +28,7 @@ export type DiscoveryDiagnosticCode =
   | "broadcast_blocked"
   | "ap_isolation"
   | "windows_firewall"
+  | "windows_network_profile"
   | "vpn_interface"
   | "android_local_network_permission"
   | "link_service_off"

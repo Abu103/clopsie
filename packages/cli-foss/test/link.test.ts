@@ -27,6 +27,7 @@ import type {
   SendTransferResult,
   TextMessage,
 } from "@clopsie/link-core";
+import { PairingError } from "@clopsie/link-core";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { LinkCommand } from "../src/args.js";
 import { parseArgs } from "../src/args.js";
@@ -120,6 +121,8 @@ class FakeLinkNode extends EventEmitter implements LinkNodeLike {
     codeLength?: number;
     qr?: boolean | { host?: string; port?: number };
     secret?: string;
+    expectedSas?: string;
+    confirmSas?: (sas: string) => boolean | Promise<boolean>;
   }): LinkPairingInvite {
     this.calls.push({ method: "beginPairing", args: [options] });
     const code = options?.codeLength ? "1".repeat(options.codeLength) : this.pairingCode.code;
@@ -446,6 +449,7 @@ describe("link pair", () => {
       timeoutMs: 2500,
       host: "192.168.1.5",
       port: 47924,
+      onSas: expect.any(Function),
     });
     expect(hostHarness.output()).toContain("Paired with Pixel 9 (phone-1)");
     expect(hasMethodCall(hostHarness.node, "close")).toBe(true);
@@ -468,11 +472,30 @@ describe("link pair", () => {
       code: "654321",
       serial: "R58M",
       devicePort: 47923,
+      onSas: expect.any(Function),
     });
   });
 });
 
 describe("link listen", () => {
+  it("passes --reverse-port to the node ADB options", async () => {
+    const harness = createHarness();
+    const command = linkCommand([
+      "link",
+      "listen",
+      "--port",
+      "48001",
+      "--reverse-port",
+      "47926",
+      "--timeout-ms",
+      "20",
+      "--state-dir",
+      stateDir,
+    ]);
+    expect(await runLinkCommand(command, harness.context)).toBe(0);
+    expect(harness.options.adb).toEqual({ reversePort: 47926 });
+  });
+
   it("runs the listener, prints incoming text/transfer events, and closes on timeout", async () => {
     const transferPath = join(outDir, "recording.mp4");
     const harness = createHarness((node) => {
@@ -808,6 +831,53 @@ describe("link discovery diagnostics and SPAKE2 CLI flags", () => {
     expect(json.discoverySources[0].source).toBe("broadcast");
   });
 
+  it("devices --explain prints exact Windows firewall and Public network profile remediation commands", async () => {
+    const report: DiscoveryReport = {
+      peers: [],
+      sources: [{ source: "mdns", ok: true, count: 0, durationMs: 1 }],
+      diagnostics: [
+        {
+          code: "windows_firewall",
+          severity: "warning",
+          message: "Windows Firewall has an enabled inbound Block rule for clopsie-windows-x64.exe",
+          hint: "Run these commands in an elevated Command Prompt or PowerShell:",
+          commands: [
+            'netsh advfirewall firewall delete rule name="Clopsie Blocked"',
+            'netsh advfirewall firewall add rule name="Clopsie Link" dir=in action=allow program="C:\\Tools\\clopsie-windows-x64.exe" protocol=TCP localport=47923 profile=private enable=yes',
+          ],
+        },
+        {
+          code: "windows_network_profile",
+          severity: "warning",
+          message: "Active Windows network profile (Wi-Fi) is Public",
+          hint: "Run this in PowerShell to set the active network to Private:",
+          commands: [
+            `powershell -NoProfile -Command "Set-NetConnectionProfile -InterfaceAlias 'Wi-Fi' -NetworkCategory Private"`,
+          ],
+        },
+      ],
+      generatedAt: 123,
+    };
+    const harness = createHarness((node) => {
+      node.discoveryReport = report;
+    });
+    expect(
+      await runLinkCommand(
+        linkCommand(["link", "devices", "--explain", "--state-dir", stateDir]),
+        harness.context,
+      ),
+    ).toBe(0);
+    const output = harness.output();
+    expect(output).toContain(
+      `fix: netsh advfirewall firewall delete rule name="Clopsie Blocked"`,
+    );
+    expect(output).toContain("dir=in action=allow");
+    expect(output).toContain("localport=47923 profile=private");
+    expect(output).toContain(
+      "fix: powershell -NoProfile -Command \"Set-NetConnectionProfile -InterfaceAlias 'Wi-Fi' -NetworkCategory Private\"",
+    );
+  });
+
   it("devices --explain prints source labels, diagnostics, and JSON report", async () => {
     const peer: DiscoveredPeer = {
       transport: "lan",
@@ -975,5 +1045,159 @@ describe("link discovery diagnostics and SPAKE2 CLI flags", () => {
       port: 47923,
     });
     expect(tailscaleHarness.output()).toContain("SAS: 654321");
+  });
+
+  it("passes --sas <digits> as expectedSas and aborts on a mismatch before reporting paired", async () => {
+    const harness = createHarness((node) => {
+      node.pairWithPeer = async (options) => {
+        node.calls.push({ method: "pairWithPeer", args: [options] });
+        options.onSas?.("123456");
+        if (options.expectedSas !== undefined && options.expectedSas !== "123456") {
+          throw new PairingError(
+            "sas_mismatch",
+            "SAS mismatch: the paired devices derived different short authentication strings",
+          );
+        }
+        return node.pairResult;
+      };
+    });
+    expect(
+      await runLinkCommand(
+        linkCommand([
+          "link",
+          "pair",
+          "--host",
+          "192.168.1.5",
+          "--code",
+          "123456",
+          "--sas",
+          "123456",
+          "--state-dir",
+          stateDir,
+        ]),
+        harness.context,
+      ),
+    ).toBe(0);
+    const options = harness.node.calls.find((call) => call.method === "pairWithPeer")?.args[0] as PairWithPeerOptions;
+    expect(options.expectedSas).toBe("123456");
+    expect(options.confirmSas).toBeUndefined();
+    expect(harness.output()).toContain("SAS: 123456");
+    expect(harness.output()).toContain("Paired with Pixel 9 (phone-1)");
+
+    const mismatch = createHarness((node) => {
+      node.pairWithPeer = async (options) => {
+        node.calls.push({ method: "pairWithPeer", args: [options] });
+        options.onSas?.("123456");
+        if (options.expectedSas !== "123456") {
+          throw new PairingError("sas_mismatch", "SAS mismatch");
+        }
+        return node.pairResult;
+      };
+    });
+    await expect(
+      runLinkCommand(
+        linkCommand([
+          "link",
+          "pair",
+          "--host",
+          "192.168.1.5",
+          "--code",
+          "123456",
+          "--sas",
+          "123459",
+          "--state-dir",
+          stateDir,
+        ]),
+        mismatch.context,
+      ),
+    ).rejects.toMatchObject({ code: "sas_mismatch" });
+    expect(hasMethodCall(mismatch.node, "close")).toBe(true);
+    expect(mismatch.output()).not.toContain("Paired with");
+  });
+
+  it("prompts to compare the SAS interactively and aborts on mismatch", async () => {
+    const prompts: string[] = [];
+    const failing = createHarness(
+      (node) => {
+        node.pairWithPeer = async (options) => {
+          node.calls.push({ method: "pairWithPeer", args: [options] });
+          options.onSas?.("123456");
+          const confirmed = options.confirmSas ? await options.confirmSas("123456") : true;
+          if (!confirmed) throw new PairingError("sas_mismatch", "SAS was not confirmed");
+          return node.pairResult;
+        };
+      },
+      {
+        prompt: async (question) => {
+          prompts.push(question);
+          return "000000";
+        },
+      },
+    );
+    await expect(
+      runLinkCommand(
+        linkCommand(["link", "pair", "--host", "192.168.1.5", "--code", "123456", "--state-dir", stateDir]),
+        failing.context,
+      ),
+    ).rejects.toMatchObject({ code: "sas_mismatch" });
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("Type the SAS shown on the phone");
+    expect(failing.output()).toContain("SAS: 123456");
+    expect(failing.errors()).toContain("SAS mismatch");
+    expect(hasMethodCall(failing.node, "close")).toBe(true);
+
+    const succeeding = createHarness(
+      (node) => {
+        node.pairWithPeer = async (options) => {
+          node.calls.push({ method: "pairWithPeer", args: [options] });
+          options.onSas?.("123456");
+          const confirmed = options.confirmSas ? await options.confirmSas("123456") : true;
+          if (!confirmed) throw new PairingError("sas_mismatch", "SAS was not confirmed");
+          return node.pairResult;
+        };
+      },
+      {
+        prompt: async () => "123456",
+      },
+    );
+    expect(
+      await runLinkCommand(
+        linkCommand(["link", "pair", "--host", "192.168.1.5", "--code", "123456", "--state-dir", stateDir]),
+        succeeding.context,
+      ),
+    ).toBe(0);
+    expect(succeeding.output()).toContain("SAS: 123456");
+    expect(succeeding.output()).toContain("Paired with Pixel 9 (phone-1)");
+  });
+
+  it("passes host SAS confirmation options to beginPairing", async () => {
+    const expected = createHarness((node) => {
+      node.onListen = (current) => current.emit("paired", pairedPeer());
+    });
+    expect(
+      await runLinkCommand(
+        linkCommand(["link", "pair", "--sas", "123456", "--timeout-ms", "1000", "--state-dir", stateDir]),
+        expected.context,
+      ),
+    ).toBe(0);
+    expect(expected.node.calls.find((call) => call.method === "beginPairing")?.args[0]).toMatchObject({
+      expectedSas: "123456",
+    });
+
+    const prompted = createHarness(
+      (node) => {
+        node.onListen = (current) => current.emit("paired", pairedPeer());
+      },
+      { prompt: async () => "123456" },
+    );
+    expect(
+      await runLinkCommand(
+        linkCommand(["link", "pair", "--sas", "--timeout-ms", "1000", "--state-dir", stateDir]),
+        prompted.context,
+      ),
+    ).toBe(0);
+    expect(prompted.node.calls.find((call) => call.method === "beginPairing")?.args[0]).toMatchObject({
+      confirmSas: expect.any(Function),
+    });
   });
 });
