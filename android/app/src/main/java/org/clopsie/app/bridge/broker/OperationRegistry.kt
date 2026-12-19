@@ -8,7 +8,6 @@ import java.util.UUID
 import org.clopsie.app.bridge.AuditActor
 import org.clopsie.app.bridge.AuditConsent
 import org.clopsie.app.bridge.AuditDraft
-import org.clopsie.app.bridge.BackupIncludeList
 import org.clopsie.app.bridge.CapabilityProbe
 import org.clopsie.app.bridge.TarGuard
 import org.clopsie.app.bridge.TarGuardException
