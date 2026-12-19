@@ -1934,38 +1934,67 @@ class OperationRegistry(
             return result
         }
         val unverified = LinkedHashSet<String>()
-        fun probe(argv: List<String>, label: String): GuardProbe {
-            val result = try {
+        fun probe(argv: List<String>): GuardProbe {
+            return try {
                 val exec = executor.execute(argv, 5_000, outputCapBytes = 128 * 1024)
                 GuardProbe(if (exec.isSuccess) exec.stdoutText() else "", exec.isSuccess)
             } catch (_: Exception) {
                 GuardProbe("", false)
             }
-            if (!result.ok) unverified.add(label)
+        }
+        fun adminsFromPolicy(text: String): Set<String> {
+            val result = LinkedHashSet<String>()
+            var inSection = false
+            for (line in text.lines()) {
+                if (line.contains("Enabled Device Admins")) {
+                    inSection = true
+                    continue
+                }
+                if (!inSection) continue
+                val trimmed = line.trim()
+                if (trimmed.isEmpty()) continue
+                val indent = line.length - line.trimStart().length
+                if (indent <= 2) break
+                if (indent == 4 && trimmed.contains('/')) {
+                    val adminPkg = trimmed.substringBefore('/')
+                    if (packageRegex.matches(adminPkg)) result.add(adminPkg)
+                }
+            }
             return result
         }
-        val homeProbe = probe(CommandBuilders.homeResolveActivity(), "launcher")
+        val homeProbe = probe(CommandBuilders.homeResolveActivity())
         val home = packageFromComponent(homeProbe.text)
-        if (homeProbe.ok && home == null) unverified.add("launcher")
-        val imeProbe = probe(CommandBuilders.settingsGetSecure("default_input_method"), "keyboard")
+        if (!homeProbe.ok || home == null) unverified.add("launcher")
+        val imeProbe = probe(CommandBuilders.settingsGetSecure("default_input_method"))
         val defaultIme = packageFromComponent(imeProbe.text)
-        if (imeProbe.ok && defaultIme == null) unverified.add("keyboard")
-        val enabledImes = packagesFromComponents(probe(CommandBuilders.imeList(), "keyboards").text, '\n')
+        if (!imeProbe.ok || defaultIme == null) unverified.add("keyboard")
+        val enabledImes = packagesFromComponents(probe(CommandBuilders.imeList()).text, '\n')
         val imeSet = LinkedHashSet<String>(enabledImes)
         defaultIme?.let { imeSet.add(it) }
-        val sms = packagesFromRole(probe(CommandBuilders.roleHolders("android.app.role.SMS"), "SMS app").text)
-        val smsSetting = packageFromComponent(probe(CommandBuilders.settingsGetSecure("sms_default_application"), "SMS app").text)
+        val sms = packagesFromRole(probe(CommandBuilders.roleHolders("android.app.role.SMS")).text)
+        val smsSetting = packageFromComponent(probe(CommandBuilders.settingsGetSecure("sms_default_application")).text)
         smsSetting?.let { sms.add(it) }
-        val dialer = packagesFromRole(probe(CommandBuilders.roleHolders("android.app.role.DIALER"), "dialer").text)
-        val dialerSetting = packageFromComponent(probe(CommandBuilders.settingsGetSecure("dialer_default_application"), "dialer").text)
+        val dialer = packagesFromRole(probe(CommandBuilders.roleHolders("android.app.role.DIALER")).text)
+        val dialerSetting = packageFromComponent(probe(CommandBuilders.settingsGetSecure("dialer_default_application")).text)
         dialerSetting?.let { dialer.add(it) }
-        val admins = LinkedHashSet<String>()
-        for (match in packageRegex.findAll(probe(CommandBuilders.dpmList(), "device admins").text)) admins.add(match.value)
+        val adminProbe = probe(CommandBuilders.dpmList())
+        val admins = if (adminProbe.ok) {
+            LinkedHashSet(packageRegex.findAll(adminProbe.text).map { it.value })
+        } else {
+            // dpm list is missing on older Android; dumpsys is the fallback.
+            val policyProbe = probe(CommandBuilders.dumpsysDevicePolicy())
+            if (policyProbe.ok) {
+                LinkedHashSet(adminsFromPolicy(policyProbe.text))
+            } else {
+                unverified.add("device admins")
+                LinkedHashSet()
+            }
+        }
         val accessibility = packagesFromComponents(
-            probe(CommandBuilders.settingsGetSecure("enabled_accessibility_services"), "accessibility").text,
+            probe(CommandBuilders.settingsGetSecure("enabled_accessibility_services")).text,
             ':',
         )
-        val vpn = packageFromComponent(probe(CommandBuilders.settingsGetSecure("always_on_vpn_app"), "VPN").text)
+        val vpn = packageFromComponent(probe(CommandBuilders.settingsGetSecure("always_on_vpn_app")).text)
         return DynamicGuards(
             launcherPackages = home?.let { setOf(it) } ?: emptySet(),
             inputMethodPackages = imeSet,

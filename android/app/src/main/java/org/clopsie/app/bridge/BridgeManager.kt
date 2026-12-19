@@ -708,7 +708,7 @@ class BridgeManager(
             val item = view.items.firstOrNull()
             journalId = item?.journalId
             brokerApplied = view.status == "ok" && item != null && item.ok
-            if (!brokerApplied) {
+            if (!brokerApplied || item == null) {
                 return view
             }
             try {

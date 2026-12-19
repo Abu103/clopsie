@@ -485,6 +485,8 @@ object CommandBuilders {
 
     fun dpmList(): List<String> = listOf("/system/bin/dpm", "list")
 
+    fun dumpsysDevicePolicy(): List<String> = listOf(BIN_DUMPSYS, "device_policy")
+
     fun roleHolders(role: String): List<String> {
         require(Regex("^android\\.app\\.role\\.[A-Z_]+$").matches(role)) { "Invalid role." }
         return listOf(BIN_CMD, "role", "get-role-holders", role)
