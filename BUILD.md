@@ -46,6 +46,15 @@ bun build packages/cli-foss/src/cli.ts --compile --target=bun-windows-x64 --outf
 
 On Windows 11, FFmpeg 6 or newer must be on `PATH` for recording (`winget install Gyan.FFmpeg`). Clopsie does not bundle FFmpeg. AI and Link commands do not need FFmpeg.
 
+For phone-to-PC Link transfers, Windows must allow inbound TCP 47923 to the `clopsie` executable on a Private network. If PC-to-phone works but phone-to-PC does not, run `clopsie link devices --explain`: it detects an inbound Block rule or a Public Wi-Fi profile and prints the exact fix commands. The short version:
+
+```powershell
+# Run in an elevated PowerShell if a Block rule exists
+Remove-NetFirewallRule -DisplayName "Bun"   # only the rule for the clopsie executable
+New-NetFirewallRule -DisplayName "Clopsie Link" -Direction Inbound -Program "<path>\clopsie-windows-x64.exe" -Protocol TCP -LocalPort 47923 -Action Allow -Profile Private
+Set-NetConnectionProfile -InterfaceAlias "<Wi-Fi adapter>" -NetworkCategory Private
+```
+
 ## TypeScript packages
 
 ```sh
