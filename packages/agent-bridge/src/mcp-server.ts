@@ -6,7 +6,7 @@
 
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { resolve as resolvePath } from "node:path";
 import {
   AgentBridge,
@@ -16,6 +16,34 @@ import {
   type BridgeStatus,
 } from "./bridge.js";
 import { BridgeError, bridgeErrorHint, formatBridgeError, toBridgeError } from "./errors.js";
+import { parseEyeActInput } from "./eye-actions.js";
+import {
+  formatEyeActText,
+  formatEyeAskText,
+  formatEyeClipText,
+  formatEyeStartText,
+  formatEyeStateText,
+  formatEyeStatusText,
+  formatEyeStopText,
+  formatEyeVideoText,
+  formatEyeWatchText,
+} from "./eye-format.js";
+import {
+  EYE_ACT_MAX_SETTLE_TIMEOUT_MS,
+  EYE_ACT_MIN_SETTLE_TIMEOUT_MS,
+  EYE_ASK_DEFAULT_TIMEOUT_MS,
+  EYE_ASK_MAX_QUESTION_CHARS,
+  EYE_ASK_MAX_TIMEOUT_MS,
+  EYE_ASK_MIN_TIMEOUT_MS,
+  EYE_CLIP_MAX_KEYFRAMES,
+  EYE_CLIP_MAX_SECONDS,
+  EYE_CLIP_MIN_SECONDS,
+  EYE_VIDEO_DEFAULT_FPS,
+  EYE_VIDEO_MAX_FPS,
+  EYE_VIDEO_MIN_FPS,
+  EYE_WATCH_DEFAULT_TIMEOUT_MS,
+  EYE_WATCH_MAX_TIMEOUT_MS,
+} from "./eye-types.js";
 import {
   formatEventsText,
   formatScreenshotMeta,
@@ -53,7 +81,8 @@ export type JsonRpcResponse = JsonRpcSuccess | JsonRpcError;
 
 export type McpContent =
   | { type: "text"; text: string }
-  | { type: "image"; data: string; mimeType: string };
+  | { type: "image"; data: string; mimeType: string }
+  | { type: "resource"; resource: { uri: string; mimeType: string; blob?: string } };
 
 export interface McpToolResult {
   content: McpContent[];
@@ -719,6 +748,279 @@ export class McpServer {
         };
       },
     );
+
+    this.register(
+      "eye_state",
+      "Return the current materialized Eye state for the phone: app, screen, focused node, visible text, interactive nodes with stable refs (use these with eye_act), OCR text, frame metadata, timestamp, and seq. Call eye_start first.",
+      {
+        type: "object",
+        properties: { device: DEVICE_PROPERTY },
+        additionalProperties: false,
+      },
+      async (args) => {
+        rejectUnknownArgs(args, ["device"], "eye_state");
+        const device = optionalStringArg(args, "device", { maxChars: 256 });
+        const result = this.bridge.eyeState(device);
+        return {
+          content: [{ type: "text", text: formatEyeStateText(result.state, result.device.name) }],
+          structuredContent: asStructured(result),
+        };
+      },
+    );
+
+    this.register(
+      "eye_watch",
+      "Wait up to timeoutMs for an Eye change (or any change after sinceSeq/sinceRevision) and return the latest diff plus current state, or time out. Event-driven, no polling. Omit cursors to wait for the next change.",
+      {
+        type: "object",
+        properties: {
+          device: DEVICE_PROPERTY,
+          sinceSeq: { type: "integer", minimum: 0, description: "Only return once the phone sequence advances past this value." },
+          sinceRevision: { type: "integer", minimum: 0, description: "Only return once the Eye state revision advances past this value." },
+          timeoutMs: {
+            type: "integer",
+            minimum: 0,
+            maximum: EYE_WATCH_MAX_TIMEOUT_MS,
+            description: `Maximum wait in ms (default ${EYE_WATCH_DEFAULT_TIMEOUT_MS}).`,
+          },
+        },
+        additionalProperties: false,
+      },
+      async (args) => {
+        rejectUnknownArgs(args, ["device", "sinceSeq", "sinceRevision", "timeoutMs"], "eye_watch");
+        const device = optionalStringArg(args, "device", { maxChars: 256 });
+        const sinceSeq = optionalIntegerArg(args, "sinceSeq", 0, Number.MAX_SAFE_INTEGER);
+        const sinceRevision = optionalIntegerArg(args, "sinceRevision", 0, Number.MAX_SAFE_INTEGER);
+        const timeoutMs = optionalIntegerArg(args, "timeoutMs", 0, EYE_WATCH_MAX_TIMEOUT_MS);
+        const result = await this.bridge.eyeWatch(device, {
+          ...(sinceSeq !== undefined ? { sinceSeq } : {}),
+          ...(sinceRevision !== undefined ? { sinceRevision } : {}),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        });
+        return {
+          content: [{ type: "text", text: formatEyeWatchText(result) }],
+          structuredContent: asStructured(result),
+        };
+      },
+    );
+
+    this.register(
+      "eye_act",
+      "Perform an action (tap, longPress, swipe, type, back, home, recents) using a stable ref from eye_state or coordinates, wait for the UI to settle, and return the resulting diff and current state in one turn. Use settleTimeoutMs for slower transitions.",
+      {
+        type: "object",
+        properties: {
+          device: DEVICE_PROPERTY,
+          action: {
+            type: "string",
+            enum: ["tap", "longPress", "swipe", "type", "back", "home", "recents"],
+            description: "Action to perform on the phone.",
+          },
+          ref: { type: "string", description: "Stable Eye ref from eye_state/eye_watch (for example e2), or a current snapshot ref." },
+          x: { type: "integer", minimum: 0, maximum: BRIDGE_MAX_ACTION_COORDINATE, description: "Tap/longPress X coordinate." },
+          y: { type: "integer", minimum: 0, maximum: BRIDGE_MAX_ACTION_COORDINATE, description: "Tap/longPress Y coordinate." },
+          x1: { type: "integer", minimum: 0, maximum: BRIDGE_MAX_ACTION_COORDINATE, description: "Swipe start X." },
+          y1: { type: "integer", minimum: 0, maximum: BRIDGE_MAX_ACTION_COORDINATE, description: "Swipe start Y." },
+          x2: { type: "integer", minimum: 0, maximum: BRIDGE_MAX_ACTION_COORDINATE, description: "Swipe end X." },
+          y2: { type: "integer", minimum: 0, maximum: BRIDGE_MAX_ACTION_COORDINATE, description: "Swipe end Y." },
+          text: { type: "string", description: "Text for action type (up to 16 KiB UTF-8)." },
+          durationMs: { type: "integer", minimum: 1, maximum: BRIDGE_MAX_DURATION_MS, description: "longPress (default 500) or swipe (default 300) duration." },
+          settleTimeoutMs: {
+            type: "integer",
+            minimum: EYE_ACT_MIN_SETTLE_TIMEOUT_MS,
+            maximum: EYE_ACT_MAX_SETTLE_TIMEOUT_MS,
+            description: "Maximum settle wait after action.result (default 1000).",
+          },
+        },
+        required: ["action"],
+        additionalProperties: false,
+      },
+      async (args) => {
+        const device = optionalStringArg(args, "device", { maxChars: 256 });
+        const input = parseEyeActInput(args, { ignoreKeys: ["device"] });
+        const result = await this.bridge.eyeAct(device, input);
+        return {
+          content: [{ type: "text", text: formatEyeActText(result) }],
+          structuredContent: asStructured(result),
+        };
+      },
+    );
+
+    this.register(
+      "eye_clip",
+      "Return a clip of the last N seconds (1-60) of phone activity: JPEG keyframes (also returned as image blocks), OCR regions, a chronology transcript, timeline, and current materialized state.",
+      {
+        type: "object",
+        properties: {
+          device: DEVICE_PROPERTY,
+          seconds: { type: "integer", minimum: EYE_CLIP_MIN_SECONDS, maximum: EYE_CLIP_MAX_SECONDS, description: "Window length in seconds (default 10)." },
+          maxKeyframes: { type: "integer", minimum: 1, maximum: EYE_CLIP_MAX_KEYFRAMES, description: "Maximum keyframes to include (default 4)." },
+          includeFrames: { type: "boolean", description: "Include JPEG keyframe image blocks (default true)." },
+        },
+        additionalProperties: false,
+      },
+      async (args) => {
+        rejectUnknownArgs(args, ["device", "seconds", "maxKeyframes", "includeFrames"], "eye_clip");
+        const device = optionalStringArg(args, "device", { maxChars: 256 });
+        const seconds = optionalIntegerArg(args, "seconds", EYE_CLIP_MIN_SECONDS, EYE_CLIP_MAX_SECONDS);
+        const maxKeyframes = optionalIntegerArg(args, "maxKeyframes", 1, EYE_CLIP_MAX_KEYFRAMES);
+        const includeFrames = optionalBooleanArg(args, "includeFrames");
+        const result = this.bridge.eyeClip(device, {
+          ...(seconds !== undefined ? { seconds } : {}),
+          ...(maxKeyframes !== undefined ? { maxKeyframes } : {}),
+          ...(includeFrames !== undefined ? { includeFrames } : {}),
+        });
+        const content: McpContent[] = [{ type: "text", text: formatEyeClipText(result) }];
+        const keyframes = result.keyframes.map((keyframe) => {
+          const { dataBase64, ...meta } = keyframe;
+          if (dataBase64 !== undefined) {
+            content.push({ type: "image", data: dataBase64, mimeType: "image/jpeg" });
+          }
+          return meta;
+        });
+        return {
+          content,
+          structuredContent: asStructured({ ...result, keyframes }),
+        };
+      },
+    );
+
+    this.register(
+      "eye_video",
+      "Export an MP4 segment of the last N seconds (1-60) from the encoded-frame ring for video-native models. Requires FFmpeg 6+ on PATH (or CLOPSIE_FFMPEG), or an injected encoder. The file is written to the configured Eye output directory.",
+      {
+        type: "object",
+        properties: {
+          device: DEVICE_PROPERTY,
+          seconds: { type: "integer", minimum: 1, maximum: EYE_CLIP_MAX_SECONDS, description: "Segment length in seconds (default 10)." },
+          fps: { type: "integer", minimum: EYE_VIDEO_MIN_FPS, maximum: EYE_VIDEO_MAX_FPS, description: `Output frame rate (default ${EYE_VIDEO_DEFAULT_FPS}).` },
+          includeData: { type: "boolean", description: "Embed MP4 bytes as an MCP resource block when under the embed limit (default true)." },
+        },
+        additionalProperties: false,
+      },
+      async (args) => {
+        rejectUnknownArgs(args, ["device", "seconds", "fps", "includeData"], "eye_video");
+        const device = optionalStringArg(args, "device", { maxChars: 256 });
+        const seconds = optionalIntegerArg(args, "seconds", 1, EYE_CLIP_MAX_SECONDS);
+        const fps = optionalIntegerArg(args, "fps", EYE_VIDEO_MIN_FPS, EYE_VIDEO_MAX_FPS);
+        const includeData = optionalBooleanArg(args, "includeData");
+        const result = await this.bridge.eyeVideo(device, {
+          ...(seconds !== undefined ? { seconds } : {}),
+          ...(fps !== undefined ? { fps } : {}),
+          ...(includeData !== undefined ? { includeData } : {}),
+        });
+        const { dataBase64, ...meta } = result;
+        const content: McpContent[] = [{ type: "text", text: formatEyeVideoText(result) }];
+        if (dataBase64 !== undefined) {
+          content.push({
+            type: "resource",
+            resource: {
+              uri: pathToFileURL(result.path).href,
+              mimeType: "video/mp4",
+              blob: dataBase64,
+            },
+          });
+        }
+        return {
+          content,
+          structuredContent: asStructured({ ...meta, dataEmbedded: dataBase64 !== undefined }),
+        };
+      },
+    );
+
+    this.register(
+      "eye_ask",
+      "Ask a question over the current materialized Eye state using the optional local model provider. Defaults to the built-in deterministic local extractive provider; only loopback local model endpoints are allowed, never hosted calls.",
+      {
+        type: "object",
+        properties: {
+          device: DEVICE_PROPERTY,
+          question: { type: "string", description: "Question about the current phone state." },
+          timeoutMs: {
+            type: "integer",
+            minimum: EYE_ASK_MIN_TIMEOUT_MS,
+            maximum: EYE_ASK_MAX_TIMEOUT_MS,
+            description: `Local model timeout in ms (default ${EYE_ASK_DEFAULT_TIMEOUT_MS}).`,
+          },
+        },
+        required: ["question"],
+        additionalProperties: false,
+      },
+      async (args) => {
+        rejectUnknownArgs(args, ["device", "question", "timeoutMs"], "eye_ask");
+        const device = optionalStringArg(args, "device", { maxChars: 256 });
+        const question = requiredStringArg(args, "question", { maxChars: EYE_ASK_MAX_QUESTION_CHARS });
+        const timeoutMs = optionalIntegerArg(args, "timeoutMs", EYE_ASK_MIN_TIMEOUT_MS, EYE_ASK_MAX_TIMEOUT_MS);
+        const result = await this.bridge.eyeAsk(device, question, {
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        });
+        return {
+          content: [{ type: "text", text: formatEyeAskText(result) }],
+          structuredContent: asStructured(result),
+        };
+      },
+    );
+
+    this.register(
+      "eye_status",
+      "Show Eye daemon lifecycle status: running/stopped, device, buffers (5-minute event log, 60-second frame ring), OCR cache hits/misses, stable refs, and local ask/video providers. Works even when Eye is stopped.",
+      {
+        type: "object",
+        properties: { device: DEVICE_PROPERTY },
+        additionalProperties: false,
+      },
+      async (args) => {
+        rejectUnknownArgs(args, ["device"], "eye_status");
+        const device = optionalStringArg(args, "device", { maxChars: 256 });
+        const result = this.bridge.eyeStatus(device);
+        return {
+          content: [{ type: "text", text: formatEyeStatusText(result) }],
+          structuredContent: asStructured(result),
+        };
+      },
+    );
+
+    this.register(
+      "eye_start",
+      "Start the Eye daemon for the connected phone: enables screenshot streaming, materializes stable-ref state, and starts the 5-minute event log, 60-second frame ring, and OCR cache. Call bridge_connect first.",
+      {
+        type: "object",
+        properties: {
+          device: DEVICE_PROPERTY,
+          maxFps: { type: "integer", minimum: 1, maximum: BRIDGE_MAX_FPS_LIMIT, description: "Screenshot stream rate (default keeps the current subscription, normally 5)." },
+        },
+        additionalProperties: false,
+      },
+      async (args) => {
+        rejectUnknownArgs(args, ["device", "maxFps"], "eye_start");
+        const device = optionalStringArg(args, "device", { maxChars: 256 });
+        const maxFps = optionalIntegerArg(args, "maxFps", 1, BRIDGE_MAX_FPS_LIMIT);
+        const result = await this.bridge.eyeStart(device, { ...(maxFps !== undefined ? { maxFps } : {}) });
+        return {
+          content: [{ type: "text", text: formatEyeStartText(result) }],
+          structuredContent: asStructured(result),
+        };
+      },
+    );
+
+    this.register(
+      "eye_stop",
+      "Stop the Eye daemon for a phone and clear its buffers (event log, frame ring, OCR cache). The bridge connection stays open; call eye_start to start Eye again.",
+      {
+        type: "object",
+        properties: { device: DEVICE_PROPERTY },
+        additionalProperties: false,
+      },
+      async (args) => {
+        rejectUnknownArgs(args, ["device"], "eye_stop");
+        const device = optionalStringArg(args, "device", { maxChars: 256 });
+        const result = this.bridge.eyeStop(device);
+        return {
+          content: [{ type: "text", text: formatEyeStopText(result) }],
+          structuredContent: asStructured(result),
+        };
+      },
+    );
   }
 
   async handle(message: unknown): Promise<JsonRpcResponse | null> {
@@ -764,7 +1066,7 @@ export class McpServer {
             capabilities: { tools: { listChanged: false } },
             serverInfo: { name: "clopsie-agent-bridge", version: this.version },
             instructions:
-              "Clopsie Agent Bridge v1: pair the phone with `clopsie link pair` first, call bridge_devices, then bridge_connect. Use screen_snapshot for refs, wait_for_change after UI changes, and actions with refs from the latest snapshot. Local only: no telemetry or Clopsie hosted service.",
+              "Clopsie Agent Bridge v1: pair the phone with `clopsie link pair` first, call bridge_devices, then bridge_connect (optionally includeScreenshots). Use screen_snapshot for raw refs, wait_for_change after UI changes, and actions with refs from the latest snapshot. For low-turn phone vision/control call eye_start, then eye_state or eye_watch, and eye_act with stable refs; eye_clip/eye_video give recent keyframes/video and eye_ask answers over the materialized state. Local only: no telemetry or Clopsie hosted service.",
           });
         }
         case "ping":

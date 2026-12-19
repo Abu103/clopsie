@@ -34,6 +34,27 @@ import {
   type BridgeEndpoint,
 } from "./endpoint.js";
 import { BridgeError, toBridgeError, type BridgeErrorCode } from "./errors.js";
+import { OpenAiCompatibleEyeAskProvider } from "./eye-ask.js";
+import type { EyeDaemon, EyeOptions } from "./eye-daemon.js";
+import { EyeService } from "./eye-service.js";
+import type {
+  EyeActInput,
+  EyeActToolResult,
+  EyeAskOptions,
+  EyeAskToolResult,
+  EyeClipOptions,
+  EyeClipToolResult,
+  EyeStartOptions,
+  EyeStartResult,
+  EyeStateToolResult,
+  EyeStatusResult,
+  EyeStopItem,
+  EyeStopResult,
+  EyeVideoOptions,
+  EyeVideoToolResult,
+  EyeWatchOptions,
+  EyeWatchToolResult,
+} from "./eye-types.js";
 import {
   BRIDGE_DEFAULT_CAPABILITIES,
   BRIDGE_DEFAULT_MAX_EVENTS,
@@ -85,6 +106,8 @@ export interface AgentBridgeOptions {
   maxFps?: number;
   maxEvents?: number;
   now?: () => number;
+  /** Eye v1 daemon/provider settings (screenshots stream after eye_start). */
+  eye?: EyeOptions;
 }
 
 export interface BridgeConnectOptions {
@@ -300,6 +323,7 @@ export class AgentBridge {
   private readonly defaultMaxFps: number;
   private readonly defaultMaxEvents: number;
   private readonly now: () => number;
+  private readonly eyeService: EyeService;
   private readonly sessions = new Map<string, BridgeSession>();
   private readonly caches = new Map<string, BridgePeerCache>();
   private readonly selectors = new Map<string, StickyTransportSelector>();
@@ -343,6 +367,7 @@ export class AgentBridge {
     this.defaultMaxFps = options.maxFps ?? BRIDGE_DEFAULT_MAX_FPS;
     this.defaultMaxEvents = options.maxEvents ?? BRIDGE_DEFAULT_MAX_EVENTS;
     this.now = options.now ?? (() => Date.now());
+    this.eyeService = new EyeService(options.eye, this.now);
   }
 
   static async create(options: AgentBridgeOptions = {}): Promise<AgentBridge> {
@@ -366,8 +391,32 @@ export class AgentBridge {
     const adbDevicePort = ensureIntegerOption("adb.devicePort", options.adb?.devicePort ?? BRIDGE_DEFAULT_PORT, 1, 65535);
     const adbManager = new AdbTunnelManager(adbRunner, adbDevicePort);
     const transport = options.transport ?? new TlsBridgeTransport();
+    let effectiveOptions = options;
+    const askUrl = process.env.CLOPSIE_EYE_ASK_URL?.trim();
+    const askModel = process.env.CLOPSIE_EYE_ASK_MODEL?.trim();
+    if (options.eye?.askProvider === undefined && askUrl !== undefined && askUrl.length > 0) {
+      if (askModel === undefined || askModel.length === 0) {
+        throw new BridgeError(
+          "invalid_argument",
+          "CLOPSIE_EYE_ASK_URL is set but CLOPSIE_EYE_ASK_MODEL is missing",
+          { hint: "Set both CLOPSIE_EYE_ASK_URL (loopback, for example http://127.0.0.1:11434/v1) and CLOPSIE_EYE_ASK_MODEL." },
+        );
+      }
+      const askApiKey = process.env.CLOPSIE_EYE_ASK_API_KEY;
+      effectiveOptions = {
+        ...options,
+        eye: {
+          ...(options.eye ?? {}),
+          askProvider: new OpenAiCompatibleEyeAskProvider({
+            baseUrl: askUrl,
+            model: askModel,
+            ...(askApiKey !== undefined && askApiKey.length > 0 ? { apiKey: askApiKey } : {}),
+          }),
+        },
+      };
+    }
 
-    const bridge = new AgentBridge(options, {
+    const bridge = new AgentBridge(effectiveOptions, {
       stateDir,
       identity,
       device,
@@ -746,6 +795,7 @@ export class AgentBridge {
     const peer = this.resolvePeerForConnect(deviceRef);
     const existing = this.sessions.get(peer.device.id);
     if (existing) {
+      this.eyeService.closeForSession(existing);
       this.sessions.delete(peer.device.id);
       existing.close();
       await this.releaseTunnel(existing.tunnel);
@@ -879,6 +929,7 @@ export class AgentBridge {
   }
 
   private handleSessionClosed(session: BridgeSession, error: BridgeError | null): void {
+    this.eyeService.closeForSession(session, error ?? undefined);
     if (this.sessions.get(session.peerId) === session) {
       this.sessions.delete(session.peerId);
     }
@@ -913,6 +964,7 @@ export class AgentBridge {
     }
     const disconnected: Array<{ id: string; name: string }> = [];
     for (const session of targets) {
+      this.eyeService.closeForSession(session);
       if (this.sessions.get(session.peerId) === session) {
         this.sessions.delete(session.peerId);
       }
@@ -965,8 +1017,178 @@ export class AgentBridge {
 
   private async runAction(deviceRef: string | undefined, input: BridgeActionInput): Promise<BridgeActionResponse> {
     const session = this.resolveSession(deviceRef);
-    const result = await session.queueAction(input);
-    return { device: { ...session.peer.device }, result };
+    try {
+      const result = await session.queueAction(input);
+      this.eyeService.recordBridgeAction(session.peerId, input, true);
+      return { device: { ...session.peer.device }, result };
+    } catch (error) {
+      this.eyeService.recordBridgeAction(
+        session.peerId,
+        input,
+        false,
+        error instanceof Error ? error.message : String(error),
+      );
+      throw error;
+    }
+  }
+
+  private requireEyeAttachment(deviceRef?: string): { daemon: EyeDaemon; session: BridgeSession } {
+    if (this.closed) {
+      throw new BridgeError("not_connected", "bridge server is closed");
+    }
+    if (deviceRef !== undefined) {
+      if (typeof deviceRef !== "string" || deviceRef.trim().length === 0) {
+        throw new BridgeError("invalid_argument", "device must be a non-empty id or name");
+      }
+      const peer = this.findPairedPeer(deviceRef);
+      if (!peer) {
+        throw new BridgeError("not_paired", `no paired phone matches "${deviceRef}"`, {
+          details: { stateDir: this.stateDir },
+        });
+      }
+      const attachment = this.eyeService.get(peer.device.id);
+      if (attachment === null) {
+        throw new BridgeError("eye_not_started", `Eye daemon is not running for "${peer.device.name}"`, {
+          hint: "Call eye_start for the connected phone, then retry.",
+          details: { device: peer.device.id },
+        });
+      }
+      return attachment;
+    }
+    const active = this.eyeService.list();
+    if (active.length === 1) return active[0];
+    if (active.length > 1) {
+      const names = active
+        .map((entry) => `${entry.session.peer.device.name} [${entry.peerId}]`)
+        .join(", ");
+      throw new BridgeError("invalid_argument", `multiple Eye daemons are running (${names}); pass device`);
+    }
+    throw new BridgeError("eye_not_started", "Eye daemon is not running", {
+      hint: "Call bridge_connect, then eye_start to start the Eye daemon.",
+    });
+  }
+
+  async eyeStart(deviceRef?: string, options: EyeStartOptions = {}): Promise<EyeStartResult> {
+    const session = this.resolveSession(deviceRef);
+    return this.eyeService.start(session, options);
+  }
+
+  eyeStop(deviceRef?: string): EyeStopResult {
+    if (this.closed) return { stopped: [], activeDaemons: 0 };
+    if (deviceRef !== undefined) {
+      if (typeof deviceRef !== "string" || deviceRef.trim().length === 0) {
+        throw new BridgeError("invalid_argument", "device must be a non-empty id or name");
+      }
+      const peer = this.findPairedPeer(deviceRef);
+      if (!peer) {
+        throw new BridgeError("not_paired", `no paired phone matches "${deviceRef}"`, {
+          details: { stateDir: this.stateDir },
+        });
+      }
+      const item = this.eyeService.stop(peer.device.id);
+      return {
+        stopped: item !== null ? [item] : [],
+        activeDaemons: this.eyeService.count(),
+      };
+    }
+    const stopped = this.eyeService.stopAll();
+    return { stopped, activeDaemons: this.eyeService.count() };
+  }
+
+  eyeStatus(deviceRef?: string): EyeStatusResult {
+    if (deviceRef !== undefined) {
+      if (typeof deviceRef !== "string" || deviceRef.trim().length === 0) {
+        throw new BridgeError("invalid_argument", "device must be a non-empty id or name");
+      }
+      const peer = this.findPairedPeer(deviceRef);
+      if (!peer) {
+        throw new BridgeError("not_paired", `no paired phone matches "${deviceRef}"`, {
+          details: { stateDir: this.stateDir },
+        });
+      }
+      const attachment = this.eyeService.get(peer.device.id);
+      if (attachment === null) {
+        return {
+          running: false,
+          device: { ...peer.device },
+          fingerprint: peer.fingerprint,
+          daemon: null,
+          activeDaemons: this.eyeService.count(),
+        };
+      }
+      return {
+        running: true,
+        device: { ...attachment.session.peer.device },
+        fingerprint: attachment.session.peer.fingerprint,
+        daemon: attachment.daemon.status(),
+        activeDaemons: this.eyeService.count(),
+      };
+    }
+    const active = this.eyeService.list();
+    if (active.length === 0) {
+      return { running: false, device: null, fingerprint: null, daemon: null, activeDaemons: 0 };
+    }
+    if (active.length > 1) {
+      const names = active
+        .map((entry) => `${entry.session.peer.device.name} [${entry.peerId}]`)
+        .join(", ");
+      throw new BridgeError("invalid_argument", `multiple Eye daemons are running (${names}); pass device`);
+    }
+    const attachment = active[0];
+    return {
+      running: true,
+      device: { ...attachment.session.peer.device },
+      fingerprint: attachment.session.peer.fingerprint,
+      daemon: attachment.daemon.status(),
+      activeDaemons: 1,
+    };
+  }
+
+  eyeState(deviceRef?: string): EyeStateToolResult {
+    const attachment = this.requireEyeAttachment(deviceRef);
+    return {
+      device: { ...attachment.session.peer.device },
+      state: attachment.daemon.getState(),
+    };
+  }
+
+  async eyeWatch(deviceRef?: string, options: EyeWatchOptions = {}): Promise<EyeWatchToolResult> {
+    const attachment = this.requireEyeAttachment(deviceRef);
+    const result = await attachment.daemon.watch(options);
+    return { device: { ...attachment.session.peer.device }, ...result };
+  }
+
+  async eyeAct(
+    deviceRef: string | undefined,
+    input: EyeActInput | Record<string, unknown>,
+  ): Promise<EyeActToolResult> {
+    const attachment = this.requireEyeAttachment(deviceRef);
+    const result = await attachment.daemon.act(input, (actionInput) =>
+      attachment.session.queueAction(actionInput),
+    );
+    return { device: { ...attachment.session.peer.device }, ...result };
+  }
+
+  eyeClip(deviceRef?: string, options: EyeClipOptions = {}): EyeClipToolResult {
+    const attachment = this.requireEyeAttachment(deviceRef);
+    const result = attachment.daemon.clip(options);
+    return { device: { ...attachment.session.peer.device }, ...result };
+  }
+
+  async eyeVideo(deviceRef?: string, options: EyeVideoOptions = {}): Promise<EyeVideoToolResult> {
+    const attachment = this.requireEyeAttachment(deviceRef);
+    const result = await attachment.daemon.exportVideo(options);
+    return { device: { ...attachment.session.peer.device }, ...result };
+  }
+
+  async eyeAsk(
+    deviceRef: string | undefined,
+    question: string,
+    options: EyeAskOptions = {},
+  ): Promise<EyeAskToolResult> {
+    const attachment = this.requireEyeAttachment(deviceRef);
+    const result = await attachment.daemon.ask(question, options);
+    return { device: { ...attachment.session.peer.device }, ...result };
   }
 
   tap(deviceRef: string | undefined, target: { ref?: string; x?: number; y?: number }): Promise<BridgeActionResponse> {
@@ -1035,6 +1257,11 @@ export class AgentBridge {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.eyeService.closeAll(
+      new BridgeError("connection_closed", "bridge server closed; Eye daemon stopped", {
+        hint: "Restart the bridge server and call eye_start again.",
+      }),
+    );
     const sessions = [...this.sessions.values()];
     this.sessions.clear();
     for (const session of sessions) {

@@ -1,8 +1,8 @@
 # @clopsie/agent-bridge
 
-PC-side MCP stdio server and pinned Link-TLS client for the Clopsie Agent Bridge v1 contract (`docs/contracts/agent-bridge-v1.md`).
+PC-side MCP stdio server and pinned Link-TLS client for the Clopsie Agent Bridge v1 contract (`docs/contracts/agent-bridge-v1.md`), including the Eye v1 layer for low-turn phone observation and control.
 
-It gives an MCP-capable AI agent cached accessibility snapshots, event-driven waits, serialized actions, and JPEG screenshots from a paired Android phone instead of repeated `uiautomator dump` calls.
+It gives an MCP-capable AI agent cached accessibility snapshots, event-driven waits, serialized actions, JPEG screenshots, and a materialized Eye daemon (stable refs, state diffs, bounded settle actions, clips, MP4 export, and optional local question answering) from a paired Android phone instead of repeated `uiautomator dump` calls.
 
 ## Scope and honest limit
 
@@ -15,10 +15,11 @@ This package implements the PC side and a loopback mock of the phone side:
 - Per-peer cache: latest resolved snapshot, diff application, 500-event ring buffer by default, latest JPEG screenshot.
 - Event-driven `wait_for_change(sinceSeq, timeoutMs)` resolved by incoming frames, never by device polling.
 - Serialized per-peer action queue with `action.result` id correlation and ref validation against the latest tree before sending.
-- Minimal hand-rolled MCP JSON-RPC stdio server exposing the 13 contract tools.
+- Eye v1 daemon per peer: materialized state with stable refs, state diffs, 5-minute event log, 60-second encoded-frame ring with synchronous drop-oldest backpressure, OCR cache keyed by region hash, bounded settle waits, clip/timeline transcript, MP4 export (FFmpeg 6+ external runtime or injected encoder), and optional local ask provider.
+- Minimal hand-rolled MCP JSON-RPC stdio server exposing all 22 contract tools (13 bridge tools + 9 Eye tools).
 - Loopback mock phone bridge and Vitest unit tests.
 
-**The Android accessibility service is not in this package.** It is a separate future session in the Android app. The mock bridge is test-only. A real phone will not answer on port 47924 until the Android side implements the phone side of the contract described below.
+**The Android accessibility service is not in this package.** It is a separate future session in the Android app. The mock bridge is test-only. A real phone will not answer on port 47924 until the Android side implements the phone side of the contract described below (including the Eye v1 additions).
 
 ## Build, test, and run
 
@@ -52,6 +53,10 @@ The installed binary name is `clopsie-agent-bridge` (pointing at `dist/mcp-serve
 Environment:
 
 - `CLOPSIE_LINK_STATE_DIR` overrides the Link state directory. Default is `~/.clopsie/link`, the same directory used by `clopsie link`.
+- `CLOPSIE_EYE_OUTPUT_DIR` overrides where `eye_video` writes generated MP4 files. Default is `<OS temp>/clopsie-eye-exports`.
+- `CLOPSIE_FFMPEG` overrides the `ffmpeg` executable name or path used by `eye_video`.
+- `CLOPSIE_EYE_ASK_URL` + `CLOPSIE_EYE_ASK_MODEL` (optional, plus optional `CLOPSIE_EYE_ASK_API_KEY`) configure the optional local OpenAI-compatible `eye_ask` provider in the MCP server. The URL must be loopback (`localhost`, `127.0.0.1`, or `::1`); no hosted model calls are made. Without these variables `eye_ask` uses the built-in deterministic `local-extractive` provider (no network).
+- OCR is an optional PC-side provider seam (`AgentBridgeOptions.eye.ocrProvider` / `EyeOptions.ocrProvider`). The default provider is `none`; accessibility text and frames still work, and `eye_clip` OCR is empty until a local provider is injected. No OCR engine dependency is bundled.
 
 ## Pairing and trust expectations
 
@@ -77,11 +82,15 @@ Handshake sequence on every connection (including reconnect):
 4. After endpoint selection the PC sends `subscribe { includeScreenshots, maxFps, maxEvents }`.
 5. The phone immediately sends a full `snapshot` (`seq` restarts at 1 per connection; no `diff`). `bridge_connect` waits for this first full snapshot before returning.
 
+Eye v1 reuses repeat `subscribe` on the live connection: `eye_start` sends `subscribe { includeScreenshots: true, maxFps, maxEvents }` when screenshots are not already enabled, and the phone answers with a full snapshot using the next sequence number. No new wire message types are introduced.
+
 Endpoint selection probes available ADB and LAN candidates, scores them with `StickyTransportSelector` / `TransportHealthTracker` / `chooseTransport` from `@clopsie/link-core`, keeps the best live connection, closes the others, and releases unused ADB tunnels. Preferences: `auto` (default), `adb`, or `lan`. Failures are penalized for five minutes, and reconnect after a drop can fail over to the other transport.
 
 ## MCP tools
 
 All tools return compact text plus `structuredContent`. Tool-level failures set `isError: true` and return `{ error: { code, message, hint, reason?, details? } }` with actionable next steps.
+
+### Bridge tools (13)
 
 | Tool | Parameters | Result |
 | --- | --- | --- |
@@ -97,9 +106,74 @@ All tools return compact text plus `structuredContent`. Tool-level failures set 
 | `screenshot` | `device?` | Sends `capture`, waits for fresh JPEG `screenshot`, returns MCP image content plus metadata. |
 | `events_since` | `sinceSeq`, `device?` | Events from the ring buffer with `seq > sinceSeq`; reports eviction truncation. |
 | `bridge_status` | none | Server identity/fingerprint, state dir, ADB availability, paired devices, active connections, cached state and transport health. |
-| `bridge_disconnect` | `device?` | Closes one connection or all, releases ADB tunnels. |
+| `bridge_disconnect` | `device?` | Closes one connection or all, releases ADB tunnels, stops attached Eye daemons. |
 
-`device` accepts paired device id, name, or fingerprint. When exactly one phone is connected (or paired for `bridge_connect`), `device` can be omitted.
+### Eye tools (9)
+
+| Tool | Parameters | Result |
+| --- | --- | --- |
+| `eye_state` | `device?` | Current materialized state: `seq`, `timestamp`, `revision`, `app{package,title}`, `screen`, `focused`, `visibleText[]`, `interactive[]` with stable `ref` + current `phoneRef`, `ocrText[]`, `ocrRegions[]`, `frame`, `nodeCount`, `truncated`. |
+| `eye_watch` | `device?`, `sinceSeq?` or `sinceRevision?`, `timeoutMs?` (default 15000, max 60000) | Event-driven wait for the next change; returns `{changed, timedOut, sinceSeq, sinceRevision, seq, revision, timestamp, state, diff}`. Omit cursors to wait for the next revision; returns immediately when the cursor is already behind. |
+| `eye_act` | `device?`, `action` (`tap`/`longPress`/`swipe`/`type`/`back`/`home`/`recents`), `ref?` or `x`,`y`, swipe `x1`,`y1`,`x2`,`y2`, `text?`, `durationMs?`, `settleTimeoutMs?` (50-10000, default 1000) | Resolves stable ref, performs the action, waits for settle (default quiet 100 ms), and returns the action result plus `settled`, `timedOut`, `changed`, `diff` from before the action to final state, and final `state`. |
+| `eye_clip` | `device?`, `seconds?` (1-60, default 10), `maxKeyframes?` (1-16, default 4), `includeFrames?` (default true) | Clip of last N seconds: keyframes (JPEG base64 + metadata), OCR regions/text, transcript, timeline (events/actions/state/OCR/frame markers), and current state. MCP adds keyframes as `image` blocks and strips `dataBase64` from `structuredContent`. |
+| `eye_video` | `device?`, `seconds?` (1-60, default 10), `fps?` (1-10, default 5), `includeData?` (default true) | Exports an MP4 of the last N seconds (`seconds*fps <= 300`) to the configured output directory and returns path, size, SHA-256, dimensions, frame count, duration. Embedded bytes (<= 16 MiB) are an MCP `resource` block (`video/mp4` blob); larger files only return the path and `dataOmitted`. Requires FFmpeg 6+ on PATH / `CLOPSIE_FFMPEG` or an injected encoder. |
+| `eye_ask` | `device?`, `question` (1-2000 chars), `timeoutMs?` (100-30000, default 5000) | Answers over the current materialized state using the built-in local extractive provider or the optional loopback OpenAI-compatible model. Returns `{question, answer, provider, model, elapsedMs, seq, revision}`. |
+| `eye_status` | `device?` | Daemon lifecycle and counters: running state, uptime, event log stats, frame ring stats, OCR provider/cache/pending/dropped stats, stable refs, ask provider/model, video encoder/output dir. Works while stopped. |
+| `eye_start` | `device?`, `maxFps?` (1-60) | Starts the Eye daemon for the connected phone, enables screenshot streaming if needed, seeds from bridge cache, triggers one seed capture if the ring is empty. Idempotent; requires `bridge_connect` first. |
+| `eye_stop` | `device?` | Stops the Eye daemon for one or all phones, clears its buffers and waiters; the bridge connection stays open. |
+
+`device` accepts paired device id, name, or fingerprint. When exactly one phone is connected (or paired for `bridge_connect`), `device` can be omitted. Eye state/act/clip/video/ask require `eye_start`; `eye_status` and `eye_stop` work while stopped.
+
+## Eye daemon behavior
+
+- **Materialized state:** derived from every resolved snapshot plus `focus`, `window`, `content`, `text`, and `scroll` events. `EyeState.revision` is a monotonic Eye revision starting at 1; duplicate snapshots that produce no change do not advance it or wake waiters. State fields: `app{package,title}`, `screen`, `focused` node, ordered deduplicated `visibleText`, `interactive` node summaries, OCR text/regions, latest frame metadata, `nodeCount`, `truncated`.
+- **Stable refs:** `e1`, `e2`, ... are assigned monotonically and never reused for a new node while a daemon runs. A node keeps its stable ref across snapshots by matching the current wire ref (same package/role/parent) and then by structural key (`package`, stable parent, role, bounds), preferring equal label/text. Actions resolve a stable ref (or a current wire ref) to the latest phone wire ref before the existing session validation and send. Removed nodes fail with `stale_ref`.
+- **Diffs:** `eye_watch` and `eye_act` return `{baseSeq, seq, baseRevision, revision, timestamp, changed, appChanged, app, screenChanged, screen, focus, added[], removed[], updated[], visibleText, ocrText, events[]}`. `updated[].changes` lists `role`, `label`, `text`, `parent`, `bounds`, and/or `flags`.
+- **Five-minute event log:** default window 300,000 ms, max 5,000 entries; time+count eviction. Timeline kinds: `event`, `action`, `state`, `ocr`; `eye_clip` adds `frame` markers. Summaries are capped at 500 chars. Typed text is recorded only as byte count plus `text redacted`; event details redact password/secret/token/pin-like keys and `text`/`value` payloads of text events.
+- **60-second encoded-frame ring:** default 60,000 ms window, max 600 frames and 24 MiB. Frames are inserted synchronously on screenshot arrival; oldest frames are evicted by age, count, and byte budget. An oversized frame is dropped without throwing. Screenshot ingestion never awaits OCR or encoding, so backpressure drops old frames and never blocks the phone read loop.
+- **OCR cache:** keyed by region hash `SHA-256("clopsie-eye-ocr-v1\0" + width x height + "\0" + bounds + "\0" + bytes)`, LRU max 256, with `hits`/`misses`/`evictions`/`coalesced` stats. Empty results are cached; provider failures are not. OCR runs asynchronously over the newest full frame with at most one pending latest frame (intermediate frames dropped, counted in `ocr.droppedFrames`); OCR changes advance Eye revision and appear in state/diffs/clips. Blocks are normalized to max 64 blocks of 4096 chars.
+- **Settle semantics (`eye_act`):** base state/revision/seq are captured before the action. After `action.result ok`, Eye waits up to `settleTimeoutMs` for a meaningful revision after base; once seen, it waits for `quietMs` (default 100 ms, bounded 5-500) of no further meaningful revision, bounded by the same deadline. Result: `settled: true` only when quiet completed after changes; no change by timeout gives `settled: false, timedOut: true, changed: false, diff: null`; changes still arriving at timeout give `settled: false, timedOut: true, changed: true` with the partial cumulative diff. Action failures reject as `action_failed` without settling. `eye_wait`/`eye_act` waiters are event-driven; no polling.
+- **Clip:** distinct consecutive frame hashes are evenly sampled down to `maxKeyframes` (first and last kept), embedded keyframe data capped at 4 MiB, OCR regions/text collected in the window, timeline sorted chronologically and capped at 200 (latest kept), transcript is `[+offset] kind: summary`.
+- **Video:** samples `seconds * fps` ticks (newest frame at or before each tick), encodes via FFmpeg 6+ without a shell (`libx264` with `mpeg4` fallback), validates the output (`ftyp` header, size <= 32 MiB, 20 s timeout), writes only generated names inside the fixed output directory, sets mode 0600 where supported, and prunes old generated exports to the newest 8. No phone-supplied paths are used.
+- **Ask:** default `local-extractive` provider is deterministic and offline; optional `OpenAiCompatibleEyeAskProvider` is restricted to loopback and `/chat/completions`, sends only a compact bounded state summary (<= 12,000 chars) plus the question, never logs API keys, caps responses at 512 KiB, and maps failures to `model_unavailable` / `timeout`. Questions max 2000 chars; answers max 4000 chars.
+
+### Lifecycle and error mapping
+
+`bridge_connect` must run before `eye_start`. `eye_start` is idempotent for the same live connection and seeds from the bridge cache. `eye_stop`, `bridge_disconnect`, reconnect, session drop, and bridge close stop the daemon, clear buffers, stop timers/OCR state application, and reject pending watchers (`eye_not_started` on stop, `connection_closed` on session loss).
+
+Actionable error codes: `invalid_argument`, `not_paired`, `unreachable`, `permission_denied`, `stale_ref`, `timeout`, `not_connected`, `connection_closed`, `protocol_error`, `fingerprint_mismatch`, `action_failed`, `adb_unavailable`, `no_snapshot`, `remote_error`, `state_error`, `internal_error`, plus Eye codes:
+
+- `eye_not_started`: call `bridge_connect`, then `eye_start`.
+- `no_frames`: call `eye_start` so screenshots stream, wait for frames, or use a wider window (up to 60 s).
+- `video_unavailable`: install FFmpeg 6+ on PATH (or set `CLOPSIE_FFMPEG` / inject an encoder), or use `eye_clip`.
+- `model_unavailable`: check the configured local eye_ask provider/model or use the built-in extractive provider.
+
+- Phone `error` codes `unpaired`, `not_paired`, `permission_denied`, `forbidden`, `unauthorized` map to `permission_denied`.
+- Link `fingerprint_mismatch` maps to `fingerprint_mismatch`; `tls_timeout` maps to `timeout`; `adb_*` maps to `adb_unavailable`; peer store/identity failures map to `state_error`.
+- `action.result { ok: false, error }` rejects with `action_failed`; a matching `id` is required. Unknown result ids and invalid frames are protocol errors and close the connection.
+
+## Performance targets and measurements
+
+Targets with the loopback mock bridge:
+
+- Local materialized query under **10 ms**.
+- `eye_act` round trip **100-300 ms** on loopback (including the default 100 ms settle quiet window).
+- **One to two model turns** per instruction (turn 1 `eye_state` to see stable refs, turn 2 `eye_act` returns settled diff/state; a direct `eye_act` with an already known stable ref is one turn).
+
+Methodology (`test/eye-perf.test.ts`, runs in CI with `pnpm --filter @clopsie/agent-bridge test`; Node prints one `EYE_PERF {...}` JSON line):
+
+- Mock bridge over loopback TLS 1.3 (`MockBridge`), `AgentBridge` connected, Eye started, production defaults (`settleQuietMs = 100`, `settleTimeoutMs = 1000`), no injected sleeps.
+- Local query: 25 warm-up + 250 synchronous `eye_state` calls, wall-clock `performance.now()`; 5 warm-up + 50 local extractive `eye_ask` calls.
+- Action round trip: 8 `eye_act` `tap` calls with stable ref `e2`; the mock `actionHandler` pushes a label diff on `n2` before returning `action.result`; timer includes TLS action, diff materialization, quiet window, and final state clone. Average must stay <= 300 ms and local p95 < 10 ms.
+- Model turns: scripted policy for "tap Save and confirm the label changed" counts Eye tool calls: `eye_state` -> `eye_act` = 2 turns; direct `eye_act` with a known ref = 1 turn.
+- Measured values from the CI run are recorded here after the workflow run (see `docs/contracts/agent-bridge-v1.md` Eye v1 section for the measurement contract and run methodology):
+
+| Metric | Target | Measured (GitHub Actions, ubuntu-latest, Node 24) |
+| --- | --- | --- |
+| `eye_state` local query | < 10 ms | pending final CI run |
+| local extractive `eye_ask` | < 10 ms | pending final CI run |
+| `eye_act` loopback round trip | 100-300 ms | pending final CI run |
+| model turns per instruction | 1-2 | 2 (discover + act), 1 (known stable ref) |
 
 ## Wire details clarified for v1
 
@@ -113,19 +187,11 @@ The frozen contract leaves the diff and swipe field shapes open. This implementa
 - `back` / `home` / `recents`: no coordinates or text.
 - `screenshot` has no correlation id in v1; the PC resolves pending `capture` requests FIFO as screenshots arrive, and keeps only the latest JPEG per peer.
 - Sequence numbers are monotonic non-decreasing per connection across snapshots, events, and screenshots. `wait_for_change` triggers only on snapshot/event changes with `seq > sinceSeq`. Reconnect resets sequence tracking, clears cached snapshot/events/screenshots, and requires a fresh full snapshot.
+- Repeat `subscribe` (Eye v1): updates `includeScreenshots`, `maxFps`, and `maxEvents` on the live connection and makes the phone send a fresh full snapshot using the next sequence number.
 - `event.detail` is any JSON value up to 8 KiB serialized. `node.label`, `node.text`, `flags`, and `parent` are optional on input; `flags` defaults to `[]` and `parent: null` is treated as root.
 - Nodes: unique refs matching `/^[A-Za-z0-9_.:-]{1,64}$/`, parent refs must exist, no cycles, bounds `[left, top, right, bottom]` with `right >= left` and `bottom >= top`.
 
 Conformance fixtures live in `test/fixtures/agent-bridge-v1.json` and are consumed by the unit tests; Android Kotlin tests should consume the same JSON file for parity.
-
-## Error mapping
-
-Actionable codes: `invalid_argument`, `not_paired`, `unreachable`, `permission_denied`, `stale_ref`, `timeout`, `not_connected`, `connection_closed`, `protocol_error`, `fingerprint_mismatch`, `action_failed`, `adb_unavailable`, `no_snapshot`, `remote_error`, `state_error`, `internal_error`.
-
-- Phone `error` codes `unpaired`, `not_paired`, `permission_denied`, `forbidden`, `unauthorized` map to `permission_denied`.
-- `timeout`, `stale_ref`, `fingerprint_mismatch`, `action_failed`, and protocol errors map to their matching codes; other phone errors map to `remote_error` and are retained in `bridge_status`.
-- Link `fingerprint_mismatch` maps to `fingerprint_mismatch`; `tls_timeout` maps to `timeout`; `adb_*` maps to `adb_unavailable`; peer store/identity failures map to `state_error`.
-- `action.result { ok: false, error }` rejects with `action_failed`; a matching `id` is required. Unknown result ids and invalid frames are protocol errors and close the connection.
 
 ## Limits and security
 
@@ -133,23 +199,33 @@ Actionable codes: `invalid_argument`, `not_paired`, `unreachable`, `permission_d
 - Snapshots: max 10,000 nodes; screen dimensions 1-32,768; bounds finite within +/-10,000,000; label 4,096 chars; text 16,384 chars; flags 32 items.
 - Events: ring default 500, max configurable 5,000; detail max 8 KiB; truncated reads are reported.
 - Actions: text max 16 KiB UTF-8; refs validated against latest tree; coordinates validated inside latest screen; durations 1-60,000 ms.
-- Screenshots: base64 JPEG only, checked for JPEG SOI bytes and frame size; kept in memory only, one per peer; never written to disk.
-- No phone-supplied paths are ever used. The only state writes are the fixed `device.json` under the Link state dir with atomic mode 0600 writes.
-- No telemetry, ads, or Clopsie hosted-service calls. Network access occurs only on explicit connect/action/capture requests to the paired phone endpoint.
-- No new third-party dependencies were added; the only dependency is the workspace `@clopsie/link-core`. Dev dependencies match the repo baseline (TypeScript, Vitest, `@types/node`).
+- Screenshots: base64 JPEG only, checked for JPEG SOI bytes and frame size; kept in memory only, one per peer; never written to disk. Eye keeps up to 24 MiB / 600 frames / 60 s in memory.
+- Eye state caps: 300 interactive nodes, 200 visible-text items / 32 KiB, label 512, text 1024, 100 OCR text items / 32 KiB, 64 OCR blocks / 4096 chars per region; `truncated` reports clipping. Eye event log cap 5,000 entries / 5 min; timeline summaries <= 500 chars.
+- Eye video: generated files only under the fixed output directory (`CLOPSIE_EYE_OUTPUT_DIR` or OS temp), sanitized/random file names, resolved-path containment check, `ftyp` validation, max 32 MiB video, max 16 MiB embedded base64, 20 s encode timeout, no shell, no phone-supplied paths. FFmpeg 6+ is an external runtime dependency (same family as the Windows CLI), not an npm dependency.
+- Eye ask: local state only; default provider has no network; optional provider is restricted to loopback HTTP(S) and `/chat/completions`; API keys are only placed in the Authorization header and never logged. OCR/ask outputs are bounded and sanitized.
+- Redaction: typed action text content is never stored in Eye timelines/transcripts (byte count + `text redacted` only); password/secret/token/pin-like event detail keys and text-values on text events are redacted in timelines.
+- No phone-supplied paths are ever used. The only state writes are the fixed `device.json` under the Link state dir with atomic mode 0600 writes, plus generated Eye video files under the fixed video output directory (mode 0600 where supported). OCR results/state stay in memory.
+- No telemetry, ads, or Clopsie hosted-service calls. Network access occurs only on explicit connect/action/capture requests to the paired phone endpoint and, when configured with a loopback `CLOPSIE_EYE_ASK_URL`, to that local model server.
+- No new third-party dependencies were added; the only dependency is the workspace `@clopsie/link-core`. Dev dependencies match the repo baseline (TypeScript, Vitest, `@types/node`). FFmpeg is an optional external runtime for `eye_video`.
 
 ## Mock phone bridge
 
 `MockBridge` in `src/mock-bridge.ts` listens on loopback (`127.0.0.1`, ephemeral port by default) with Link TLS 1.3 mutual certificates and implements:
 
-- `hello`, `ping`/`pong`, `subscribe` with immediate full snapshot.
+- `hello`, `ping`/`pong`, repeat `subscribe` with immediate full snapshot.
 - `updateSnapshot` (full broadcast), `pushDiff` (diff broadcast), `pushEvent`, `pushScreenshot`, `pushError`.
 - `capture` -> one JPEG screenshot.
 - `action` -> configurable `actionHandler`, records `receivedActions`, tracks `maxConcurrentActions`, replies `action.result` with matching id.
 - Optional `pairedClientFingerprints` allowlist; unpaired clients receive `error` `unpaired` after hello.
 - `dropConnections` to simulate link loss and `close()` to stop.
 
-`test/bridge.test.ts` covers full connect/cache/diff/wait/action/capture/error/reconnect/ADB-LAN selection and failover flows against this mock. Unit tests cover framing, validation, cache/diff/ref/event/screenshot state, error mapping, and MCP stdio handling.
+`test/bridge.test.ts` covers full connect/cache/diff/wait/action/capture/error/reconnect/ADB-LAN selection and failover flows against this mock. Unit tests cover framing, validation, cache/diff/ref/event/screenshot state, error mapping, and MCP stdio handling. Eye tests:
+
+- `test/eye-state.test.ts`: state materialization, focused/window events, stable refs across diffs/renumbering, ref non-reuse, truncation, diffing.
+- `test/eye-ring.test.ts`: frame ring age/count/byte eviction and backpressure, 5-minute event log eviction, OCR region-hash cache hits/misses/LRU/coalescing/error handling.
+- `test/eye-daemon.test.ts`: settle semantics (change, quiet reset, no-change timeout, continuous-change timeout, failure, stale refs, stable ref resolution, redaction), watch, OCR integration, clip, video export/validation, local and loopback model ask providers.
+- `test/eye-integration.test.ts`: `eye_start`/`eye_state`/`eye_watch`/`eye_act`/`eye_clip`/`eye_ask`/`eye_status`/`eye_stop` lifecycle over the mock bridge, OCR cache over the daemon feed, disconnect/reconnect cleanup, and all nine Eye MCP tools including image/video content and error mapping.
+- `test/eye-perf.test.ts`: local query, action round trip, and model-turn measurements printed as `EYE_PERF {...}` in CI logs.
 
 ## What the Android accessibility service must implement next
 
@@ -158,8 +234,8 @@ A future Android session should add the phone side of this contract:
 1. A foreground/accessible TLS 1.3 listener on port `47924` using the Clopsie Link identity and paired-peer store, accepting only paired PC certificate fingerprints (mutual TLS + pin check).
 2. J-frame codec with 1 MiB cap and strict message validation matching `test/fixtures/agent-bridge-v1.json`.
 3. `hello` with `protocol: 1`, device metadata, and capabilities; `ping`/`pong` nonce echo.
-4. `subscribe` handling that immediately sends a full snapshot (seq 1) and respects `includeScreenshots`, `maxFps`, and `maxEvents`.
-5. Accessibility service snapshot builder producing `nodes[]` with stable refs for the snapshot lifetime, parent links, roles, labels, text, flags, and screen bounds; coalesced updates (about 100 ms windows) emitted as full snapshots or diffs with `baseSeq`/`removed` and monotonic sequence numbers, never dropping the latest state.
-6. Event stream for window, content, focus, text, and scroll changes; optional JPEG screenshot streaming when subscribed.
-7. `capture` screenshot response, `action` execution for `tap`, `longPress`, `swipe`, `type`, `back`, `home`, `recents` (including gesture dispatch), and serialized `action.result { id, ok, error? }` responses.
-8. Permission gating: accessibility service enabled, notification/screen capture permission where needed for screenshots, and actionable phone errors (`unpaired`, `permission_denied`, `unavailable`).
+4. `subscribe` handling that immediately sends a full snapshot (seq 1 initially) and respects `includeScreenshots`, `maxFps`, and `maxEvents`; accept repeat `subscribe` on a live connection by updating settings and sending a fresh full snapshot with the next sequence number (Eye `eye_start` relies on this to enable screenshots).
+5. Accessibility service snapshot builder producing `nodes[]` with stable refs for the snapshot lifetime, parent links, roles, labels, text, flags (`clickable`, `long-clickable`, `editable`, `focusable`, `checkable`, `checked`, `scrollable`, `enabled`, `focused`, hidden/offscreen flags), and screen bounds; coalesced updates (about 100 ms windows) emitted as full snapshots or diffs with `baseSeq`/`removed` and monotonic sequence numbers, never dropping the latest state.
+6. Event stream for window, content, focus, text, and scroll changes; for Eye accuracy emit `focus` with `detail: { ref: "<wire-ref>" }` or `{ ref: null }`, and `window` with `detail: { title }` on title changes; optional JPEG screenshot streaming (on change, at most `maxFps`) when `includeScreenshots` is true.
+7. `capture` screenshot response, `action` execution for `tap`, `longPress`, `swipe`, `type`, `back`, `home`, `recents` (including gesture dispatch), and serialized `action.result { id, ok, error? }` responses. Eye stable refs are remapped to the current wire refs on the PC, so wire refs should remain stable within diff sequences and be validated on full snapshots.
+8. Permission gating: accessibility service enabled, notification/screen capture permission where needed for screenshots, and actionable phone errors (`unpaired`, `permission_denied`, `unavailable`). No new wire message types are needed for Eye v1; OCR is optional on the PC side and the phone only needs to stream snapshots, events, and JPEG screenshots.

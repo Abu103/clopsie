@@ -24,11 +24,18 @@ import {
   type BridgeActionResult,
   type BridgeActionResultMessage,
   type BridgeErrorMessage,
+  type BridgeEventMessage,
   type BridgeHelloMessage,
   type BridgeMessage,
+  type BridgeResolvedSnapshot,
   type BridgeWaitResult,
 } from "./protocol.js";
-import type { BridgePeerCache, BridgeScreenshotEntry, BridgeScreenshotMeta, BridgeSnapshotMeta } from "./state.js";
+import type {
+  BridgePeerCache,
+  BridgeScreenshotEntry,
+  BridgeScreenshotMeta,
+  BridgeSnapshotMeta,
+} from "./state.js";
 import type { BridgeTransport } from "./transport.js";
 import { validateBridgeMessage } from "./validation.js";
 
@@ -58,12 +65,24 @@ export interface OpenBridgeConnectionOptions {
   capabilities?: readonly string[];
 }
 
+export type BridgeSessionUpdate =
+  | { type: "snapshot"; snapshot: BridgeResolvedSnapshot }
+  | { type: "event"; event: BridgeEventMessage }
+  | { type: "screenshot"; screenshot: BridgeScreenshotEntry };
+
+export interface BridgeSessionSubscription {
+  includeScreenshots: boolean;
+  maxFps: number;
+  maxEvents: number;
+}
+
 export interface BridgeConnectionStatus {
   connected: boolean;
   transport: TransportKind;
   endpoint: { kind: TransportKind; host: string; port: number; serial?: string; source?: string };
   latencyMs: number;
   phone: { protocol: number; device: LinkDevice; capabilities: string[] };
+  subscription: BridgeSessionSubscription;
   latestSeq: number;
   latestChangeSeq: number;
   latestSnapshotSeq: number | null;
@@ -269,14 +288,15 @@ export class BridgeSession {
   readonly latencyMs: number;
 
   private readonly stream: BridgeFrameStream;
-  private readonly includeScreenshots: boolean;
-  private readonly maxFps: number;
-  private readonly maxEvents: number;
+  private includeScreenshots: boolean;
+  private maxFps: number;
+  private maxEvents: number;
   private readonly actionTimeoutMs: number;
   private readonly captureTimeoutMs: number;
   private readonly initialSnapshotTimeoutMs: number;
   private readonly onClosed: (session: BridgeSession, error: BridgeError | null) => void;
   private readonly now: () => number;
+  private readonly listeners = new Set<(update: BridgeSessionUpdate) => void>();
   private finished = false;
   private remoteError: { code: string; message: string; at: number } | null = null;
   private readonly timedOutActionIds = new Set<string>();
@@ -321,6 +341,72 @@ export class BridgeSession {
 
   get connected(): boolean {
     return !this.finished;
+  }
+
+  /** Observe resolved snapshots, events, and screenshots after cache updates. */
+  addListener(listener: (update: BridgeSessionUpdate) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emitUpdate(update: BridgeSessionUpdate): void {
+    for (const listener of [...this.listeners]) {
+      try {
+        listener(update);
+      } catch {
+        // Listener failures must never break the phone connection.
+      }
+    }
+  }
+
+  getSubscription(): BridgeSessionSubscription {
+    return {
+      includeScreenshots: this.includeScreenshots,
+      maxFps: this.maxFps,
+      maxEvents: this.maxEvents,
+    };
+  }
+
+  /** Update streaming options on the live connection and send a fresh subscribe message. */
+  async setSubscription(options: {
+    includeScreenshots?: boolean;
+    maxFps?: number;
+    maxEvents?: number;
+  }): Promise<BridgeSessionSubscription> {
+    if (this.finished) {
+      throw new BridgeError("not_connected", "device is not connected");
+    }
+    const candidate: Record<string, unknown> = {
+      type: "subscribe",
+      includeScreenshots: options.includeScreenshots ?? this.includeScreenshots,
+      maxFps: options.maxFps ?? this.maxFps,
+      maxEvents: options.maxEvents ?? this.maxEvents,
+    };
+    let message: BridgeMessage;
+    try {
+      message = validateBridgeMessage(candidate);
+    } catch (error) {
+      const mapped = toBridgeError(error, "invalid_argument");
+      if (mapped.code === "protocol_error") {
+        throw new BridgeError(
+          "invalid_argument",
+          mapped.message.replace(/^invalid bridge message: /, ""),
+          { reason: mapped.reason },
+        );
+      }
+      throw mapped;
+    }
+    if (message.type !== "subscribe") {
+      throw new BridgeError("internal_error", "validated subscribe message has the wrong type");
+    }
+    await this.stream.send(message);
+    this.includeScreenshots = message.includeScreenshots;
+    this.maxFps = message.maxFps;
+    this.maxEvents = message.maxEvents;
+    this.cache.setMaxEvents(message.maxEvents);
+    return this.getSubscription();
   }
 
   private async subscribeAndAwaitSnapshot(): Promise<void> {
@@ -368,21 +454,24 @@ export class BridgeSession {
   private async handleMessage(message: BridgeMessage, strictRemoteError: boolean): Promise<void> {
     switch (message.type) {
       case "snapshot": {
-        this.cache.applySnapshot(message);
+        const snapshot = this.cache.applySnapshot(message);
         this.notifyChangeWaiters();
+        this.emitUpdate({ type: "snapshot", snapshot });
         return;
       }
       case "event": {
         this.cache.addEvent(message);
         this.notifyChangeWaiters();
+        this.emitUpdate({ type: "event", event: message });
         return;
       }
       case "screenshot": {
         this.cache.addScreenshot(message, this.now());
+        const entry = this.cache.getScreenshot();
+        if (entry !== null) this.emitUpdate({ type: "screenshot", screenshot: entry });
         const waiter = this.pendingCaptures.shift();
         if (waiter !== undefined) {
           clearTimeout(waiter.timer);
-          const entry = this.cache.getScreenshot();
           if (entry !== null) waiter.resolve(entry);
           else waiter.reject(new BridgeError("internal_error", "screenshot cache was empty after frame"));
         }
@@ -670,6 +759,7 @@ export class BridgeSession {
         device: { ...this.phoneHello.device },
         capabilities: [...this.phoneHello.capabilities],
       },
+      subscription: this.getSubscription(),
       latestSeq: this.cache.latestSeq,
       latestChangeSeq: this.cache.latestChangeSeq,
       latestSnapshotSeq: this.cache.latestSnapshotSeq,
