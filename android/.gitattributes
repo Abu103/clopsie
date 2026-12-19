@@ -1,0 +1,2 @@
+# Keep the Windows wrapper script runnable in cmd.exe (root .gitattributes forces eol=lf).
+gradlew.bat text eol=crlf
