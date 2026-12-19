@@ -187,7 +187,19 @@ data class ErrorMessage(
 
 object LinkProtocol {
     const val VERSION = 1
+
+    /** This phone's Link listener, reachable from the PC through adb forward. */
     const val DEFAULT_PORT = 47923
+
+    /** Agent Bridge listener port, reserved: never a Link candidate. */
+    const val BRIDGE_RESERVED_PORT = 47924
+
+    /**
+     * Phone-side port the PC forwards to its Link listener with
+     * `adb reverse tcp:<port> tcp:47923`. Mirrors LINK_ADB_REVERSE_PORT.
+     */
+    const val ADB_REVERSE_PORT = 47925
+
     const val MDNS_SERVICE = "_clopsie-link._tcp"
     const val MDNS_SERVICE_TYPE = "$MDNS_SERVICE."
     const val MAX_CONTROL_FRAME = 1024 * 1024
@@ -201,6 +213,21 @@ object LinkProtocol {
 
     val SUPPORTED_PROTOCOLS: List<Int> get() = listOf(VERSION)
     val CAPABILITIES: List<String> get() = listOf("text", "file", "bundle", "resume", "sha256")
+
+    /**
+     * Returns null when [port] can be the phone-side ADB reverse port, or a
+     * user-facing reason why it cannot. 47923 is this phone's own Link
+     * listener and 47924 is reserved for Agent Bridge; neither may ever be
+     * probed as a reverse candidate.
+     */
+    fun reversePortProblem(port: Int): String? = when {
+        port !in 1..65535 -> "Enter a port between 1 and 65535."
+        port == DEFAULT_PORT ->
+            "$DEFAULT_PORT is this phone's own Link listener. Pick the phone-side reverse port the PC forwards from (default $ADB_REVERSE_PORT)."
+        port == BRIDGE_RESERVED_PORT ->
+            "$BRIDGE_RESERVED_PORT is reserved for Agent Bridge. Pick another phone-side port (default $ADB_REVERSE_PORT) and use the same number on the PC with --reverse-port."
+        else -> null
+    }
 }
 
 object LinkValidation {

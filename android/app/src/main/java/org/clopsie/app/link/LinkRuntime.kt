@@ -78,6 +78,7 @@ data class LinkUiState(
     val lastOperationError: String? = null,
     val measuredPeerId: String? = null,
     val measurements: List<CandidateMeasurement> = emptyList(),
+    val adbReversePort: Int = LinkProtocol.ADB_REVERSE_PORT,
     val serviceLimitReached: Boolean = false,
     val serviceLimitMessage: String? = null,
     val lastPairingSas: String? = null,
@@ -92,6 +93,7 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
     private val appContext = context.applicationContext
     private val identityStore = LinkIdentityStore(appContext)
     private val peerStore = LinkPeerStore(appContext)
+    private val reversePortStore = LinkReversePortStore(appContext)
     private val recordingStore = RecordingStore.get(appContext)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val initLock = Any()
@@ -139,10 +141,12 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
             client = linkClient
             val addresses = localIpv4Addresses()
             peerStore.ensureLoadedBlocking()
+            reversePortStore.ensureLoadedBlocking()
             val peers = peerStore.peers.value
             updateState {
                 it.copy(
                     port = LinkProtocol.DEFAULT_PORT,
+                    adbReversePort = reversePortStore.reversePort.value,
                     identityReady = true,
                     localDeviceId = identity?.deviceId.orEmpty(),
                     localDeviceName = identity?.deviceName.orEmpty(),
@@ -376,6 +380,27 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
     private fun requirePeer(peerId: String): PairedPeer =
         peerStore.findById(peerId) ?: throw LinkOperationException("That peer is no longer paired.")
 
+    private fun adbReversePort(): Int = _state.value.adbReversePort
+
+    /**
+     * Persists the phone-side ADB reverse port and clears old probe results:
+     * they describe the previous port. Invalid or reserved ports are refused
+     * with the reason, never saved and never silently replaced.
+     */
+    fun setAdbReversePort(port: Int) {
+        val problem = LinkProtocol.reversePortProblem(port)
+        if (problem != null) failOperation(problem)
+        reversePortStore.save(port)
+        updateState {
+            it.copy(
+                adbReversePort = port,
+                measurements = emptyList(),
+                measuredPeerId = null,
+                lastOperationError = null,
+            )
+        }
+    }
+
     private fun failOperation(message: String): Nothing {
         updateState { it.copy(lastOperationError = message) }
         throw LinkOperationException(message)
@@ -451,7 +476,7 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
         val peer = requirePeer(peerId)
         if (body.isBlank()) failOperation("Type a message to send.")
         return try {
-            val result = requireClient().sendText(peer, body, preference)
+            val result = requireClient().sendText(peer, body, preference, adbReversePort = adbReversePort())
             appendMessage("outgoing", peer.name, body, System.currentTimeMillis(), UUID.randomUUID().toString())
             updateState {
                 it.copy(
@@ -494,6 +519,7 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
                 fileName = fileName,
                 source = source,
                 preference = preference,
+                adbReversePort = adbReversePort(),
                 onProgress = { done, memberTotal -> updateTransferProgress(itemId, done, memberTotal) },
             )
             completeTransfer(
@@ -568,6 +594,7 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
                 peer = peer,
                 members = members,
                 preference = preference,
+                adbReversePort = adbReversePort(),
                 onProgress = { done, _ -> updateTransferProgress(itemId, done, total) },
             )
             completeTransfer(
@@ -593,7 +620,7 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
     fun measurePeer(peerId: String): List<CandidateMeasurement> {
         val peer = requirePeer(peerId)
         return try {
-            val result = requireClient().measurePeer(peer)
+            val result = requireClient().measurePeer(peer, adbReversePort = adbReversePort())
             val summary = result.joinToString(" · ") { measurement ->
                 val label = measurement.endpoint.kind.id
                 if (measurement.available) {
