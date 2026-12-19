@@ -264,7 +264,7 @@ object BridgeLauncher {
                 try {
                     privilege.startShizukuProcess(
                         args = listOf("/system/bin/app_process", "/system/bin", SuShim.BROKER_CLASS, socketName),
-                        env = listOf("CLASSPATH=$apkPath", "PATH=/system/bin:/system/xbin"),
+                        env = buildShizukuEnv(apkPath),
                     )
                 } catch (error: Exception) {
                     throw BridgeException(
@@ -331,6 +331,26 @@ object BridgeLauncher {
                 throw BridgeException("HANDSHAKE_FAILED", "Interrupted during handshake.")
             }
         }
+    }
+
+    private fun buildShizukuEnv(apkPath: String): List<String> {
+        // Shizuku.newProcess replaces the child environment, so carry the
+        // runtime variables app_process needs instead of passing only
+        // CLASSPATH. No app secrets are copied.
+        val allowlist = setOf(
+            "ANDROID_ROOT", "ANDROID_DATA", "ANDROID_ART_ROOT", "ANDROID_RUNTIME_ROOT",
+            "ANDROID_I18N_ROOT", "ANDROID_TZDATA_ROOT", "ANDROID_STORAGE", "ANDROID_ASSETS",
+            "ASEC_MOUNTPOINT", "EXTERNAL_STORAGE", "BOOTCLASSPATH", "SYSTEMSERVERCLASSPATH",
+            "STANDALONE_SYSTEMSERVER_JARS", "DEX2OATBOOTCLASSPATH", "LD_LIBRARY_PATH",
+            "DOWNLOAD_CACHE",
+        )
+        val env = LinkedHashMap<String, String>()
+        for ((key, value) in System.getenv()) {
+            if (key in allowlist && value.isNotBlank()) env[key] = value
+        }
+        env["PATH"] = "/system/bin:/system/xbin"
+        env["CLASSPATH"] = apkPath
+        return env.map { (key, value) -> "$key=$value" }
     }
 
     private fun mapFailure(mode: BridgeLaunchMode, exitCode: Int?, stderr: String, detail: String?): String {
