@@ -121,30 +121,38 @@ class LinkClient(
         peer: PairedPeer,
         preference: LinkPreference = LinkPreference.AUTO,
         extraEndpoints: List<TransportEndpoint> = emptyList(),
+        adbReversePort: Int = LinkProtocol.ADB_REVERSE_PORT,
     ): List<TransportEndpoint> {
         val endpoints = ArrayList<TransportEndpoint>()
-        val adb = TransportEndpoint(LinkTransportKind.ADB, "127.0.0.1", LinkProtocol.DEFAULT_PORT)
+        // A reserved or out-of-range stored port degrades to LAN-only: it must
+        // never be probed, and it is never silently replaced by another port.
+        val adb = if (LinkProtocol.reversePortProblem(adbReversePort) == null) {
+            TransportEndpoint(LinkTransportKind.ADB, "127.0.0.1", adbReversePort)
+        } else {
+            null
+        }
         val lan = if (!peer.host.isNullOrBlank() && peer.port != null) {
             TransportEndpoint(LinkTransportKind.LAN, peer.host.trim(), peer.port)
         } else {
             null
         }
         when (preference) {
-            LinkPreference.ADB -> endpoints.add(adb)
+            LinkPreference.ADB -> if (adb != null) endpoints.add(adb)
             LinkPreference.LAN -> if (lan != null) endpoints.add(lan)
             LinkPreference.AUTO -> {
-                endpoints.add(adb)
-                if (lan != null && !sameEndpoint(adb, lan)) endpoints.add(lan)
+                if (adb != null) endpoints.add(adb)
+                if (lan != null && endpoints.none { sameHostAndPort(it, lan) }) endpoints.add(lan)
             }
         }
         for (extra in extraEndpoints) {
-            if (endpoints.none { sameEndpoint(it, extra) }) endpoints.add(extra)
+            if (endpoints.none { sameHostAndPort(it, extra) }) endpoints.add(extra)
         }
         return endpoints
     }
 
-    private fun sameEndpoint(a: TransportEndpoint, b: TransportEndpoint): Boolean =
-        a.kind == b.kind && a.host == b.host && a.port == b.port
+    /** Dedup by host and port only: the same address is one candidate, whatever its label. */
+    private fun sameHostAndPort(a: TransportEndpoint, b: TransportEndpoint): Boolean =
+        a.host == b.host && a.port == b.port
 
     private fun probeEndpoint(
         peer: PairedPeer,
@@ -152,15 +160,19 @@ class LinkClient(
         timeoutMs: Int = PROBE_TIMEOUT_MS,
     ): ProbedSession {
         val started = nanoClock()
-        val session = LinkSession.openClient(
-            host = endpoint.host,
-            port = endpoint.port,
-            localDevice = localIdentity.toDevice(),
-            identity = localIdentity.identity,
-            expectedServerFingerprints = setOf(peer.fingerprint),
-            allowUnknownServer = false,
-            handshakeTimeoutMs = timeoutMs,
-        )
+        val session = try {
+            LinkSession.openClient(
+                host = endpoint.host,
+                port = endpoint.port,
+                localDevice = localIdentity.toDevice(),
+                identity = localIdentity.identity,
+                expectedServerFingerprints = setOf(peer.fingerprint),
+                allowUnknownServer = false,
+                handshakeTimeoutMs = timeoutMs,
+            )
+        } catch (error: Exception) {
+            throw classifiedProbeError(endpoint, error)
+        }
         try {
             val ping = session.ping(timeoutMs)
             val handshakeMs = (nanoClock() - started) / 1_000_000.0 - ping
@@ -172,17 +184,27 @@ class LinkClient(
             return ProbedSession(endpoint, session, latency)
         } catch (error: Exception) {
             session.close()
-            throw error
+            throw classifiedProbeError(endpoint, error)
         }
     }
+
+    /** ADB probe failures keep their classification so the UI never sees raw exception text. */
+    private fun classifiedProbeError(endpoint: TransportEndpoint, error: Exception): Exception =
+        if (endpoint.kind == LinkTransportKind.ADB) {
+            AdbProbeException(LinkAdbDiagnostics.classifyAdbProbeError(error), error)
+        } else {
+            error
+        }
 
     private fun probeAll(
         peer: PairedPeer,
         preference: LinkPreference,
         extraEndpoints: List<TransportEndpoint>,
         excluded: Set<String>,
+        adbReversePort: Int,
     ): List<ProbedSession> {
-        val endpoints = endpointsFor(peer, preference, extraEndpoints).filter { endpointKey(it) !in excluded }
+        val endpoints = endpointsFor(peer, preference, extraEndpoints, adbReversePort)
+            .filter { endpointKey(it) !in excluded }
         val probed = ArrayList<ProbedSession>()
         for (endpoint in endpoints) {
             try {
@@ -200,8 +222,9 @@ class LinkClient(
         preference: LinkPreference,
         extraEndpoints: List<TransportEndpoint>,
         excluded: Set<String>,
+        adbReversePort: Int,
     ): Chosen {
-        val probed = probeAll(peer, preference, extraEndpoints, excluded)
+        val probed = probeAll(peer, preference, extraEndpoints, excluded, adbReversePort)
         if (probed.isEmpty()) {
             throw LinkOperationException("No reachable transport for ${peer.name}. Pair first or check that Link is reachable.")
         }
@@ -246,13 +269,14 @@ class LinkClient(
         payloadBytes: Long,
         preference: LinkPreference,
         extraEndpoints: List<TransportEndpoint>,
+        adbReversePort: Int,
         operation: (Chosen) -> T,
     ): T {
         val excluded = HashSet<String>()
         var lastError: Exception? = null
         while (true) {
             val chosen = try {
-                openChosen(peer, payloadBytes, preference, extraEndpoints, excluded)
+                openChosen(peer, payloadBytes, preference, extraEndpoints, excluded, adbReversePort)
             } catch (error: LinkOperationException) {
                 throw lastError ?: error
             }
@@ -470,6 +494,7 @@ class LinkClient(
         body: String,
         preference: LinkPreference = LinkPreference.AUTO,
         extraEndpoints: List<TransportEndpoint> = emptyList(),
+        adbReversePort: Int = LinkProtocol.ADB_REVERSE_PORT,
     ): LinkSendResult {
         val bytes = body.toByteArray(Charsets.UTF_8)
         if (bytes.size > LinkProtocol.MAX_TEXT_BYTES) {
@@ -477,7 +502,7 @@ class LinkClient(
         }
         val id = UUID.randomUUID().toString()
         val started = nanoClock()
-        return withBestSession(peer, bytes.size.toLong(), preference, extraEndpoints) { chosen ->
+        return withBestSession(peer, bytes.size.toLong(), preference, extraEndpoints, adbReversePort) { chosen ->
             chosen.session.send(TextMessage(id, body, clock()))
             val elapsed = max(1L, ((nanoClock() - started) / 1_000_000L))
             recordThroughput(chosen.endpoint, bytes.size.toLong(), elapsed)
@@ -498,6 +523,7 @@ class LinkClient(
         source: PayloadSource,
         preference: LinkPreference = LinkPreference.AUTO,
         extraEndpoints: List<TransportEndpoint> = emptyList(),
+        adbReversePort: Int = LinkProtocol.ADB_REVERSE_PORT,
         onProgress: (Long, Long) -> Unit = { _, _ -> },
     ): LinkSendResult {
         val cleanName = try {
@@ -513,6 +539,7 @@ class LinkClient(
             bundleId = null,
             preference = preference,
             extraEndpoints = extraEndpoints,
+            adbReversePort = adbReversePort,
             transferId = UUID.randomUUID().toString(),
             onProgress = onProgress,
         )
@@ -531,6 +558,7 @@ class LinkClient(
         members: List<BundleMember>,
         preference: LinkPreference = LinkPreference.AUTO,
         extraEndpoints: List<TransportEndpoint> = emptyList(),
+        adbReversePort: Int = LinkProtocol.ADB_REVERSE_PORT,
         bundleId: String = UUID.randomUUID().toString(),
         onProgress: (Long, Long) -> Unit = { _, _ -> },
     ): LinkSendResult {
@@ -554,6 +582,7 @@ class LinkClient(
                 bundleId = bundleId,
                 preference = preference,
                 extraEndpoints = extraEndpoints,
+                adbReversePort = adbReversePort,
                 transferId = UUID.randomUUID().toString(),
                 onProgress = { written, _ -> onProgress(completedBefore + written, totalBytes) },
             )
@@ -580,6 +609,7 @@ class LinkClient(
         bundleId: String?,
         preference: LinkPreference,
         extraEndpoints: List<TransportEndpoint>,
+        adbReversePort: Int,
         transferId: String,
         onProgress: (Long, Long) -> Unit,
     ): SingleOutcome {
@@ -596,7 +626,7 @@ class LinkClient(
         var lastError: Exception? = null
         while (true) {
             val chosen = try {
-                openChosen(peer, source.size, preference, extraEndpoints, excluded)
+                openChosen(peer, source.size, preference, extraEndpoints, excluded, adbReversePort)
             } catch (error: LinkOperationException) {
                 throw lastError ?: error
             }
@@ -698,10 +728,11 @@ class LinkClient(
     fun measurePeer(
         peer: PairedPeer,
         extraEndpoints: List<TransportEndpoint> = emptyList(),
+        adbReversePort: Int = LinkProtocol.ADB_REVERSE_PORT,
     ): List<CandidateMeasurement> {
         val results = ArrayList<CandidateMeasurement>()
         val open = ArrayList<ProbedSession>()
-        for (endpoint in endpointsFor(peer, LinkPreference.AUTO, extraEndpoints)) {
+        for (endpoint in endpointsFor(peer, LinkPreference.AUTO, extraEndpoints, adbReversePort)) {
             try {
                 val probed = probeEndpoint(peer, endpoint)
                 open.add(probed)
@@ -716,13 +747,22 @@ class LinkClient(
                 )
             } catch (error: Exception) {
                 recordFailure(endpoint)
+                // ADB rows show the classified, actionable message; raw
+                // exception text stays out of the UI. LAN keeps its short text.
+                val errorText = if (endpoint.kind == LinkTransportKind.ADB) {
+                    val problem = (error as? AdbProbeException)?.problem
+                        ?: LinkAdbDiagnostics.classifyAdbProbeError(error)
+                    LinkAdbDiagnostics.adbCandidateMessage(problem, endpoint.port)
+                } else {
+                    error.message ?: error.javaClass.simpleName
+                }
                 results.add(
                     CandidateMeasurement(
                         endpoint = endpoint,
                         available = false,
                         latencyMs = null,
                         failures = recentFailures(endpoint),
-                        error = error.message ?: error.javaClass.simpleName,
+                        error = errorText,
                     ),
                 )
             }

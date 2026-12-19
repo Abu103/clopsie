@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -33,6 +34,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -46,6 +48,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -420,6 +425,7 @@ private fun NearbyServiceCard(
     val localAddresses by remember(snapshot) { derivedStateOf { snapshot.value.localAddresses } }
     val serviceLimitReached by remember(snapshot) { derivedStateOf { snapshot.value.serviceLimitReached } }
     val serviceLimitMessage by remember(snapshot) { derivedStateOf { snapshot.value.serviceLimitMessage } }
+    val adbReversePort by remember(snapshot) { derivedStateOf { snapshot.value.adbReversePort } }
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
@@ -546,11 +552,94 @@ private fun NearbyServiceCard(
             }
         }
         Text(
-            text = "ADB from a PC: adb forward tcp:0 tcp:$port. " +
-                "Outgoing ADB uses a 127.0.0.1:$port loopback candidate when an adb reverse tunnel is available.",
+            text = "From a PC to this phone, Clopsie uses adb forward tcp:0 tcp:$port automatically. " +
+                "From this phone to a PC, the PC forwards one phone port to its listener:",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        SelectionContainer {
+            Text(
+                text = "adb reverse tcp:$adbReversePort tcp:$port",
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+        }
+        Text(
+            text = "Add -s <serial> if more than one device is connected.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        AdbReversePortField(link = link, storedPort = adbReversePort, onMessage = onMessage, onError = onError)
+        Text(
+            text = "The PC must use the same number (--reverse-port <port> when it creates the tunnel).",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+/**
+ * Phone-side ADB reverse port editor. Validation is inline and Save stays
+ * disabled until the value parses, is usable, and differs from the stored port.
+ */
+@Composable
+private fun AdbReversePortField(
+    link: LinkRuntime,
+    storedPort: Int,
+    onMessage: (String) -> Unit,
+    onError: (String) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var portText by rememberSaveable { mutableStateOf(storedPort.toString()) }
+    // Re-seed whenever the stored port changes (a save here or elsewhere).
+    LaunchedEffect(storedPort) { portText = storedPort.toString() }
+
+    val parsed = portText.toIntOrNull()
+    val problem = parsed?.let { LinkProtocol.reversePortProblem(it) }
+    val invalid = parsed != null && problem != null
+    val canSave = parsed != null && problem == null && parsed != storedPort
+    val supporting: (@Composable () -> Unit)? = if (invalid) {
+        {
+            Text(
+                text = problem.orEmpty(),
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        }
+    } else {
+        null
+    }
+
+    OutlinedTextField(
+        value = portText,
+        onValueChange = { value ->
+            // Digits only; a port is at most five digits.
+            if (value.length <= 5 && value.all { it.isDigit() }) portText = value
+        },
+        label = { Text("Phone-to-PC ADB reverse port") },
+        singleLine = true,
+        isError = invalid,
+        supportingText = supporting,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        modifier = Modifier.fillMaxWidth(),
+    )
+    FilledTonalButton(
+        onClick = {
+            val port = parsed ?: return@FilledTonalButton
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) { link.setAdbReversePort(port) }
+                    onMessage(
+                        "Phone-to-PC ADB will use 127.0.0.1:$port. Run the PC command above with the same port.",
+                    )
+                } catch (error: Exception) {
+                    onError(error.message ?: error.javaClass.simpleName)
+                }
+            }
+        },
+        enabled = canSave,
+    ) {
+        Text("Save")
     }
 }
 
