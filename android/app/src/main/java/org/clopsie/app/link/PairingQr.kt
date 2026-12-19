@@ -151,10 +151,15 @@ object PairingQr {
         val fingerprint = validateFingerprint(raw["fingerprint"])
         val secret = validateSecret(raw["secret"])
         val transportRaw = raw["transport"]
-        val transport = when {
-            transportRaw == null -> null
-            transportRaw == "lan" || transportRaw == "adb" -> transportRaw
-            else -> throw PairingQrException("pairing QR transport must be lan or adb")
+        val transport: String? = if (transportRaw == null) {
+            null
+        } else {
+            val value = transportRaw as? String
+            if (value == "lan" || value == "adb") {
+                value
+            } else {
+                throw PairingQrException("pairing QR transport must be lan or adb")
+            }
         }
         val id = (raw["id"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
         val name = (raw["name"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
