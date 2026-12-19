@@ -1,4 +1,4 @@
-import { rm, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { BridgeNode } from "../src/protocol.js";
@@ -12,7 +12,7 @@ import {
   type McpToolResult,
 } from "../src/mcp-server.js";
 import { MockBridge, MOCK_SNAPSHOT_NODES } from "../src/mock-bridge.js";
-import { delay, makeTempDir, setupBridge, waitFor, type BridgeFixture, type SetupBridgeOptions } from "./helpers.js";
+import { delay, makeTempDir, removeDir, setupBridge, waitFor, type BridgeFixture, type SetupBridgeOptions } from "./helpers.js";
 
 const fixtures: BridgeFixture[] = [];
 const extraDirs: string[] = [];
@@ -28,7 +28,7 @@ afterEach(async () => {
     await fixture.cleanup();
   }
   for (const dir of extraDirs.splice(0)) {
-    await rm(dir, { recursive: true, force: true });
+    await removeDir(dir);
   }
 });
 

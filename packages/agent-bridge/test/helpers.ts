@@ -57,7 +57,18 @@ export async function makeTempDir(): Promise<string> {
 }
 
 export async function removeDir(directory: string): Promise<void> {
-  await rm(directory, { recursive: true, force: true });
+  const retryable = new Set(["ENOTEMPTY", "EBUSY", "EPERM", "EACCES"]);
+  const deadline = Date.now() + 2_000;
+  for (;;) {
+    try {
+      await rm(directory, { recursive: true, force: true, maxRetries: 2 });
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!code || !retryable.has(code) || Date.now() >= deadline) throw error;
+      await delay(25);
+    }
+  }
 }
 
 export interface BridgeFixture {
