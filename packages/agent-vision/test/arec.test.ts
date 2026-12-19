@@ -117,6 +117,7 @@ describe("AREC parsing and ingest", () => {
     expect(data.metadata.captureHeight).toBe(1080);
     expect(data.metadata.captureGaps).toHaveLength(3);
     expect(data.metadata.captureGaps[0]).toContain("no audio track");
+    expect(data.metadata.evictedFrames).toBeUndefined();
 
     expect(data.frames).toHaveLength(2);
     expect(data.frames.map((frame) => frame.id)).toEqual(["arec_frame_0001", "arec_frame_0002"]);

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { buildAdapterContext } from "../src/adapters.js";
 import { pcm16FromBase64, pcm16ToBytesLE, pcm16ToBase64 } from "../src/audio.js";
 import { VisionError } from "../src/errors.js";
+import { MAX_ADAPTER_FRAMES, MAX_FRAMES, MAX_TOTAL_FRAME_BYTES } from "../src/limits.js";
 import { LiveIngest } from "../src/live-ingest.js";
 import { LiveVisionSession } from "../src/pipeline.js";
 import { FakeAsrProvider, FakeOcrProvider } from "../src/providers.js";
@@ -102,7 +104,14 @@ describe("live ingest from Agent Bridge messages", () => {
     expect(ingest.counts()).toMatchObject({ frames: 1, audioChunks: 2, a11y: 3, transcript: 1 });
 
     ingest.reset();
-    expect(ingest.counts()).toEqual({ frames: 0, audioChunks: 0, audioMs: 0, a11y: 0, transcript: 0 });
+    expect(ingest.counts()).toEqual({
+      frames: 0,
+      evictedFrames: 0,
+      audioChunks: 0,
+      audioMs: 0,
+      a11y: 0,
+      transcript: 0,
+    });
   });
 
   it("validates bridge messages, snapshots, screenshots, and audio", () => {
@@ -199,5 +208,132 @@ describe("live ingest from Agent Bridge messages", () => {
     expect(result.graph.nodes.some((event) => event.kind === "mixed" || event.kind === "speech")).toBe(true);
     expect(result.pack.thumbnails).toHaveLength(2);
     expect(result.pack.detailBudget.reservedUnits).toBe(2000);
+  });
+});
+
+function solidRgba(width: number, height: number, value: number): Uint8Array {
+  const rgba = new Uint8Array(width * height * 4);
+  for (let i = 0; i < rgba.length; i += 4) {
+    rgba[i] = value;
+    rgba[i + 1] = value;
+    rgba[i + 2] = value;
+    rgba[i + 3] = 255;
+  }
+  return rgba;
+}
+
+describe("live frame retention", () => {
+  it("never throws under sustained overflow in rolling mode and counts evictions", () => {
+    const ingest = new LiveIngest({ maxFrames: 3 });
+    const rgba = solidRgba(8, 8, 7);
+    for (let i = 0; i < 120; i += 1) {
+      expect(() => ingest.pushDecodedFrame({ tMs: i, width: 8, height: 8, rgba })).not.toThrow();
+    }
+    expect(ingest.counts()).toMatchObject({ frames: 3, evictedFrames: 117 });
+    const data = ingest.toIngestData();
+    expect(data.frames.map((frame) => frame.id)).toEqual(["live_0118", "live_0119", "live_0120"]);
+    expect(data.metadata.evictedFrames).toBe(117);
+
+    ingest.reset();
+    expect(ingest.counts()).toEqual({
+      frames: 0,
+      evictedFrames: 0,
+      audioChunks: 0,
+      audioMs: 0,
+      a11y: 0,
+      transcript: 0,
+    });
+  });
+
+  it("counts evictions for bridge screenshots in rolling mode", () => {
+    const ingest = new LiveIngest({ maxFrames: 2 });
+    ingest.pushBridgeMessage(screenshot(1, 0, jpegBase64([0, 0, 0])));
+    ingest.pushBridgeMessage(screenshot(2, 1, jpegBase64([255, 255, 255])));
+    const third = ingest.pushBridgeMessage(screenshot(3, 2, jpegBase64([128, 128, 128])));
+    expect(third).toMatchObject({ kind: "screenshot", frameId: "live_0003" });
+    expect(ingest.counts()).toMatchObject({ frames: 2, evictedFrames: 1 });
+    expect(ingest.toIngestData().frames.map((frame) => frame.id)).toEqual(["live_0002", "live_0003"]);
+  });
+
+  it("keeps the hard cap in strict mode for both push paths", () => {
+    const ingest = new LiveIngest({ maxFrames: 2, frameRetention: "strict" });
+    const rgba = solidRgba(4, 4, 9);
+    ingest.pushDecodedFrame({ tMs: 1, width: 4, height: 4, rgba });
+    ingest.pushDecodedFrame({ tMs: 2, width: 4, height: 4, rgba });
+    expect(() => ingest.pushDecodedFrame({ tMs: 3, width: 4, height: 4, rgba })).toThrowError(/exceeds 2 frames/);
+    expect(ingest.counts()).toMatchObject({ frames: 2, evictedFrames: 0 });
+
+    const bridge = new LiveIngest({ maxFrames: 1, frameRetention: "strict" });
+    bridge.pushBridgeMessage(screenshot(1, 0, jpegBase64([0, 0, 0])));
+    expect(() => bridge.pushBridgeMessage(screenshot(2, 1, jpegBase64([255, 255, 255])))).toThrowError(
+      /exceeds 1 frames/,
+    );
+    expect(bridge.counts()).toMatchObject({ frames: 1, evictedFrames: 0 });
+  });
+
+  it("rejects an unknown retention mode", () => {
+    expect(() => new LiveIngest({ frameRetention: "bogus" as never })).toThrowError(/frameRetention/);
+  });
+
+  it("leaves no episode or event reference pointing at an evicted frame", async () => {
+    const session = new LiveVisionSession({
+      ingest: { maxFrames: 4, originTimestampMs: 0 },
+      pipeline: {
+        gate: { minKeyframeIntervalMs: 0, periodicAnchorMs: 0 },
+        packer: { minThumbnails: 1, maxThumbnails: 3 },
+      },
+    });
+    session.pushBridgeMessage(snapshot(1, 0, [NODE_SETTINGS]));
+    for (let i = 0; i < 8; i += 1) {
+      session.pushDecodedFrame({
+        tMs: 100 + i * 100,
+        width: 8,
+        height: 8,
+        rgba: solidRgba(8, 8, 20 + i * 20),
+        packageName: "com.demo",
+      });
+    }
+    session.pushBridgeMessage({
+      type: "event",
+      seq: 9,
+      timestamp: 900,
+      event: "window",
+      package: "com.demo",
+      detail: { text: "Opened settings" },
+    });
+
+    const result = await session.flush();
+    expect(result.ingest.evictedFrames).toBe(4);
+    expect(result.metadata.evictedFrames).toBe(4);
+    expect(result.frames.map((frame) => frame.id)).toEqual(["live_0005", "live_0006", "live_0007", "live_0008"]);
+
+    const frameIds = new Set(result.frames.map((frame) => frame.id));
+    for (const keyframe of result.keyframes) expect(frameIds.has(keyframe.frameId)).toBe(true);
+    for (const keyframe of result.enriched) expect(frameIds.has(keyframe.frameId)).toBe(true);
+    const keyframeIds = new Set(result.keyframes.map((keyframe) => keyframe.id));
+    for (const event of result.events) {
+      for (const id of event.keyframeIds) expect(keyframeIds.has(id)).toBe(true);
+    }
+    for (const node of result.graph.nodes) {
+      for (const id of node.keyframeIds) expect(keyframeIds.has(id)).toBe(true);
+    }
+    const nodeIds = new Set(result.graph.nodes.map((node) => node.id));
+    for (const edge of result.graph.edges) {
+      expect(nodeIds.has(edge.from)).toBe(true);
+      expect(nodeIds.has(edge.to)).toBe(true);
+    }
+    for (const entry of result.pack.timeline) {
+      for (const id of entry.keyframeIds) expect(keyframeIds.has(id)).toBe(true);
+      for (const id of entry.thumbnailKeyframeIds) expect(keyframeIds.has(id)).toBe(true);
+    }
+    for (const thumbnail of result.pack.thumbnails) expect(keyframeIds.has(thumbnail.keyframeId)).toBe(true);
+    expect(result.pack.notes.some((note) => note.includes("4 early frames evicted"))).toBe(true);
+    expect(buildAdapterContext(result).keyframes).toHaveLength(result.enriched.length);
+  });
+
+  it("leaves the shared AREC and adapter limits unchanged", () => {
+    expect(MAX_FRAMES).toBe(500);
+    expect(MAX_TOTAL_FRAME_BYTES).toBe(48 * 1024 * 1024);
+    expect(MAX_ADAPTER_FRAMES).toBe(60);
   });
 });
