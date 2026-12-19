@@ -78,12 +78,10 @@ jobs:
           accept-android-sdk-licenses: true
 
       - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
-        with:
-          gradle-version: "9.8.2"
 
       - name: Run Android checks and assemble debug and benchmark APKs
         working-directory: android
-        run: gradle --no-daemon --stacktrace :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleBenchmarkRelease :benchmark:assembleBenchmarkRelease
+        run: ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleBenchmarkRelease :benchmark:assembleBenchmarkRelease
 
       - name: Collect APK and checksum
         shell: bash
