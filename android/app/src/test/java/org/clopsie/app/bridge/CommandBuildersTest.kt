@@ -103,7 +103,7 @@ class CommandBuildersTest {
     fun tarBuildersValidateRootsAndTempPaths() {
         assertEquals(
             listOf(
-                "/system/bin/tar", "--selinux", "--numeric-owner", "-czf", "-",
+                "/system/bin/tar", "--selinux", "--numeric-owner", "--no-recursion", "-czf", "-",
                 "-C", "/data/user/0", "--null", "-T", "/data/local/tmp/clopsie-test/list",
             ),
             CommandBuilders.tarCreateGzip("/data/user/0", "/data/local/tmp/clopsie-test/list"),

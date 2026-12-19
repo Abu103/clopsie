@@ -139,6 +139,7 @@ class BrokerServerTest {
                 "wm" -> ok("Physical size: 1080x2400\n")
                 "pidof" -> ExecResult(1, ByteArray(0), "", false, false, false)
                 "am" -> ok("")
+                "input" -> ok("")
                 "settings" -> settings(argv)
                 "ime" -> ok("com.example.ime\ncom.example.otherime\n")
                 "dpm" -> ok("admin=com.example.admin/.Admin\n")
