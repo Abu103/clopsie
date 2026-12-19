@@ -18,7 +18,11 @@ export type BridgeErrorCode =
   | "no_snapshot"
   | "remote_error"
   | "state_error"
-  | "internal_error";
+  | "internal_error"
+  | "eye_not_started"
+  | "no_frames"
+  | "video_unavailable"
+  | "model_unavailable";
 
 export interface BridgeErrorOptions {
   /** Specific next step shown to the agent or user. */
@@ -50,6 +54,12 @@ const DEFAULT_HINTS: Record<BridgeErrorCode, string> = {
   remote_error: "The phone reported a recoverable error. Check the phone screen and retry.",
   state_error: "Check the Link state directory permissions and contents, or run `clopsie link status`.",
   internal_error: "Check the bridge server stderr log, then retry.",
+  eye_not_started: "Call bridge_connect, then eye_start to start the Eye daemon for the connected phone.",
+  no_frames: "Call eye_start so screenshots stream, wait for frames, or use eye_clip for a longer window up to 60 seconds.",
+  video_unavailable:
+    "Install FFmpeg 6+ and ensure `ffmpeg` is on PATH (or set CLOPSIE_FFMPEG / configure an Eye video encoder), then retry eye_video.",
+  model_unavailable:
+    "Check the configured local Eye ask provider or model endpoint, then retry eye_ask (the built-in local extractive provider needs no model).",
 };
 
 export class BridgeError extends Error {
