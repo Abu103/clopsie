@@ -29,6 +29,9 @@ import org.clopsie.app.AppGraph
 import org.clopsie.app.MainActivity
 import org.clopsie.app.R
 import org.clopsie.app.core.Formats
+import org.clopsie.app.interactions.InteractionCaptureResult
+import org.clopsie.app.interactions.InteractionCaptureSession
+import org.clopsie.app.interactions.InteractionEvent
 import java.io.File
 import java.util.UUID
 import kotlin.concurrent.thread
@@ -59,6 +62,10 @@ class ScreenRecordingService : Service() {
     private var videoHeight: Int = 0
     private var displayListener: DisplayManager.DisplayListener? = null
     private var lastRotation: Int = Surface.ROTATION_0
+    private var captureSession: InteractionCaptureSession? = null
+    private var interactions: List<InteractionEvent> = emptyList()
+    private var interactionGaps: List<String> = emptyList()
+    private val captureLock = Any()
     private val captureEvents = ArrayList<CaptureEvent>()
     private val warnings = ArrayList<String>()
 
@@ -107,6 +114,7 @@ class ScreenRecordingService : Service() {
         if (!finishing && recordingId != null) {
             stopRecording("service_destroyed")
         } else {
+            stopInteractionCapture()
             unregisterDisplayListener()
         }
         super.onDestroy()
@@ -215,6 +223,7 @@ class ScreenRecordingService : Service() {
             )
             newRecorder.start()
             registerDisplayListener()
+            startInteractionCapture(config)
 
             graph.recordingState.update(
                 RecordingUiState.Recording(
@@ -240,6 +249,7 @@ class ScreenRecordingService : Service() {
     private fun stopRecording(reason: String) {
         if (finishing) return
         finishing = true
+        val interactionResult = stopInteractionCapture()
 
         val currentRecorder = recorder
         val currentOutput = output
@@ -324,6 +334,8 @@ class ScreenRecordingService : Service() {
         graph.recordingState.update(RecordingUiState.Stopping(activeId, started))
         val eventsSnapshot = captureEvents.toList()
         val warningsSnapshot = warnings.toList()
+        val interactionsSnapshot = interactionResult.events
+        val interactionGapsSnapshot = interactionResult.gaps
         val durationMs = (stoppedAt - started).coerceAtLeast(0L)
 
         thread(name = "clopsie-recording-finalize", isDaemon = true) {
@@ -340,8 +352,56 @@ class ScreenRecordingService : Service() {
                 videoWidth = vw,
                 videoHeight = vh,
                 events = eventsSnapshot,
+                interactions = interactionsSnapshot,
+                interactionGaps = interactionGapsSnapshot,
                 warnings = warningsSnapshot,
             )
+        }
+    }
+
+    private fun startInteractionCapture(config: RecordingConfig) {
+        synchronized(captureLock) {
+            if (captureSession != null) return
+            try {
+                val settings = graph.settings.settings.value
+                captureSession = graph.interactions.start(
+                    startWallMs = startedAtMs,
+                    recordingBackend = config.backend,
+                    interactionCaptureSetting = settings.interactionCapture,
+                    textCaptureSetting = settings.interactionTextCapture,
+                )
+            } catch (error: Exception) {
+                captureSession = null
+                interactions = emptyList()
+                interactionGaps = listOf(
+                    "Interaction capture could not start: " +
+                        (error.message ?: error.javaClass.simpleName),
+                )
+            }
+        }
+    }
+
+    private fun stopInteractionCapture(): InteractionCaptureResult {
+        synchronized(captureLock) {
+            val session = captureSession
+            captureSession = null
+            if (session == null) {
+                return InteractionCaptureResult(interactions, interactionGaps)
+            }
+            val result = try {
+                graph.interactions.stop(session)
+            } catch (error: Exception) {
+                InteractionCaptureResult(
+                    emptyList(),
+                    listOf(
+                        "Interaction capture could not stop cleanly: " +
+                            (error.message ?: error.javaClass.simpleName),
+                    ),
+                )
+            }
+            interactions = result.events
+            interactionGaps = result.gaps
+            return result
         }
     }
 
@@ -358,6 +418,8 @@ class ScreenRecordingService : Service() {
         videoWidth: Int,
         videoHeight: Int,
         events: List<CaptureEvent>,
+        interactions: List<InteractionEvent>,
+        interactionGaps: List<String>,
         warnings: List<String>,
     ) {
         try {
@@ -376,6 +438,8 @@ class ScreenRecordingService : Service() {
                 videoWidth = videoWidth,
                 videoHeight = videoHeight,
                 events = events,
+                interactions = interactions,
+                interactionGaps = interactionGaps,
                 warnings = baseWarnings,
             )
             val result = RecordingFinalization.finalize(recordingOutput, baseWarnings) {
@@ -442,6 +506,13 @@ class ScreenRecordingService : Service() {
 
     private fun cleanupAfterFailure() {
         finishing = true
+        try {
+            stopInteractionCapture()
+        } catch (_: Exception) {
+            // ignore
+        }
+        interactions = emptyList()
+        interactionGaps = emptyList()
         unregisterDisplayListener()
         try {
             virtualDisplay?.release()

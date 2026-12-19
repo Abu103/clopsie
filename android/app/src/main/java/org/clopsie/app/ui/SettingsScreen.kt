@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -18,6 +19,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -30,9 +32,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 import org.clopsie.app.AppGraph
+import org.clopsie.app.interactions.InteractionAccessibilityService
 import org.clopsie.app.privilege.BackendResolver
 import org.clopsie.app.privilege.RecordingBackendPreference
 import org.clopsie.app.privilege.RootStatusKind
@@ -50,6 +56,19 @@ fun SettingsScreen(graph: AppGraph) {
     val dynamicColorSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
     var backendMessage by rememberSaveable { mutableStateOf<String?>(null) }
     var checkingRoot by remember { mutableStateOf(false) }
+    var accessibilityEnabled by remember {
+        mutableStateOf(InteractionAccessibilityService.isEnabled(context))
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                accessibilityEnabled = InteractionAccessibilityService.isEnabled(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     val effectiveBackend = BackendResolver.resolve(
         settings.recordingBackend,
         shizukuStatus,
@@ -192,6 +211,110 @@ fun SettingsScreen(graph: AppGraph) {
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
+            }
+        }
+
+        item {
+            SectionCard(
+                title = "Interaction capture",
+                subtitle = "Optional interaction events in interactions.json while a recording is running. " +
+                    "Off by default; nothing is captured outside a recording.",
+            ) {
+                SettingSwitchRow(
+                    title = "Interaction capture",
+                    subtitle = "Uses an optional Android accessibility service to record taps, long presses, " +
+                        "scrolls, focus changes, and window switches. Never reads clipboard contents or passwords.",
+                    checked = settings.interactionCapture,
+                    onCheckedChange = { checked ->
+                        backendMessage = null
+                        graph.settings.setInteractionCapture(checked)
+                        if (checked && !accessibilityEnabled) {
+                            if (!openAccessibilitySettings(context)) {
+                                backendMessage = "No Accessibility settings screen could be opened. Enable " +
+                                    "\"Clopsie interaction capture\" in Android Settings > Accessibility."
+                            }
+                        }
+                    },
+                )
+                val status = when {
+                    settings.interactionCapture && accessibilityEnabled ->
+                        "ENABLED" to PillTone.PRIMARY
+                    settings.interactionCapture ->
+                        "NEEDS SYSTEM ACCESS" to PillTone.TERTIARY
+                    accessibilityEnabled ->
+                        "SERVICE ON · PAUSED" to PillTone.NEUTRAL
+                    else -> "OFF" to PillTone.NEUTRAL
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "Accessibility service",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    StatusPill(label = status.first, tone = status.second)
+                }
+                Text(
+                    text = when {
+                        settings.interactionCapture && accessibilityEnabled ->
+                            "Enabled in Clopsie and Android Accessibility. Capture starts with a recording and stops with it."
+                        settings.interactionCapture ->
+                            "The preference is on, but Android has not enabled Clopsie interaction capture. " +
+                                "Open Accessibility settings and turn on \"Clopsie interaction capture\"."
+                        accessibilityEnabled ->
+                            "The service is enabled in Android settings, but the Clopsie preference is off, so nothing is recorded."
+                        else ->
+                            "Off. MediaProjection without accessibility or a privileged backend writes 0 events with an honest gap note."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (settings.interactionCapture && !accessibilityEnabled) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+                SettingSwitchRow(
+                    title = "Capture text changes (redacted)",
+                    subtitle = "Opt-in. Records that text changed with the label \"[redacted]\", never the typed " +
+                        "characters. Password fields are always skipped.",
+                    checked = settings.interactionTextCapture,
+                    onCheckedChange = { graph.settings.setInteractionTextCapture(it) },
+                    enabled = settings.interactionCapture,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            backendMessage = null
+                            if (!openAccessibilitySettings(context)) {
+                                backendMessage = "No Accessibility settings screen could be opened."
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Open Accessibility settings")
+                    }
+                    TextButton(
+                        onClick = {
+                            accessibilityEnabled = InteractionAccessibilityService.isEnabled(context)
+                        },
+                    ) {
+                        Text("Refresh")
+                    }
+                }
+                Text(
+                    text = "When recording with Shizuku or root ready, Clopsie also reads touchscreen getevent " +
+                        "events for raw taps, long presses, swipes, and scrolls, and merges matching accessibility " +
+                        "events into one merged event.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
 
@@ -375,6 +498,9 @@ fun SettingsScreen(graph: AppGraph) {
                         "/sdcard/Movies/Clopsie and copies into app storage. Part 1 is published to Movies/Clopsie.\n" +
                         "• Link: a recording bundle sends recording.mp4 (part 1), any later recording-part-N.mp4 " +
                         "segments, and the AREC sidecars.\n" +
+                        "• Raw input: when Shizuku or root is ready during a recording, Clopsie runs getevent -lt " +
+                        "only for selected touchscreen devices and maps taps, long presses, swipes, and scrolls to " +
+                        "screen coordinates. Accessibility and raw events for the same gesture are merged.\n" +
                         "• Stop: pkill -INT screenrecord, falling back to killall -INT screenrecord.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -397,6 +523,9 @@ fun SettingsScreen(graph: AppGraph) {
                         "Video MP4 is never uploaded.\n" +
                         "• Link: network and mDNS run only while the Link server is on, and only pinned, paired devices " +
                         "can send text or files.\n" +
+                        "• Interaction capture: local only and active only during recording; the optional accessibility " +
+                        "service never reads clipboard contents or passwords, text changes are opt-in and stored as " +
+                        "[redacted], and privileged raw input reads only selected touchscreen devices.\n" +
                         "• API keys: Android Keystore AES-GCM; memory-only fallback when Keystore is unavailable.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -438,6 +567,16 @@ private fun shizukuStatusHelp(status: ShizukuStatus): String = when (status) {
             "If no prompt appears, enable Clopsie in the manager app's permitted apps."
     ShizukuStatus.READY ->
         "The binder is running and Clopsie has permission. Shizuku screenrecord is ready (no microphone track)."
+}
+
+private fun openAccessibilitySettings(context: Context): Boolean = try {
+    val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    context.startActivity(intent)
+    true
+} catch (_: Exception) {
+    false
 }
 
 private fun openExternalUrl(context: Context, url: String): Boolean = try {

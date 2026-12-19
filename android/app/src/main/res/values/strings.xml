@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Clopsie</string>
+    <string name="interaction_capture_service_label">Clopsie interaction capture</string>
+    <string name="interaction_capture_service_description">Records taps, scrolls, focus, window changes, and opt-in redacted text changes only while Clopsie is recording. Never reads the clipboard, passwords, or screen content.</string>
 </resources>
