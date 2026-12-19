@@ -126,7 +126,9 @@ class NodeSnapshotTest {
     @Test
     fun sanitizeCollapsesWhitespaceAndControlCharacters() {
         assertEquals("hello world", SnapshotBuilder.sanitize("  hello\n\tworld\u0000  ", 100))
-        assertEquals("abc", SnapshotBuilder.sanitize("a b c", 3))
+        assertEquals("abc", SnapshotBuilder.sanitize("abcdef", 3))
+        // The cap counts collapsed content, spaces included.
+        assertEquals("a b", SnapshotBuilder.sanitize("a b c", 3))
         assertNull(SnapshotBuilder.sanitize("   \n ", 100))
         assertNull(SnapshotBuilder.sanitize(null, 100))
     }

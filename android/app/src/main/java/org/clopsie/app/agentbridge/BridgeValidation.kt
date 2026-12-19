@@ -37,8 +37,14 @@ object BridgeValidation {
             "capture" -> validateCapture(message)
             "action" -> validateAction(message, capabilities)
             "action.result" -> validateActionResult(message, capabilities)
-            "ping" -> PingMessage(message.nonceField())
-            "pong" -> PongMessage(message.nonceField())
+            "ping" -> {
+                message.rejectUnknownKeys(setOf("type", "nonce"), "ping")
+                PingMessage(message.nonceField())
+            }
+            "pong" -> {
+                message.rejectUnknownKeys(setOf("type", "nonce"), "pong")
+                PongMessage(message.nonceField())
+            }
             "error" -> validateError(message)
             else -> fail("unknown message type \"$type\"")
         }
