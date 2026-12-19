@@ -26,6 +26,7 @@ import org.clopsie.app.interactions.InteractionCaptureSession
 import org.clopsie.app.interactions.InteractionEvent
 import org.clopsie.app.privilege.EffectiveBackend
 import org.clopsie.app.privilege.PrivilegeManager
+import org.clopsie.app.privilege.RemoteSegmentLedger
 import org.clopsie.app.privilege.ScreenrecordCommands
 import org.clopsie.app.privilege.SegmentDecisions
 import org.clopsie.app.privilege.ShellQuoting
@@ -90,6 +91,9 @@ class PrivilegedRecordingService : Service() {
     private var interactions: List<InteractionEvent> = emptyList()
     private var interactionGaps: List<String> = emptyList()
     private val captureLock = Any()
+
+    /** Remote Shizuku segments stay on the device until each local copy is verified. */
+    private val remoteSegments = RemoteSegmentLedger()
 
     override fun onCreate() {
         super.onCreate()
@@ -226,6 +230,7 @@ class PrivilegedRecordingService : Service() {
             val suffix = UUID.randomUUID().toString().take(4)
             val id = "clopsie-${Formats.compactTimestamp(now)}-$suffix"
             recordingId = id
+            remoteSegments.reset()
             captureEvents.clear()
             warnings.clear()
             warnings.add("Privileged ${activeBackend.label} screenrecord capture has no microphone track.")
@@ -367,6 +372,7 @@ class PrivilegedRecordingService : Service() {
                     break
                 }
                 segments.add(localFile)
+                if (remoteDir != null) remoteSegments.onSegmentProduced()
                 if (exitCode != 0 && !stopRequested) {
                     warnings.add(
                         "screenrecord segment $index exited with code $exitCode" +
@@ -427,27 +433,44 @@ class PrivilegedRecordingService : Service() {
                 val copied = ArrayList<File>()
                 segments.forEachIndexed { position, localFile ->
                     val remotePath = "$remoteDir/${SegmentDecisions.segmentFileName(position + 1)}"
-                    val copy = privilege.runShell(
-                        activeBackend,
-                        ScreenrecordCommands.buildCopyShell(remotePath, localFile.absolutePath),
-                    )
+                    val copy = try {
+                        privilege.runShell(
+                            activeBackend,
+                            ScreenrecordCommands.buildCopyShell(remotePath, localFile.absolutePath),
+                        )
+                    } catch (error: Exception) {
+                        org.clopsie.app.privilege.CommandResult(
+                            exitCode = null,
+                            stderr = error.message ?: error.javaClass.simpleName,
+                        )
+                    }
                     if (copy.isSuccess && localFile.isFile && localFile.length() > 0L) {
                         copied.add(localFile)
+                        remoteSegments.onCopyVerified()
                     } else {
                         warnings.add(
                             "Segment ${position + 1} could not be copied from $remotePath " +
-                                "(exit ${copy.exitCode}).",
+                                "(exit ${copy.exitCode}); the original stays on the device.",
                         )
                     }
                 }
                 segments = copied
-                try {
-                    privilege.runShell(
-                        activeBackend,
-                        ScreenrecordCommands.buildRemoveShell(remoteDir),
+                // Remove the remote originals only when every produced segment
+                // has a verified local copy. A failed copy keeps them.
+                if (remoteSegments.canRemoveRemote()) {
+                    try {
+                        privilege.runShell(
+                            activeBackend,
+                            ScreenrecordCommands.buildRemoveShell(remoteDir),
+                        )
+                    } catch (_: Exception) {
+                        // Remote cleanup is best effort.
+                    }
+                } else {
+                    warnings.add(
+                        "The remote screenrecord segments were kept at $remoteDir because " +
+                            "${remoteSegments.unverifiedSegments()} copy step(s) failed.",
                     )
-                } catch (_: Exception) {
-                    // Remote cleanup is best effort.
                 }
             }
 
@@ -672,10 +695,11 @@ class PrivilegedRecordingService : Service() {
         } catch (_: Exception) {
             // Best effort cleanup.
         }
-        // Best-effort remote cleanup if a Shizuku take failed before finalize.
+        // Best-effort remote cleanup if a Shizuku take failed before finalize,
+        // but never while a produced segment still lacks a verified copy.
         val activeBackend = backend
         val activeId = recordingId
-        if (activeBackend == EffectiveBackend.SHIZUKU && activeId != null) {
+        if (activeBackend == EffectiveBackend.SHIZUKU && activeId != null && remoteSegments.canRemoveRemote()) {
             try {
                 privilege.runShell(
                     activeBackend,

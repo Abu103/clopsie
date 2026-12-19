@@ -28,6 +28,8 @@ class InteractionAccessibilityService : AccessibilityService() {
             return
         }
         val session = runtime.activeSession() ?: return
+        // Gate the source before reading any node metadata, not after.
+        if (!session.accessibilityActive) return
         val signal = try {
             AccessibilityEventAdapter.toSignal(
                 event = event,

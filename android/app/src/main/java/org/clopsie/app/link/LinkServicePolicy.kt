@@ -12,6 +12,9 @@ interface LinkServiceHost {
     fun stopForegroundAndSelf()
 }
 
+/** What a LinkService start command should do. */
+enum class LinkServiceStartDecision { START, STOP }
+
 class LinkServiceLifecycle(
     private val host: LinkServiceHost,
     private val clock: () -> Long = System::currentTimeMillis,
@@ -26,6 +29,20 @@ class LinkServiceLifecycle(
     fun onStart(nowMs: Long = clock()) {
         startedAtMs = nowMs
         timedOut = false
+    }
+
+    /**
+     * Decide from the start command: a sticky restart after the process was
+     * killed delivers a null intent with no user action behind it, so Link
+     * stops instead of silently listening again.
+     */
+    fun onStartCommand(intentPresent: Boolean): LinkServiceStartDecision {
+        if (!intentPresent) {
+            onStopRequested()
+            return LinkServiceStartDecision.STOP
+        }
+        onStart()
+        return LinkServiceStartDecision.START
     }
 
     fun onStopRequested() {

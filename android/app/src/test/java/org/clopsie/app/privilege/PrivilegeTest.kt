@@ -317,6 +317,35 @@ class PrivilegeTest {
     }
 
     @Test
+    fun remoteSegmentsAreKeptUntilEveryCopyIsVerified() {
+        val ledger = RemoteSegmentLedger()
+        // Nothing was produced: removing an empty remote directory is safe.
+        assertTrue(ledger.canRemoveRemote())
+        assertEquals(0, ledger.unverifiedSegments())
+
+        ledger.onSegmentProduced()
+        assertFalse(ledger.canRemoveRemote())
+        assertEquals(1, ledger.unverifiedSegments())
+
+        ledger.onCopyVerified()
+        assertTrue(ledger.canRemoveRemote())
+
+        // Two segments, one failed copy: the remote originals must stay.
+        ledger.onSegmentProduced()
+        ledger.onSegmentProduced()
+        ledger.onCopyVerified()
+        assertFalse(ledger.canRemoveRemote())
+        assertEquals(1, ledger.unverifiedSegments())
+
+        ledger.onCopyVerified()
+        assertTrue(ledger.canRemoveRemote())
+
+        ledger.reset()
+        assertTrue(ledger.canRemoveRemote())
+        assertEquals(0, ledger.unverifiedSegments())
+    }
+
+    @Test
     fun segmentFileNamesAndBundleMemberNames() {
         assertEquals("recording-part-1.mp4", SegmentDecisions.segmentFileName(1))
         assertEquals("recording-part-2.mp4", SegmentDecisions.segmentFileName(2))

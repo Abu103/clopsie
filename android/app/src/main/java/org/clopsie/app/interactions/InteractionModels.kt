@@ -1,5 +1,6 @@
 package org.clopsie.app.interactions
 
+import org.clopsie.app.privilege.EffectiveBackend
 import kotlin.math.roundToInt
 
 /** Event types written to the clopsie.interactions.v1 sidecar. */
@@ -68,6 +69,46 @@ data class ScreenMetrics(
     val height: Int,
     val rotationDegrees: Int = 0,
 )
+
+/**
+ * Decides which interaction sources may run. Every source is gated on the
+ * user's "Interaction capture" setting: when it is off, neither the
+ * accessibility source nor the privileged raw `getevent` source starts, even
+ * when a privileged recording backend is active.
+ */
+object InteractionCapturePolicy {
+    /** Accessibility capture needs both the Clopsie setting and the Android service enabled. */
+    fun accessibilityEnabled(
+        interactionCaptureSetting: Boolean,
+        accessibilityServiceEnabled: Boolean,
+    ): Boolean = interactionCaptureSetting && accessibilityServiceEnabled
+
+    /** Text labels are captured only when interaction capture and text capture are both on. */
+    fun textCaptureEnabled(
+        interactionCaptureSetting: Boolean,
+        textCaptureSetting: Boolean,
+    ): Boolean = interactionCaptureSetting && textCaptureSetting
+
+    /**
+     * The backend raw input capture may use, or null when it must not run.
+     * A privileged recording backend is reused when the setting is on;
+     * otherwise Shizuku and root are only used when they are ready.
+     */
+    fun rawBackend(
+        interactionCaptureSetting: Boolean,
+        recordingBackend: EffectiveBackend,
+        shizukuReady: Boolean,
+        rootReady: Boolean,
+    ): EffectiveBackend? {
+        if (!interactionCaptureSetting) return null
+        if (recordingBackend.isPrivileged) return recordingBackend
+        return when {
+            shizukuReady -> EffectiveBackend.SHIZUKU
+            rootReady -> EffectiveBackend.ROOT
+            else -> null
+        }
+    }
+}
 
 /** Maps raw touchscreen coordinates to current screen pixels across rotations. */
 object CoordinateMapper {

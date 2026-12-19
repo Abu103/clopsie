@@ -192,7 +192,8 @@ object PairingQr {
         val port = when (value) {
             null -> LinkProtocol.DEFAULT_PORT
             is Int -> value
-            is Long -> value.toInt()
+            // Check the range before narrowing: a huge Long would wrap into a valid port.
+            is Long -> if (value in 1..65535) value.toInt() else -1
             is String -> value.toIntOrNull() ?: -1
             else -> -1
         }

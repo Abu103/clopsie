@@ -10,18 +10,37 @@ object LinkInboxLimits {
     const val STALE_PART_AGE_MS = 24L * 60 * 60 * 1000
     /** Incoming offers wait this long for an explicit user accept/reject. */
     const val OFFER_DECISION_TIMEOUT_MS = 120_000L
+    /** At most this many incoming offers wait for a user decision at once. */
+    const val MAX_PENDING_OFFERS = 8
+    /** A completed-transfer ledger entry is kept this long for idempotent retries. */
+    const val DONE_LEDGER_MAX_AGE_MS = 7L * 24 * 60 * 60 * 1000
+    /** Upper bound on retained completed-transfer ledger entries. */
+    const val DONE_LEDGER_MAX_ENTRIES = 1024
 }
 
 class TransferLimitException(message: String) : Exception(message)
 
 /** Result of resolving an offer decision from the UI. */
-class IncomingOfferBroker {
+class IncomingOfferBroker(
+    private val maxPending: Int = LinkInboxLimits.MAX_PENDING_OFFERS,
+) {
     private val pending = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<Boolean>>()
+    private val admission = Any()
 
-    /** Blocks until the user accepts/rejects, or returns false on timeout. */
+    /** Blocks until the user accepts/rejects, or returns false on timeout or when bounded. */
     fun request(transferId: String, timeoutMs: Long = LinkInboxLimits.OFFER_DECISION_TIMEOUT_MS): Boolean {
         val future = java.util.concurrent.CompletableFuture<Boolean>()
-        if (pending.putIfAbsent(transferId, future) != null) return false
+        val admitted = synchronized(admission) {
+            when {
+                pending.containsKey(transferId) -> false
+                pending.size >= maxPending -> false
+                else -> {
+                    pending[transferId] = future
+                    true
+                }
+            }
+        }
+        if (!admitted) return false
         return try {
             future.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
         } catch (_: Exception) {

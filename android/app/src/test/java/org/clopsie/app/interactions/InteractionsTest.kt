@@ -7,6 +7,7 @@ import org.clopsie.app.core.obj
 import org.clopsie.app.core.requireArray
 import org.clopsie.app.core.requireLong
 import org.clopsie.app.core.requireString
+import org.clopsie.app.privilege.EffectiveBackend
 import org.clopsie.app.recording.ArecWriter
 import org.clopsie.app.recording.RecordingProfile
 import org.clopsie.app.recording.RecordingSidecarInput
@@ -159,6 +160,40 @@ class InteractionsTest {
 
         assertNull(GeteventParser.parseLine("add device 1: /dev/input/event2"))
         assertNull(GeteventParser.parseLine(""))
+    }
+
+    @Test
+    fun rawInputCaptureIsGatedByTheInteractionCaptureSetting() {
+        // Off always wins, even for a privileged recording backend with root ready.
+        assertNull(InteractionCapturePolicy.rawBackend(false, EffectiveBackend.SHIZUKU, true, true))
+        assertNull(InteractionCapturePolicy.rawBackend(false, EffectiveBackend.MEDIA_PROJECTION, true, true))
+        // On: a privileged recording backend is reused.
+        assertEquals(
+            EffectiveBackend.ROOT,
+            InteractionCapturePolicy.rawBackend(true, EffectiveBackend.ROOT, false, false),
+        )
+        // On: MediaProjection recording may still read raw input through Shizuku or root.
+        assertEquals(
+            EffectiveBackend.SHIZUKU,
+            InteractionCapturePolicy.rawBackend(true, EffectiveBackend.MEDIA_PROJECTION, true, true),
+        )
+        assertEquals(
+            EffectiveBackend.ROOT,
+            InteractionCapturePolicy.rawBackend(true, EffectiveBackend.MEDIA_PROJECTION, false, true),
+        )
+        assertNull(InteractionCapturePolicy.rawBackend(true, EffectiveBackend.MEDIA_PROJECTION, false, false))
+    }
+
+    @Test
+    fun accessibilityAndTextSourcesAreGatedByTheInteractionCaptureSetting() {
+        // Off wins even when Android's accessibility service is enabled.
+        assertFalse(InteractionCapturePolicy.accessibilityEnabled(false, true))
+        assertFalse(InteractionCapturePolicy.textCaptureEnabled(false, true))
+        // On still needs the accessibility service / the text capture choice.
+        assertTrue(InteractionCapturePolicy.accessibilityEnabled(true, true))
+        assertFalse(InteractionCapturePolicy.accessibilityEnabled(true, false))
+        assertTrue(InteractionCapturePolicy.textCaptureEnabled(true, true))
+        assertFalse(InteractionCapturePolicy.textCaptureEnabled(true, false))
     }
 
     @Test

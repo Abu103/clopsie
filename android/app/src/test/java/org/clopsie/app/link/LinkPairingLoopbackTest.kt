@@ -32,17 +32,19 @@ class LinkPairingLoopbackTest {
         @Volatile
         var acceptOffer = true
 
-        override fun beginPairingAttempt(passwordKind: String): PairingAttemptDecision {
+        override fun beginPairingAttempt(passwordKind: String, source: String): PairingAttemptDecision {
             if (consumed) return PairingAttemptDecision.Rejected("No active pairing code")
             if (passwordKind != "code") return PairingAttemptDecision.Rejected("No active pairing secret")
             if (attempts >= 5) return PairingAttemptDecision.Rejected("Too many pairing attempts")
             attempts += 1
-            return PairingAttemptDecision.Ready(code)
+            return PairingAttemptDecision.Ready(code, attemptId = attempts.toLong())
         }
 
-        override fun failPairingAttempt() = Unit
+        override fun failPairingAttempt(attemptId: Long, source: String) = Unit
 
-        override fun consumePairingInvite(): Boolean {
+        override fun abortPairingAttempt(attemptId: Long) = Unit
+
+        override fun consumePairingInvite(attemptId: Long): Boolean {
             if (consumed) return false
             consumed = true
             return true
