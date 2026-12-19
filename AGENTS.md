@@ -26,6 +26,14 @@ These rules apply to every session and child session working in this repository.
 - The official `android/skills` guidance selected for this project is vendored under `.opencode/skills/` (`adaptive`, `agp-9-upgrade`, `android-cli`, `edge-to-edge`, `navigation-3`, `r8-analyzer`, `styles`, `testing-setup`). Read the relevant `SKILL.md` before Android changes.
 - The `android-skills` MCP server is also registered in the user's OpenCode config. If it is not yet visible in a session, use the vendored skills until OpenCode is restarted.
 
+## Session start protocol
+
+Orient from the current repository before editing, never from an earlier conversation:
+1. Read `AGENTS.md` and the issue you own.
+2. `git fetch origin`, rebase or check out from `origin/main`, then read `git log --oneline -20`, `git status`, and `git diff --stat origin/main...HEAD`.
+3. Scan the paths you own for `TODO`, `FIXME`, and `XXX`, and read the project knowledge todos and open issues that bear on the task.
+4. In your first message, state what is already done, what is pending, and your plan. Do not redo merged work and do not assume a file is unchanged.
+
 ## Skills and quality gates
 
 Every session, at every stage, loads and applies these skills:
