@@ -89,8 +89,8 @@ object CoordinateMapper {
         val maxX = (metrics.width - 1).coerceAtLeast(0)
         val maxY = (metrics.height - 1).coerceAtLeast(0)
         return ScreenPoint(
-            x = (ux * maxX).roundToInt().coerceIn(0, maxX),
-            y = (uy * maxY).roundToInt().coerceIn(0, maxY),
+            x = (ux * metrics.width.coerceAtLeast(0)).roundToInt().coerceIn(0, maxX),
+            y = (uy * metrics.height.coerceAtLeast(0)).roundToInt().coerceIn(0, maxY),
         )
     }
 

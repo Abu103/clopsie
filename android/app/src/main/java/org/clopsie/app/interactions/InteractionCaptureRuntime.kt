@@ -184,10 +184,14 @@ class InteractionCaptureSession internal constructor(
                         "buffer limit (${InteractionRecorder.DEFAULT_MAX_EVENTS}) was reached.",
                 )
             }
-            if (snapshot.events.isEmpty() && gaps.isEmpty()) {
+            if (snapshot.events.isEmpty()) {
                 gaps.add(
-                    "Interaction capture sources were active, but no taps, scrolls, or window changes " +
-                        "were observed during this recording.",
+                    if (gaps.isEmpty()) {
+                        "Interaction capture sources were active, but no taps, scrolls, or window changes " +
+                            "were observed during this recording."
+                    } else {
+                        "No taps, scrolls, or window changes were captured during this recording."
+                    },
                 )
             }
             val result = InteractionCaptureResult(snapshot.events, gaps)
