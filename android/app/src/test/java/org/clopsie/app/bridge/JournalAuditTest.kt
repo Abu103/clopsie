@@ -28,7 +28,7 @@ class JournalAuditTest {
             before = org.clopsie.app.core.buildJson { put("enabled", 1) },
             after = org.clopsie.app.core.buildJson { put("enabled", 3) },
         )
-        assertTrue(store.upsert(entry))
+        assertTrue(store.upsert(entry).any { it.id == entry.id })
         assertEquals(1, store.load().size)
         assertEquals(JournalState.PENDING, store.find("j-1")?.state)
         assertEquals(1, store.markPendingUnknown())

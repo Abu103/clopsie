@@ -1,6 +1,7 @@
 package org.clopsie.app.bridge
 
 import java.util.Random
+import org.clopsie.app.bridge.redact.Redactor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue

@@ -384,7 +384,15 @@ class BackupStore(context: Context) {
                     digest.update(buffer, 0, read)
                 }
             }
-            return digest.digest().joinToString("") { "%02x".format(it) }
+            return digest.digest().let { bytes ->
+                val out = StringBuilder(bytes.size * 2)
+                for (b in bytes) {
+                    val v = b.toInt() and 0xFF
+                    out.append("0123456789abcdef"[v ushr 4])
+                    out.append("0123456789abcdef"[v and 0x0F])
+                }
+                out.toString()
+            }
         }
     }
 }

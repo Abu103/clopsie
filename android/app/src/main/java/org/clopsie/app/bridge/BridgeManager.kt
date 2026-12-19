@@ -716,7 +716,7 @@ class BridgeManager(
             val appId = extraObj?.optLong("appId")?.toInt() ?: 0
             val estimated = extraObj?.optLong("estimatedBytes") ?: 0L
             val rootContext = extraObj?.optString("rootContext") ?: ""
-            val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+            val actualSha = sha256Hex(digest.digest())
             if (offset != expectedSize || (expectedSha.isNotEmpty() && actualSha != expectedSha)) {
                 throw BridgeException(
                     "BACKUP_VERIFY_FAILED",
