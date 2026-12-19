@@ -7,6 +7,9 @@ import {
   exchangeHello,
   FrameStream,
   LINK_DEFAULT_PORT,
+  LINK_INTERACTIVE_PAIRING_TIMEOUT_MS,
+  LINK_PAIRING_TIMEOUT_MS,
+  resolvePairingTimeouts,
   type DiscoveredPeer,
   type LinkDevice,
   type LinkNode,
@@ -359,5 +362,163 @@ describe("LinkNode SPAKE2 pairing and QR", () => {
     await delay(40);
     expect(rogueTexts).toEqual([]);
     await rogueListen.close();
+  });
+
+  it("pins interactive pairing budgets: 120 s post-confirm, 15 s network, explicit wins", () => {
+    expect(LINK_PAIRING_TIMEOUT_MS).toBe(15_000);
+    expect(LINK_INTERACTIVE_PAIRING_TIMEOUT_MS).toBe(120_000);
+    // Interactive, no explicit timeout: only the post-confirm wait stretches.
+    expect(resolvePairingTimeouts({ interactive: true })).toEqual({
+      networkMs: 15_000,
+      postConfirmMs: 120_000,
+    });
+    // Explicit timeout always wins, on both roles and both arms.
+    expect(resolvePairingTimeouts({ explicitTimeoutMs: 1234, interactive: true })).toEqual({
+      networkMs: 1234,
+      postConfirmMs: 1234,
+    });
+    expect(resolvePairingTimeouts({ explicitTimeoutMs: 1234 })).toEqual({
+      networkMs: 1234,
+      postConfirmMs: 1234,
+    });
+  });
+
+  it("keeps 15 s defaults for non-interactive pairing (no confirmSas or expectedSas-only guard)", () => {
+    // No confirmSas, and the host's expectedSas-only guard, both resolve with
+    // interactive=false at the call sites, so both waits stay at 15 s.
+    expect(resolvePairingTimeouts({})).toEqual({ networkMs: 15_000, postConfirmMs: 15_000 });
+    expect(resolvePairingTimeouts({ interactive: false })).toEqual({
+      networkMs: 15_000,
+      postConfirmMs: 15_000,
+    });
+  });
+
+  it("host with interactive confirmSas accepts a delayed pair.confirm", async () => {
+    const host = await makeNode(phoneDevice);
+    const client = await makeNode(pcDevice);
+    const listen = await host.listen({ host: "127.0.0.1", port: 0 });
+    const invite = host.beginPairing({
+      confirmSas: async () => {
+        await delay(300);
+        return true;
+      },
+    });
+    const record = await client.pairWithPeer({
+      host: "127.0.0.1",
+      port: listen.port,
+      code: invite.code,
+      fingerprint: host.fingerprint,
+      confirmSas: async () => {
+        await delay(300);
+        return true;
+      },
+    });
+    expect(record.device.id).toBe(phoneDevice.id);
+    expect(host.peerStore.findByFingerprint(client.fingerprint)?.device.id).toBe(pcDevice.id);
+    expect(client.peerStore.findByFingerprint(host.fingerprint)?.device.id).toBe(phoneDevice.id);
+  });
+
+  it("client with confirmSas waits for a delayed host pair.accept", async () => {
+    const host = await makeNode(phoneDevice);
+    const client = await makeNode(pcDevice);
+    const listen = await host.listen({ host: "127.0.0.1", port: 0 });
+    const invite = host.beginPairing({
+      confirmSas: async () => {
+        await delay(300);
+        return true;
+      },
+    });
+    const record = await client.pairWithPeer({
+      host: "127.0.0.1",
+      port: listen.port,
+      code: invite.code,
+      fingerprint: host.fingerprint,
+      confirmSas: () => true,
+    });
+    expect(record.device.id).toBe(phoneDevice.id);
+    expect(client.peerStore.findByFingerprint(host.fingerprint)?.device.id).toBe(phoneDevice.id);
+  });
+
+  it("explicit host pairingTimeoutMs overrides the interactive window and the invite survives the timeout", async () => {
+    // Explicit budget wins over the 120 s interactive default: the host's
+    // pair.confirm wait expires before the client's delayed confirm arrives.
+    const host = await makeNode(phoneDevice, { pairingTimeoutMs: 800 });
+    const client = await makeNode(pcDevice);
+    const listen = await host.listen({ host: "127.0.0.1", port: 0 });
+    const invite = host.beginPairing({ confirmSas: () => true });
+    await expect(
+      client.pairWithPeer({
+        host: "127.0.0.1",
+        port: listen.port,
+        code: invite.code,
+        fingerprint: host.fingerprint,
+        confirmSas: async () => {
+          await delay(1800);
+          return true;
+        },
+      }),
+    ).rejects.toBeInstanceOf(Error);
+    await delay(50);
+    expect(client.peerStore.list()).toEqual([]);
+    expect(host.peerStore.list()).toEqual([]);
+    // Timeout counting unchanged: the failed attempt did not consume the invite.
+    const record = await client.pairWithPeer({
+      host: "127.0.0.1",
+      port: listen.port,
+      code: invite.code,
+      fingerprint: host.fingerprint,
+      confirmSas: () => true,
+    });
+    expect(record.device.id).toBe(phoneDevice.id);
+  });
+
+  it("explicit client timeoutMs overrides the interactive window on the pair.accept wait", async () => {
+    const host = await makeNode(phoneDevice);
+    const client = await makeNode(pcDevice);
+    const listen = await host.listen({ host: "127.0.0.1", port: 0 });
+    const invite = host.beginPairing({
+      confirmSas: async () => {
+        await delay(2200);
+        return false;
+      },
+    });
+    await expect(
+      client.pairWithPeer({
+        host: "127.0.0.1",
+        port: listen.port,
+        code: invite.code,
+        fingerprint: host.fingerprint,
+        timeoutMs: 1000,
+        confirmSas: () => true,
+      }),
+    ).rejects.toMatchObject({ code: "timeout" });
+    expect(client.peerStore.list()).toEqual([]);
+    await delay(1500);
+    expect(host.peerStore.list()).toEqual([]);
+  });
+
+  it("keeps SAS decline attempt counting unchanged", async () => {
+    const host = await makeNode(phoneDevice);
+    const client = await makeNode(pcDevice);
+    const listen = await host.listen({ host: "127.0.0.1", port: 0 });
+    const invite = host.beginPairing({ maxAttempts: 2, confirmSas: () => false });
+    const pair = () =>
+      client.pairWithPeer({
+        host: "127.0.0.1",
+        port: listen.port,
+        code: invite.code,
+        fingerprint: host.fingerprint,
+      });
+    await expect(pair()).rejects.toMatchObject({ code: "pair_rejected" });
+    await delay(20);
+    // One counted decline: invite neither consumed nor yet exhausted.
+    expect(host.pairingManager.hasActiveCode).toBe(true);
+    await expect(pair()).rejects.toMatchObject({ code: "pair_rejected" });
+    await delay(20);
+    // Second counted decline reaches maxAttempts and clears the invite,
+    // exactly as failSpake2Attempt did before #40.
+    expect(host.pairingManager.hasActiveCode).toBe(false);
+    expect(client.peerStore.list()).toEqual([]);
+    expect(host.peerStore.list()).toEqual([]);
   });
 });

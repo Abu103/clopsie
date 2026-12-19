@@ -100,6 +100,54 @@ export const LINK_RECORDING_BUNDLE_FILES = [
   "capture.json",
 ] as const;
 
+/**
+ * Default pairing windows (#40).
+ *
+ * `LINK_PAIRING_TIMEOUT_MS` is the pre-existing 15 s budget. When an
+ * interactive `confirmSas` is configured on a side and no explicit timeout
+ * was given, that side's post-confirm wait rises to
+ * `LINK_INTERACTIVE_PAIRING_TIMEOUT_MS` (120 s) so a human can compare the
+ * six-digit SAS (including with assistive tech) without racing the peer.
+ * An explicit `pairingTimeoutMs` / `timeoutMs` always wins for the whole
+ * pairing attempt; `expectedSas`-only (non-interactive) pairing keeps 15 s.
+ *
+ * Security: the longer window only bounds how long a half-open pairing
+ * attempt may sit awaiting a human. Pairing still requires the single-use
+ * invite (PairingManager TTL/attempt budget) and SAS confirmation before
+ * either side persists, and expiry declines unconfirmed attempts exactly as
+ * before (host confirm-wait timeout still routes through
+ * `failSpake2Attempt`). Budgets are split so the stretch applies only to the
+ * wait that spans the peer's confirmation prompt: pre-confirm network waits
+ * (connect, hello, SPAKE2 exchange, host's first-frame wait) keep the base
+ * budget, so a silent or stalled peer still fails at 15 s (or the explicit
+ * value) instead of holding a socket for two minutes.
+ */
+export const LINK_PAIRING_TIMEOUT_MS = 15_000;
+export const LINK_INTERACTIVE_PAIRING_TIMEOUT_MS = 120_000;
+
+export interface PairingTimeoutBudgets {
+  /** Pre-confirm network waits (connect, hello, SPAKE2 round-trips). */
+  networkMs: number;
+  /**
+   * Wait spanning the peer's interactive SAS confirmation: host waiting for
+   * `pair.confirm`, client waiting for `pair.accept`.
+   */
+  postConfirmMs: number;
+}
+
+export function resolvePairingTimeouts(options: {
+  explicitTimeoutMs?: number;
+  interactive?: boolean;
+}): PairingTimeoutBudgets {
+  if (options.explicitTimeoutMs !== undefined) {
+    return { networkMs: options.explicitTimeoutMs, postConfirmMs: options.explicitTimeoutMs };
+  }
+  return {
+    networkMs: LINK_PAIRING_TIMEOUT_MS,
+    postConfirmMs: options.interactive ? LINK_INTERACTIVE_PAIRING_TIMEOUT_MS : LINK_PAIRING_TIMEOUT_MS,
+  };
+}
+
 export type PeerTarget =
   | string
   | {
@@ -418,7 +466,8 @@ export class LinkNode extends EventEmitter {
   private readonly chunkSize?: number;
   private readonly controlTimeoutMs: number;
   private readonly connectTimeoutMs: number;
-  private readonly pairingTimeoutMs: number;
+  /** Explicit host pairing timeout, if given; budgets resolve per connection. */
+  private readonly pairingTimeoutMs?: number;
   private readonly defaultPort: number;
   private readonly callbacks: LinkNodeCallbacks;
   private readonly sticky = new Map<string, ClientSessionHandle>();
@@ -471,7 +520,7 @@ export class LinkNode extends EventEmitter {
     this.chunkSize = options.chunkSize;
     this.controlTimeoutMs = options.controlTimeoutMs ?? 60_000;
     this.connectTimeoutMs = options.connectTimeoutMs ?? 8000;
-    this.pairingTimeoutMs = options.pairingTimeoutMs ?? 15_000;
+    this.pairingTimeoutMs = options.pairingTimeoutMs;
     this.defaultPort = options.port ?? LINK_DEFAULT_PORT;
     this.callbacks = {
       ...options.callbacks,
@@ -1012,11 +1061,18 @@ export class LinkNode extends EventEmitter {
         return;
       }
 
+      // Split budgets (#40): the first-frame wait is a pre-confirm network
+      // wait and keeps the base budget; only the pair.confirm wait below
+      // (which spans the client's SAS prompt) gets the interactive window.
+      const pairingBudgets = resolvePairingTimeouts({
+        explicitTimeoutMs: this.pairingTimeoutMs,
+        interactive: Boolean(this.pairingSasGuard?.confirmSas),
+      });
       let frame: LinkFrame;
       try {
         frame = await withTimeout(
           stream.nextFrame(),
-          this.pairingTimeoutMs,
+          pairingBudgets.networkMs,
           "timed out waiting for pairing request",
         );
       } catch {
@@ -1101,7 +1157,7 @@ export class LinkNode extends EventEmitter {
       try {
         confirmFrame = await withTimeout(
           stream.nextFrame(),
-          this.pairingTimeoutMs,
+          pairingBudgets.postConfirmMs,
           "timed out waiting for SPAKE2 confirmation",
         );
       } catch {
@@ -1184,7 +1240,14 @@ export class LinkNode extends EventEmitter {
   }
 
   async pairWithPeer(options: PairWithPeerOptions): Promise<PairedPeerRecord> {
-    const timeoutMs = options.timeoutMs ?? 15_000;
+    // Split budgets (#40): connect/hello/SPAKE2-reply keep the base budget;
+    // only the pair.accept wait below (which spans the host's SAS prompt)
+    // gets the interactive window when confirmSas is configured.
+    const pairingBudgets = resolvePairingTimeouts({
+      explicitTimeoutMs: options.timeoutMs,
+      interactive: Boolean(options.confirmSas),
+    });
+    const timeoutMs = pairingBudgets.networkMs;
     let host = options.host;
     let port = options.port;
     let fingerprint = options.fingerprint;
@@ -1317,7 +1380,7 @@ export class LinkNode extends EventEmitter {
           }
         }
         await stream.sendControl({ type: "pair.confirm", mac: spake2.ownConfirmationHex() });
-        const frame = await withTimeout(stream.nextFrame(), timeoutMs, "timed out waiting for pairing response");
+        const frame = await withTimeout(stream.nextFrame(), pairingBudgets.postConfirmMs, "timed out waiting for pairing response");
         if (frame.kind !== "J") throw new PairingError("pair_protocol_error", "expected a JSON pairing response");
         if (frame.message.type === "pair.reject") {
           throw new PairingError("pair_rejected", frame.message.reason ?? "pairing rejected by host");
