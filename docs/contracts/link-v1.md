@@ -13,6 +13,7 @@ Status: draft contract for parallel implementation by `@clopsie/link-core` (Type
 
 - Protocol version: `1`
 - Default TCP port: `47923` (loopback for ADB, LAN port for direct connections)
+- Phone-side ADB reverse port: `47925` (persisted on Android, matching the PC default; reserved: `47923` own Link listener, `47924` Agent Bridge). Android never scans or silently falls back from a configured reverse port.
 - mDNS service: `_clopsie-link._tcp`
 - Maximum JSON control frame: 1 MiB
 - Maximum binary chunk: 1 MiB
@@ -23,7 +24,8 @@ Status: draft contract for parallel implementation by `@clopsie/link-core` (Type
 ### ADB
 
 - Used when `adb` is on `PATH`, the device is authorized, and the app's Link endpoint is reachable.
-- PC to phone: `adb forward tcp:0 tcp:47923` (or `adb reverse` when the phone initiates to a PC listener).
+- PC to phone: `adb forward tcp:0 tcp:47923`.
+- Phone to PC: `adb reverse tcp:<reverse-port> tcp:47923` using the phone's persisted reverse port (default `47925`) when the phone initiates to a PC listener.
 - The client connects to the allocated loopback port. ADB provides transport authentication and encryption.
 - No LAN permission or mDNS discovery is needed.
 
