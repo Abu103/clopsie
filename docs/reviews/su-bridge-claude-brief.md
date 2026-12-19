@@ -297,3 +297,17 @@ Review status: brief prepared for user paste into Claude web. No API session or 
 - [ ] Every waived finding states why it is out of scope, accepted residual risk, or covered elsewhere.
 - [ ] Every device-dependent finding is added to the A03 test list in `docs/design/su-bridge.md` section 8.
 - [ ] No finding was copied into code without an owner; #21 stays docs-only.
+
+## Repository access for Claude (claude.ai cannot see local files)
+
+Clopsie's repository is public: https://github.com/Abu103/clopsie (branch `main`). Fetch these links before reviewing, and do not assume any local file is available.
+
+- Design under review: https://raw.githubusercontent.com/Abu103/clopsie/main/docs/design/su-bridge.md
+- This brief: https://raw.githubusercontent.com/Abu103/clopsie/main/docs/reviews/su-bridge-claude-brief.md
+- Link protocol: https://raw.githubusercontent.com/Abu103/clopsie/main/docs/contracts/link-v1.md
+- Agent Bridge protocol: https://raw.githubusercontent.com/Abu103/clopsie/main/docs/contracts/agent-bridge-v1.md
+- Privilege code: https://github.com/Abu103/clopsie/tree/main/android/app/src/main/java/org/clopsie/app/privilege
+- Repo rules: https://raw.githubusercontent.com/Abu103/clopsie/main/AGENTS.md
+- Related issues: https://github.com/Abu103/clopsie/issues/19 , https://github.com/Abu103/clopsie/issues/20 , https://github.com/Abu103/clopsie/issues/21
+
+If a link returns 404, say so instead of guessing its content. Cite the file and section for every finding. Answer in the requested format: concrete failure cases, the smallest fix for each, and the filled triage table. Do not propose a fake-root or hiding mode.
