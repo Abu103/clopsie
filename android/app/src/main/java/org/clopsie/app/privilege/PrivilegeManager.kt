@@ -270,7 +270,18 @@ class PrivilegeManager(context: Context) {
         }
 
     /** Run one shell command string through the chosen privileged backend. */
-    fun runShell(backend: EffectiveBackend, command: String): CommandResult =
+    fun runShell(backend: EffectiveBackend, command: String): CommandResult {
+        // C12: existing recording paths are locked to constant, recording-only commands.
+        if (!RecordingCommandPolicy.isAllowed(command)) {
+            return CommandResult(
+                exitCode = 126,
+                stderr = "Privileged shell command is restricted to the recording backend.",
+            )
+        }
+        return runRecordingShellUnchecked(backend, command)
+    }
+
+    private fun runRecordingShellUnchecked(backend: EffectiveBackend, command: String): CommandResult =
         when (backend) {
             EffectiveBackend.SHIZUKU ->
                 execute(shizukuNewProcess(arrayOf("sh", "-c", command)))
@@ -311,6 +322,19 @@ class PrivilegeManager(context: Context) {
     }
 
     /**
+     * Start a privileged process through Shizuku's pinned `newProcess`
+     * reflection with an explicit environment array. Used by the SU bridge
+     * launcher to start BrokerMain without a shell string.
+     */
+    fun startShizukuProcess(args: List<String>, env: List<String>? = null): Process {
+        refreshShizuku()
+        if (_shizukuStatus.value != ShizukuStatus.READY) {
+            throw IllegalStateException("Shizuku is not ready (${_shizukuStatus.value.label}).")
+        }
+        return shizukuNewProcess(args.toTypedArray(), env?.toTypedArray(), null)
+    }
+
+    /**
      * Run a Shizuku-privileged process.
      *
      * Shizuku 13.1.1+ made `Shizuku.newProcess` private while preparing its
@@ -319,7 +343,7 @@ class PrivilegeManager(context: Context) {
      * classpath class; if a future API removes the method entirely, this is
      * the single place to swap in a UserService-backed runner.
      */
-    private fun shizukuNewProcess(cmd: Array<String>): Process {
+    private fun shizukuNewProcess(cmd: Array<String>, env: Array<String>? = null, dir: String? = null): Process {
         // Look the method up through declaredMethods (not getDeclaredMethod)
         // so Android lint's PrivateApiDetector does not try to parse the
         // synthetic String[] class name and crash.
@@ -337,7 +361,7 @@ class PrivilegeManager(context: Context) {
         )
         method.isAccessible = true
         return try {
-            method.invoke(null, cmd, null, null) as Process
+            method.invoke(null, cmd, env, dir) as Process
         } catch (error: InvocationTargetException) {
             val cause = error.targetException
             throw (cause as? RuntimeException) ?: RuntimeException(cause)

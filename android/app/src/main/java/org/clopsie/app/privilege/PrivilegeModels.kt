@@ -254,6 +254,74 @@ object ScreenrecordCommands {
         "mkdir -p -- ${ShellQuoting.quote(path)}"
 }
 
+object RecordingCommandPolicy {
+    private const val GETEVENT_LIST = "/system/bin/getevent -pl 2>/dev/null"
+
+    /**
+     * C12: only the existing recording backend commands are accepted by
+     * PrivilegeManager.runShell. Power panel operations never use this path.
+     */
+    fun isAllowed(command: String): Boolean {
+        if (command == GETEVENT_LIST) return true
+        val prefixes = listOf(
+            "mkdir -p -- ",
+            "test -s ",
+            "rm -rf -- ",
+        )
+        for (prefix in prefixes) {
+            if (command.startsWith(prefix)) {
+                return isSingleQuotedWord(command.removePrefix(prefix))
+            }
+        }
+        if (command.startsWith("cp -- ")) {
+            val rest = command.removePrefix("cp -- ")
+            val parts = splitQuotedWords(rest)
+            return parts != null && parts.size == 2 && parts.all { isSingleQuotedWord(it) }
+        }
+        return false
+    }
+
+    fun isSingleQuotedWord(word: String): Boolean {
+        if (word.length < 2 || !word.startsWith("'") || !word.endsWith("'")) return false
+        val inner = word.substring(1, word.length - 1)
+        val pieces = inner.split("'\\''")
+        return pieces.none { it.contains('\'') }
+    }
+
+    /** Splits space-separated single-quoted shell words as produced by ShellQuoting.join. */
+    fun splitQuotedWords(text: String): List<String>? {
+        val words = ArrayList<String>()
+        var index = 0
+        while (index < text.length) {
+            if (text[index] != '\'') return null
+            val start = index
+            index++
+            var closed = false
+            while (index < text.length) {
+                val ch = text[index]
+                if (ch == '\'') {
+                    if (index + 3 < text.length && text[index + 1] == '\\' && text[index + 2] == '\'' && text[index + 3] == '\'') {
+                        index += 4
+                        continue
+                    }
+                    index++
+                    closed = true
+                    break
+                }
+                index++
+            }
+            if (!closed) return null
+            words.add(text.substring(start, index))
+            if (index < text.length) {
+                if (text[index] != ' ') return null
+                index++
+                if (index == text.length) return null
+            }
+        }
+        return words
+    }
+}
+
 object SegmentDecisions {
     /**
      * True when a `screenrecord` process that ended on its own ran long enough

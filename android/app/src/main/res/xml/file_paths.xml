@@ -9,4 +9,13 @@
     <files-path
         name="clopsie_inbox"
         path="link/inbox/" />
+    <files-path
+        name="clopsie_exports"
+        path="su-bridge/exports/" />
+    <files-path
+        name="clopsie_reports"
+        path="su-bridge/reports/" />
+    <files-path
+        name="clopsie_backups"
+        path="su-bridge/backups/" />
 </paths>
