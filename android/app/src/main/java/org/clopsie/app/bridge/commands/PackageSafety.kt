@@ -13,6 +13,8 @@ data class DynamicGuards(
     val deviceAdminPackages: Set<String> = emptySet(),
     val accessibilityPackages: Set<String> = emptySet(),
     val alwaysOnVpnPackage: String? = null,
+    /** Guard categories whose probe command failed. Non-empty means fail closed. */
+    val unverified: Set<String> = emptySet(),
 )
 
 sealed interface SafetyDecision {
@@ -121,6 +123,13 @@ object PackageSafety {
         val prefix = hardBlockedPrefixes.firstOrNull { packageName.startsWith("$it.") || packageName == it }
         if (prefix != null) {
             return SafetyDecision.Blocked("BLOCKED_CORE", "Part of a protected Android core package family ($prefix).")
+        }
+        if (guards.unverified.isNotEmpty()) {
+            return SafetyDecision.Blocked(
+                "GUARDS_UNAVAILABLE",
+                "Could not verify which apps are your launcher, keyboard, dialer or other protected apps" +
+                    " (${guards.unverified.sorted().joinToString(", ")}). Nothing was changed; try again.",
+            )
         }
         if (packageName in guards.launcherPackages) {
             return SafetyDecision.Blocked(

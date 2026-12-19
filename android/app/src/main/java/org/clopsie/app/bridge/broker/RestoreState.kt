@@ -193,6 +193,12 @@ object RestoreStateStore {
             else -> RecoveryResult(false, "unknown_phase", "Unknown restore state phase.")
         }
         if (result.ok) {
+            // The rollback archive is only useful while the swap is unresolved.
+            // Once recovery restored or committed the data, delete it.
+            state.rollbackArchive?.let { archivePath ->
+                val dir = File(archivePath).parentFile
+                if (dir != null && dir.exists() && dir.absolutePath != "/") deleteTree(dir)
+            }
             val stagingRoot = staged.parentFile
             if (stagingRoot != null && stagingRoot.exists() && stagingRoot.absolutePath != "/") {
                 deleteTree(stagingRoot)

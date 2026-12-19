@@ -1,5 +1,9 @@
 package org.clopsie.app.bridge.commands
 
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.attribute.BasicFileAttributes
 import org.clopsie.app.bridge.BridgeProtocolException
 
 data class PackageUid(val packageName: String, val uid: Int?)
@@ -42,7 +46,13 @@ object PackageDetailsParser {
         val dataDir = dataDirRegex.find(output)?.groupValues?.getOrNull(1)
         val userIndex = output.indexOf("User 0:")
         val enabled = if (userIndex >= 0) {
-            enabledRegex.find(output.substring(userIndex))?.groupValues?.getOrNull(1)?.toIntOrNull()
+            val section = output.substring(userIndex)
+            // Prefer the enabled= token on the User 0 line itself; fall back to
+            // the User 0 block only (never a later user or package section).
+            val firstLine = section.substringBefore('\n')
+            val nextUser = Regex("\\n\\s*User \\d+:").find(section, 1)?.range?.first ?: section.length
+            enabledRegex.find(firstLine)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ?: enabledRegex.find(section.substring(0, nextUser))?.groupValues?.getOrNull(1)?.toIntOrNull()
         } else {
             enabledRegex.find(output)?.groupValues?.getOrNull(1)?.toIntOrNull()
         }
@@ -311,6 +321,16 @@ object CommandBuilders {
         return listOf(BIN_PM, "disable-user", "--user", "0", packageName)
     }
 
+    fun pmDisable(packageName: String): List<String> {
+        requirePackage(packageName)
+        return listOf(BIN_PM, "disable", "--user", "0", packageName)
+    }
+
+    fun pmDisableUntilUsed(packageName: String): List<String> {
+        requirePackage(packageName)
+        return listOf(BIN_PM, "disable-until-used", "--user", "0", packageName)
+    }
+
     fun pmEnable(packageName: String): List<String> {
         requirePackage(packageName)
         return listOf(BIN_PM, "enable", "--user", "0", packageName)
@@ -517,6 +537,10 @@ object CommandBuilders {
             BIN_TAR,
             "--selinux",
             "--numeric-owner",
+            // The include list already names every child. Recursing from a listed
+            // directory would re-add children (duplicates) and pull in excluded
+            // trees (cache, code_cache, lib, symlinks, special files).
+            "--no-recursion",
             "-czf",
             "-",
             "-C",
@@ -535,6 +559,7 @@ object CommandBuilders {
             BIN_TAR,
             "--selinux",
             "--numeric-owner",
+            "--no-recursion",
             "-czf",
             archive,
             "-C",
@@ -600,6 +625,11 @@ object CommandBuilders {
 object BackupIncludeList {
     const val MAX_ENTRIES = 200_000
 
+    /** Thrown when a package tree has more entries than a backup can safely stream. */
+    class TooManyEntries : Exception("App data has too many files to back up safely.")
+
+    data class Collected(val entries: List<String>, val fileCount: Int)
+
     /**
      * Pure filter: relative entry name is included when it is not in the
      * excluded trees and does not contain unsafe characters.
@@ -614,6 +644,52 @@ object BackupIncludeList {
         if (segments.size >= 2 && segments[1] in setOf("cache", "code_cache", "lib")) return false
         if (!isDirectory && !isRegularFile) return false
         return true
+    }
+
+    /**
+     * Enumerate the entries to archive: every included directory and regular
+     * file below [sourceDir], sorted, with symlinks and special files skipped.
+     * Paths are relative to [baseDir], which is the tar `-C` parent.
+     */
+    fun collect(
+        sourceDir: File,
+        pkg: String,
+        baseDir: File = File("/data/user/0"),
+        maxEntries: Int = MAX_ENTRIES,
+    ): Collected {
+        val entries = ArrayList<String>()
+        var fileCount = 0
+        fun walk(dir: File) {
+            val children = try {
+                dir.listFiles()?.sortedBy { it.name } ?: emptyList()
+            } catch (_: Exception) {
+                emptyList()
+            }
+            for (child in children) {
+                val relative = try {
+                    child.relativeTo(baseDir).path.replace('\\', '/')
+                } catch (_: Exception) {
+                    continue
+                }
+                val attrs = try {
+                    Files.readAttributes(child.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                } catch (_: Exception) {
+                    continue
+                }
+                if (attrs.isSymbolicLink || (!attrs.isDirectory && !attrs.isRegularFile)) continue
+                if (!shouldInclude(relative, attrs.isDirectory, attrs.isRegularFile)) continue
+                if (!relative.startsWith("$pkg/")) continue
+                entries.add(relative)
+                if (entries.size > maxEntries) throw TooManyEntries()
+                if (attrs.isDirectory) {
+                    walk(child)
+                } else {
+                    fileCount++
+                }
+            }
+        }
+        walk(sourceDir)
+        return Collected(entries, fileCount)
     }
 
     fun encodeNullSeparated(entries: List<String>): ByteArray {

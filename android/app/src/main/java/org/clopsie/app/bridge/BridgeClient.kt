@@ -326,7 +326,10 @@ class BridgeClient(
                     val chunk = BridgeFraming.decodeBinaryChunk(frame)
                     val sink = sinks[chunk.transferId]
                     if (sink == null) {
-                        throw BridgeProtocolException("binary chunk for unknown transfer")
+                        // Late chunk for a transfer that already ended (timeout,
+                        // cancel, unregister). The operation's own error reports
+                        // the failure; do not tear down the whole session.
+                        continue
                     }
                     sink(chunk.offset, chunk.data)
                     continue

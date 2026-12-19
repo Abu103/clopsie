@@ -85,6 +85,22 @@ data class JournalEntry(
 }
 
 /**
+ * Maps a recorded package `enabled` value to the restore op state that
+ * reproduces that exact value: 0 default, 1 enabled, 2 disabled,
+ * 3 disabled-user, 4 disabled-until-used.
+ */
+object RestoreStateMapping {
+    fun enabledState(enabled: Int): String = when (enabled) {
+        0 -> "default"
+        1 -> "enabled"
+        2 -> "disabled_exact"
+        3 -> "disabled"
+        4 -> "disabled_until_used"
+        else -> "disabled"
+    }
+}
+
+/**
  * Durable restore journal. The app is the only writer (C2) and writes the file
  * atomically via AtomicFiles with a `.bak` fallback (C13). A crash between
  * pending and applied leaves a pending entry; on the next load it becomes
@@ -159,6 +175,12 @@ class JournalFile(private val file: File) {
     fun markConflict(id: String, reason: String): JournalEntry? =
         update(id) { entry -> entry.copy(state = JournalState.CONFLICT, conflictReason = reason) }
 
+    /** Record that the result audit entry is missing without changing the outcome state. */
+    fun markAuditGap(id: String, reason: String): JournalEntry? =
+        update(id) { entry ->
+            entry.copy(conflictReason = listOfNotNull(entry.conflictReason, reason).joinToString(" "))
+        }
+
     /** Reconcile on app start: any pending entry from a previous broker was interrupted. */
     fun markPendingUnknown(): Int = synchronized(lock) {
         val entries = load()
@@ -180,13 +202,40 @@ class JournalFile(private val file: File) {
 
     fun all(): List<JournalEntry> = load().sortedByDescending { it.createdAtMs }
 
-    fun pruneRestored(keep: Int = 500): List<JournalEntry> = synchronized(lock) {
+    /**
+     * Bound the journal so a mutation's full-file rewrite stays far inside the
+     * broker's 5 s intent-ack timeout. Keeps the newest [maxRestored] restored
+     * entries and, above [maxEntries], drops the oldest finished entries
+     * (restored, failed, unknown, conflict). Pending and applied entries stay.
+     */
+    fun prune(maxRestored: Int = 500, maxEntries: Int = 1500): List<JournalEntry> = synchronized(lock) {
         val entries = load()
-        val restored = entries.filter { it.state == JournalState.RESTORED }
-        if (restored.size <= keep) return entries
-        val drop = restored.sortedBy { it.restoredAtMs ?: 0L }.take(restored.size - keep).map { it.id }.toSet()
-        val kept = entries.filterNot { it.id in drop }
-        save(kept)
+        var kept = entries
+        val restored = kept.filter { it.state == JournalState.RESTORED }
+        if (restored.size > maxRestored) {
+            val drop = restored
+                .sortedBy { it.restoredAtMs ?: 0L }
+                .take(restored.size - maxRestored)
+                .map { it.id }
+                .toSet()
+            kept = kept.filterNot { it.id in drop }
+        }
+        if (kept.size > maxEntries) {
+            val finished = setOf(
+                JournalState.RESTORED,
+                JournalState.FAILED,
+                JournalState.UNKNOWN,
+                JournalState.CONFLICT,
+            )
+            val drop = kept
+                .filter { it.state in finished }
+                .sortedBy { it.createdAtMs }
+                .take(kept.size - maxEntries)
+                .map { it.id }
+                .toSet()
+            kept = kept.filterNot { it.id in drop }
+        }
+        if (kept.size != entries.size) save(kept)
         kept
     }
 

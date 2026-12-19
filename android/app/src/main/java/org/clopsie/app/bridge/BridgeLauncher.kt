@@ -141,10 +141,15 @@ object BridgeLauncher {
             var sawConnectDenied = false
             var lastSocketError: String? = null
             var connected: ConnectedTransport? = null
+            // Abstract socket names are not exclusive on bind: a local app can
+            // re-bind the same name and steal this connection. That is a startup
+            // DoS only: it cannot pass the HMAC handshake without the launch
+            // secret, the broker times out and exits, and no privilege is gained.
+            // Accepted residual (A12); a retry would not help while it re-binds.
             while (connected == null && System.currentTimeMillis() < deadline && isAlive(started)) {
                 if (cancelled()) throw BridgeException("CANCELLED", "Bridge start was cancelled.")
+                val candidate = LocalSocket()
                 try {
-                    val candidate = LocalSocket()
                     candidate.connect(LocalSocketAddress(socketName, LocalSocketAddress.Namespace.ABSTRACT))
                     val input = candidate.inputStream
                     val output = candidate.outputStream
@@ -152,6 +157,11 @@ object BridgeLauncher {
                     connected = ConnectedTransport(candidate, input, output)
                     break
                 } catch (error: Exception) {
+                    try {
+                        candidate.close()
+                    } catch (_: Exception) {
+                        // Already closed or never connected.
+                    }
                     val message = error.message ?: error.javaClass.simpleName
                     lastSocketError = message
                     if (message.contains("EACCES", ignoreCase = true) ||

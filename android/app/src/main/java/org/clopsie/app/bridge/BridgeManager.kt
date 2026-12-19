@@ -155,11 +155,17 @@ class BridgeManager(
             journalError: String?,
             audit: AuditDraft,
         ) {
-            val entry = auditStore.append(audit)
+            // One retry for a transient write failure; the journal must not
+            // claim a result the audit chain does not contain.
+            val entry = auditStore.append(audit) ?: auditStore.append(audit)
             if (journalState == "applied") {
                 journalStore.markApplied(journalId, after, entry?.seq, journalExtra)
             } else {
                 journalStore.markFailed(journalId, journalError ?: "Operation failed.", entry?.seq)
+            }
+            if (entry == null) {
+                Log.e("ClopsieBridge", "Result audit could not be written for journal $journalId")
+                journalStore.markAuditGap(journalId, "Result audit was not written (storage error).")
             }
         }
 
@@ -342,6 +348,8 @@ class BridgeManager(
     private fun handleConnectionClosed() {
         val current = _state.value
         if (current.state != BridgeState.ACTIVE) return
+        // Any entry the broker was executing is now unconfirmed.
+        journalStore.markPendingUnknown()
         _state.value = current.copy(
             state = BridgeState.STOPPED,
             backendLabel = "",
@@ -675,6 +683,8 @@ class BridgeManager(
         var offset = 0L
         var streamError: String? = null
         var committed = false
+        var brokerApplied = false
+        var journalId: String? = null
         try {
             c.registerSink(transferId) { chunkOffset, data ->
                 synchronized(lock) {
@@ -696,7 +706,9 @@ class BridgeManager(
             val data = c.apply(plan.planId, plan.digest, confirmText, transferId, null)
             val view = parseApply(data)
             val item = view.items.firstOrNull()
-            if (view.status != "ok" || item == null || !item.ok) {
+            journalId = item?.journalId
+            brokerApplied = view.status == "ok" && item != null && item.ok
+            if (!brokerApplied) {
                 return view
             }
             try {
@@ -752,6 +764,11 @@ class BridgeManager(
                 } catch (_: Exception) {
                     // ignore
                 }
+                // The broker already recorded the backup as applied, but the
+                // archive was never saved: leave no applied entry with no archive.
+                if (brokerApplied) {
+                    journalId?.let { journalStore.markFailed(it, "Backup archive was not saved.") }
+                }
             }
             throw if (error is BridgeException) error else BridgeException(
                 "BACKUP_FAILED",
@@ -781,11 +798,7 @@ class BridgeManager(
             "package.setEnabled" -> {
                 val pkg = target?.optString("package") ?: return null
                 val enabled = before.optLong("enabled")?.toInt() ?: return null
-                val state = when (enabled) {
-                    0 -> "default"
-                    1 -> "enabled"
-                    else -> "disabled"
-                }
+                val state = RestoreStateMapping.enabledState(enabled)
                 PlannedOpRequest(
                     "package.setEnabled",
                     buildJson {

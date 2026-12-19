@@ -165,8 +165,7 @@ class JournalAuditTest {
     }
 
     @Test
-    fun backupMetaRoundTripsJson() {
-        val meta = BackupMeta(
+    fun backupMetaRoundTripsJson() {        val meta = BackupMeta(
             id = "b-1",
             packageName = "com.example.app",
             versionCode = 42,
@@ -212,5 +211,66 @@ class JournalAuditTest {
         assertFalse(noTar.backupRestoreAvailable)
         val noStaging = CapabilityProbe.evaluate(0, capEff, true, true, false, true)
         assertFalse(noStaging.backupRestoreAvailable)
+    }
+
+    private fun entry(
+        id: String,
+        state: JournalState,
+        created: Long,
+        restoredAt: Long? = null,
+    ): JournalEntry = JournalEntry(
+        id = id,
+        createdAtMs = created,
+        sessionId = "s",
+        backend = "shell",
+        feature = "debloat",
+        op = "package.setEnabled",
+        state = state,
+        restoredAtMs = restoredAt,
+    )
+
+    @Test
+    fun journalPruneBoundsRestoredAndFinishedEntries() {
+        val file = File(tempDir("journalprune"), "journal.json")
+        val store = JournalFile(file)
+        for (i in 1..3) store.upsert(entry("r-$i", JournalState.RESTORED, i.toLong(), restoredAt = i.toLong()))
+        store.upsert(entry("a-1", JournalState.APPLIED, 10))
+        store.upsert(entry("p-1", JournalState.PENDING, 11))
+
+        val pruned = store.prune(maxRestored = 1, maxEntries = 100)
+        val ids = pruned.map { it.id }.toSet()
+        assertTrue("r-3" in ids)
+        assertFalse("r-1" in ids)
+        assertFalse("r-2" in ids)
+        assertTrue("a-1" in ids)
+        assertTrue("p-1" in ids)
+
+        for (i in 1..6) store.upsert(entry("f-$i", JournalState.FAILED, 100L + i))
+        val capped = store.prune(maxRestored = 100, maxEntries = 5)
+        assertEquals(5, capped.size)
+        assertTrue(capped.any { it.id == "a-1" })
+        assertTrue(capped.any { it.id == "p-1" })
+        assertTrue(capped.any { it.id == "f-6" })
+        assertFalse(capped.any { it.id == "f-1" })
+    }
+
+    @Test
+    fun journalAuditGapKeepsTheOutcomeState() {
+        val file = File(tempDir("journalgap"), "journal.json")
+        val store = JournalFile(file)
+        store.upsert(entry("j-1", JournalState.PENDING, 1))
+        store.markApplied("j-1", null, 2L)
+        val annotated = store.markAuditGap("j-1", "Result audit was not written.")
+        assertEquals(JournalState.APPLIED, annotated?.state)
+        assertEquals("Result audit was not written.", annotated?.conflictReason)
+    }
+
+    @Test
+    fun restoreStateMappingIsExactForAllDisabledValues() {
+        assertEquals("default", RestoreStateMapping.enabledState(0))
+        assertEquals("enabled", RestoreStateMapping.enabledState(1))
+        assertEquals("disabled_exact", RestoreStateMapping.enabledState(2))
+        assertEquals("disabled", RestoreStateMapping.enabledState(3))
+        assertEquals("disabled_until_used", RestoreStateMapping.enabledState(4))
     }
 }

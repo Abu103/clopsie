@@ -79,6 +79,15 @@ class BrokerServerTest {
         @Volatile
         var blockStarted: CountDownLatch? = null
 
+        @Volatile
+        var failToken: String? = null
+
+        @Volatile
+        var failTimes: Int = 1
+
+        @Volatile
+        var onExecute: ((List<String>) -> Unit)? = null
+
         private val installed = listOf(
             "com.example.app",
             "com.example.other",
@@ -103,6 +112,12 @@ class BrokerServerTest {
             executed.add(argv)
             if (state.killed.get()) return ExecResult(null, killed = true)
             val joined = argv.joinToString(" ")
+            onExecute?.invoke(argv)
+            val fail = failToken
+            if (fail != null && failTimes > 0 && joined.contains(fail, ignoreCase = true)) {
+                failTimes--
+                return ExecResult(1, ByteArray(0), "injected failure", false, false, false)
+            }
             val token = blockToken
             if (token != null && joined.contains(token, ignoreCase = true)) {
                 blockStarted?.countDown()
@@ -124,9 +139,26 @@ class BrokerServerTest {
                 "wm" -> ok("Physical size: 1080x2400\n")
                 "pidof" -> ExecResult(1, ByteArray(0), "", false, false, false)
                 "am" -> ok("")
+                "settings" -> settings(argv)
+                "ime" -> ok("com.example.ime\ncom.example.otherime\n")
+                "dpm" -> ok("admin=com.example.admin/.Admin\n")
                 else -> ExecResult(1, ByteArray(0), "", false, false, false)
             }
         }
+
+        private fun settings(argv: List<String>): ExecResult {
+            if (argv.getOrNull(1) != "get" || argv.getOrNull(2) != "secure") return failure()
+            return when (argv.getOrNull(3)) {
+                "default_input_method" -> ok("com.example.ime/.ImeService\n")
+                "enabled_accessibility_services" -> ok("")
+                "always_on_vpn_app" -> ok("")
+                "sms_default_application" -> ok("")
+                "dialer_default_application" -> ok("")
+                else -> ok("")
+            }
+        }
+
+        private fun failure(): ExecResult = ExecResult(1, ByteArray(0), "", false, false, false)
 
         private fun ok(text: String): ExecResult = ExecResult(0, text.toByteArray(Charsets.UTF_8))
 
@@ -146,6 +178,14 @@ class BrokerServerTest {
                 "disable-user" -> {
                     enabled[argv.last()] = 3
                     ok("Package ${argv.last()} new state: disabled-user")
+                }
+                "disable" -> {
+                    enabled[argv.last()] = 2
+                    ok("Package ${argv.last()} new state: disabled")
+                }
+                "disable-until-used" -> {
+                    enabled[argv.last()] = 4
+                    ok("Package ${argv.last()} new state: disabled-until-used")
                 }
                 "enable" -> {
                     enabled[argv.last()] = 1
@@ -223,7 +263,18 @@ class BrokerServerTest {
         }
 
         private fun cmd(argv: List<String>): ExecResult {
-            if (argv.getOrNull(1) != "netpolicy") return ExecResult(1, ByteArray(0), "", false, false, false)
+            when (argv.getOrNull(1)) {
+                "package" -> return ok("priority=0\n  com.example.launcher/.MainActivity\n")
+                "role" -> {
+                    val holders = when (argv.getOrNull(3)) {
+                        "android.app.role.SMS" -> "com.example.sms\n"
+                        "android.app.role.DIALER" -> "com.example.dialer\n"
+                        else -> ""
+                    }
+                    return ok(holders)
+                }
+            }
+            if (argv.getOrNull(1) != "netpolicy") return failure()
             return when (argv.getOrNull(2)) {
                 "get" -> ok(if (restrictBackground) "Restrict background data: enabled\n" else "Restrict background data: disabled\n")
                 "list" -> {
@@ -304,13 +355,15 @@ class BrokerServerTest {
         lateinit var ready: ReadyInfo
         private lateinit var serverThread: Thread
         private lateinit var clientOut: PipedOutputStream
+        private lateinit var serverOut: PipedOutputStream
 
         init {
             val serverIn = PipedInputStream(1_048_576)
             val clientOutLocal = PipedOutputStream(serverIn)
             clientOut = clientOutLocal
-            val serverOut = PipedOutputStream()
-            val clientIn = PipedInputStream(serverOut, 1_048_576)
+            val serverOutLocal = PipedOutputStream()
+            serverOut = serverOutLocal
+            val clientIn = PipedInputStream(serverOutLocal, 1_048_576)
             val transport = PipeTransport(serverIn, serverOut, peerUid, 4321)
             val launch = LaunchPayload(
                 protocol = 1,
@@ -390,6 +443,16 @@ class BrokerServerTest {
                 uploadFile = null,
                 timeoutMs = 20_000,
             )
+
+        fun sendBinaryToBroker(transferId: String, offset: Long, data: ByteArray) {
+            BridgeFraming.writeBinaryChunk(clientOut, transferId, offset, data)
+            clientOut.flush()
+        }
+
+        fun sendBinaryToClient(transferId: String, offset: Long, data: ByteArray) {
+            BridgeFraming.writeBinaryChunk(serverOut, transferId, offset, data)
+            serverOut.flush()
+        }
 
         fun close() {
             try {
@@ -611,8 +674,7 @@ class BrokerServerTest {
     }
 
     @Test
-    fun killSwitchKillsTrackedChildrenImmediatelyAndStopsRemainingOps() {
-        val harness = Harness()
+    fun killSwitchKillsTrackedChildrenImmediatelyAndStopsRemainingOps() {        val harness = Harness()
         val childKilled = CountDownLatch(1)
         val hardKilled = CountDownLatch(1)
         harness.state.trackChild(5555, "screenrecord") { hard ->
@@ -640,6 +702,171 @@ class BrokerServerTest {
             assertFalse("second op must not run after kill switch", harness.executor.enabled["com.example.other"] == 3)
             assertTrue(harness.closed.await(3, TimeUnit.SECONDS) || harness.state.lifecycle.get() != org.clopsie.app.bridge.broker.BrokerLifecycle.ACTIVE)
             assertTrue(hardKilled.await(3, TimeUnit.SECONDS))
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun lateBinaryChunkForUnknownTransferDoesNotCloseTheBrokerSession() {
+        val harness = Harness()
+        try {
+            harness.sendBinaryToBroker(BridgeAuth.newTransferId(), 0, byteArrayOf(1, 2, 3))
+            val plan = harness.plan(listOf(disableOp("com.example.app")))
+            assertTrue(harness.state.isActive())
+            assertEquals("ok", harness.apply(plan).optString("status"))
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun lateBinaryChunkForUnknownTransferDoesNotCloseTheClient() {
+        val harness = Harness()
+        try {
+            harness.sendBinaryToClient(BridgeAuth.newTransferId(), 0, byteArrayOf(9))
+            val plan = harness.plan(listOf(disableOp("com.example.app")))
+            assertEquals("ok", harness.apply(plan).optString("status"))
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun failedPermissionFlagsWriteRevertsTheGrant() {
+        val harness = Harness()
+        try {
+            harness.executor.failToken = "set-permission-flags"
+            val plan = harness.plan(
+                listOf(
+                    PlannedOpRequest(
+                        "permission.set",
+                        buildJson {
+                            put("package", "com.example.app")
+                            put("permission", "android.permission.CAMERA")
+                            put("grant", true)
+                            put("userSet", true)
+                        },
+                    ),
+                ),
+            )
+            val result = harness.apply(plan)
+            assertEquals("failed", result.optString("status"))
+            assertEquals(false, harness.executor.granted["com.example.app|CAMERA"])
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun failedNetPolicyListWriteRevertsTheFirstList() {
+        val harness = Harness()
+        try {
+            harness.executor.whitelist.add(10123)
+            harness.executor.failToken = "add restrict-background-blacklist"
+            val plan = harness.plan(
+                listOf(
+                    PlannedOpRequest(
+                        "netpolicy.setUid",
+                        buildJson {
+                            put("package", "com.example.app")
+                            put("access", "blacklist")
+                        },
+                    ),
+                ),
+            )
+            val result = harness.apply(plan)
+            assertEquals("failed", result.optString("status"))
+            assertTrue(10123 in harness.executor.whitelist)
+            assertFalse(10123 in harness.executor.blacklist)
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun failedSafetyProbeBlocksMutationInsteadOfAllowingIt() {
+        val harness = Harness()
+        try {
+            harness.executor.failToken = "resolve-activity"
+            val error = assertThrows(BridgeException::class.java) {
+                harness.plan(listOf(disableOp("com.example.app")))
+            }
+            assertEquals("GUARDS_UNAVAILABLE", error.code)
+            assertFalse(harness.executor.executed.any { it.contains("disable-user") })
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun inputScriptAbortsAtTheWallTimeLimit() {
+        val harness = Harness()
+        try {
+            harness.executor.onExecute = { argv ->
+                if (argv.firstOrNull()?.endsWith("/input") == true) harness.clockNow += 61_000L
+            }
+            val steps = (1..5).map { i ->
+                buildJson {
+                    put("type", "tap")
+                    put("x1", i * 10)
+                    put("y1", i * 10)
+                }
+            }
+            val plan = harness.plan(
+                listOf(
+                    PlannedOpRequest(
+                        "input.exec",
+                        buildJson { put("steps", org.clopsie.app.core.jsonArr(steps)) },
+                    ),
+                ),
+            )
+            val result = harness.apply(plan, confirmText = "RUN")
+            assertEquals("failed", result.optString("status"))
+            val item = result.optArray("items")!!.items.first().obj("applyItem")
+            assertEquals("TIMEOUT", item.optString("errorCode"))
+            val taps = harness.executor.executed.count {
+                it.firstOrNull()?.endsWith("/input") == true && it.getOrNull(1) == "tap"
+            }
+            assertEquals(2, taps)
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun exactDisabledStatesCanBePlannedAndApplied() {
+        val harness = Harness()
+        try {
+            harness.executor.enabled["com.example.app"] = 1
+            val exact = harness.plan(
+                listOf(
+                    PlannedOpRequest(
+                        "package.setEnabled",
+                        buildJson {
+                            put("package", "com.example.app")
+                            put("state", "disabled_exact")
+                        },
+                    ),
+                ),
+            )
+            assertEquals("ok", harness.apply(exact).optString("status"))
+            assertEquals(2, harness.executor.enabled["com.example.app"])
+
+            harness.executor.enabled["com.example.app"] = 1
+            val untilUsed = harness.plan(
+                listOf(
+                    PlannedOpRequest(
+                        "package.setEnabled",
+                        buildJson {
+                            put("package", "com.example.app")
+                            put("state", "disabled_until_used")
+                        },
+                    ),
+                ),
+            )
+            assertEquals("ok", harness.apply(untilUsed).optString("status"))
+            assertEquals(4, harness.executor.enabled["com.example.app"])
         } finally {
             harness.close()
         }

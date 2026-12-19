@@ -268,8 +268,13 @@ class OperationRegistry(
         checkKeys(params, setOf("package", "state"))
         val pkg = requirePackageParam(params)
         val state = reqString(params, "state")
-        if (state != "enabled" && state != "disabled" && state != "default") {
-            throw OperationException("BAD_PARAM", "state must be enabled, disabled or default.")
+        if (state != "enabled" && state != "disabled" && state != "default" &&
+            state != "disabled_exact" && state != "disabled_until_used"
+        ) {
+            throw OperationException(
+                "BAD_PARAM",
+                "state must be enabled, disabled, disabled_exact, disabled_until_used or default.",
+            )
         }
         val details = requireInstalledAndDetails(pkg)
         val softConfirm = safetyConfirmFor(pkg)
@@ -285,6 +290,24 @@ class OperationRegistry(
                     put("defaultFallback", false)
                 }
                 summary = "Disable $pkg (was ${enabledLabel(details.enabled)})."
+            }
+            "disabled_exact" -> {
+                if (details.enabled == 2) throw OperationException("ALREADY_IN_STATE", "$pkg is already disabled.")
+                after = buildJson {
+                    put("enabled", 2)
+                    put("disabled", true)
+                    put("defaultFallback", false)
+                }
+                summary = "Disable $pkg to its exact prior state (was ${enabledLabel(details.enabled)})."
+            }
+            "disabled_until_used" -> {
+                if (details.enabled == 4) throw OperationException("ALREADY_IN_STATE", "$pkg is already disabled until used.")
+                after = buildJson {
+                    put("enabled", 4)
+                    put("disabled", true)
+                    put("defaultFallback", false)
+                }
+                summary = "Disable $pkg until used (was ${enabledLabel(details.enabled)})."
             }
             "enabled" -> {
                 if (details.enabled == 1) throw OperationException("ALREADY_IN_STATE", "$pkg is already enabled.")
@@ -898,6 +921,8 @@ class OperationRegistry(
         val details = requirePackageDetails(pkg)
         val argv = when (stateParam) {
             "disabled" -> CommandBuilders.pmDisableUser(pkg)
+            "disabled_exact" -> CommandBuilders.pmDisable(pkg)
+            "disabled_until_used" -> CommandBuilders.pmDisableUntilUsed(pkg)
             "enabled" -> CommandBuilders.pmEnable(pkg)
             else -> if (caps.defaultStateSupported) CommandBuilders.pmDefaultState(pkg) else CommandBuilders.pmEnable(pkg)
         }
@@ -905,6 +930,8 @@ class OperationRegistry(
         val live = requirePackageDetails(pkg)
         val ok = when (stateParam) {
             "disabled" -> live.isDisabled
+            "disabled_exact" -> live.enabled == 2
+            "disabled_until_used" -> live.enabled == 4
             "enabled" -> live.enabled == 1
             else -> if (caps.defaultStateSupported) {
                 live.enabled == 0 || live.enabled == 1
@@ -933,30 +960,64 @@ class OperationRegistry(
             ?: throw OperationException("NOT_RUNTIME_PERMISSION", "Permission is no longer present.")
         if (current.isPolicyFixed) throw OperationException("READ_ONLY_PERMISSION", "Permission is fixed by policy.")
         val desired = desiredPermissionFlags(current.flags, grant, userSet, userFixed)
-        runOk(if (grant) CommandBuilders.pmGrant(pkg, permission) else CommandBuilders.pmRevoke(pkg, permission), 20_000)
-        val userSetFlags = listOf("user-set")
-        val userFixedFlags = listOf("user-fixed")
-        if ("USER_SET" in desired) {
-            runOk(CommandBuilders.pmSetPermissionFlags(pkg, permission, *userSetFlags.toTypedArray()), 20_000)
-        } else {
-            runOk(CommandBuilders.pmClearPermissionFlags(pkg, permission, *userSetFlags.toTypedArray()), 20_000)
+        try {
+            runOk(if (grant) CommandBuilders.pmGrant(pkg, permission) else CommandBuilders.pmRevoke(pkg, permission), 20_000)
+            val userSetFlags = listOf("user-set")
+            val userFixedFlags = listOf("user-fixed")
+            if ("USER_SET" in desired) {
+                runOk(CommandBuilders.pmSetPermissionFlags(pkg, permission, *userSetFlags.toTypedArray()), 20_000)
+            } else {
+                runOk(CommandBuilders.pmClearPermissionFlags(pkg, permission, *userSetFlags.toTypedArray()), 20_000)
+            }
+            if ("USER_FIXED" in desired) {
+                runOk(CommandBuilders.pmSetPermissionFlags(pkg, permission, *userFixedFlags.toTypedArray()), 20_000)
+            } else {
+                runOk(CommandBuilders.pmClearPermissionFlags(pkg, permission, *userFixedFlags.toTypedArray()), 20_000)
+            }
+            val live = requirePackageDetails(pkg).runtimePermissions[permission]
+                ?: throw OperationException("VERIFY_FAILED", "Permission disappeared after apply.")
+            if (live.granted != grant || live.flags != desired) {
+                throw OperationException(
+                    "VERIFY_FAILED",
+                    "Live permission state did not match (granted=${live.granted}, flags=${live.flags}).",
+                )
+            }
+            return buildJson {
+                put("granted", live.granted)
+                put("flags", jsonArr(live.flags.sorted().map { org.clopsie.app.core.jsonString(it) }))
+            }
+        } catch (error: Exception) {
+            // A later command failing must not leave an earlier one applied with
+            // no undo entry. Revert to the state read before the mutation.
+            revertPermission(pkg, permission, current)
+            throw error
         }
-        if ("USER_FIXED" in desired) {
-            runOk(CommandBuilders.pmSetPermissionFlags(pkg, permission, *userFixedFlags.toTypedArray()), 20_000)
-        } else {
-            runOk(CommandBuilders.pmClearPermissionFlags(pkg, permission, *userFixedFlags.toTypedArray()), 20_000)
-        }
-        val live = requirePackageDetails(pkg).runtimePermissions[permission]
-            ?: throw OperationException("VERIFY_FAILED", "Permission disappeared after apply.")
-        if (live.granted != grant || live.flags != desired) {
-            throw OperationException(
-                "VERIFY_FAILED",
-                "Live permission state did not match (granted=${live.granted}, flags=${live.flags}).",
+    }
+
+    private fun revertPermission(pkg: String, permission: String, before: PackagePermissionState) {
+        try {
+            executor.execute(
+                if (before.granted) CommandBuilders.pmGrant(pkg, permission) else CommandBuilders.pmRevoke(pkg, permission),
+                20_000,
+                outputCapBytes = 64 * 1024,
             )
+        } catch (_: Exception) {
+            // Best effort.
         }
-        return buildJson {
-            put("granted", live.granted)
-            put("flags", jsonArr(live.flags.sorted().map { org.clopsie.app.core.jsonString(it) }))
+        for ((flag, present) in listOf(
+            "user-set" to ("USER_SET" in before.flags),
+            "user-fixed" to ("USER_FIXED" in before.flags),
+        )) {
+            try {
+                val argv = if (present) {
+                    CommandBuilders.pmSetPermissionFlags(pkg, permission, flag)
+                } else {
+                    CommandBuilders.pmClearPermissionFlags(pkg, permission, flag)
+                }
+                executor.execute(argv, 20_000, outputCapBytes = 64 * 1024)
+            } catch (_: Exception) {
+                // Best effort.
+            }
         }
     }
 
@@ -1006,26 +1067,46 @@ class OperationRegistry(
         val beforeBl = uid in lists.second
         val desiredWl = access == "whitelist"
         val desiredBl = access == "blacklist"
-        if (beforeWl != desiredWl) {
-            runOk(
-                CommandBuilders.netPolicySetUid("restrict-background-whitelist", uid, desiredWl),
+        try {
+            if (beforeWl != desiredWl) {
+                runOk(
+                    CommandBuilders.netPolicySetUid("restrict-background-whitelist", uid, desiredWl),
+                    20_000,
+                )
+            }
+            if (beforeBl != desiredBl) {
+                runOk(
+                    CommandBuilders.netPolicySetUid("restrict-background-blacklist", uid, desiredBl),
+                    20_000,
+                )
+            }
+            val live = readNetLists() ?: throw OperationException("UNSUPPORTED_OP", "Network lists unavailable.")
+            if ((uid in live.first) != desiredWl || (uid in live.second) != desiredBl) {
+                throw OperationException("VERIFY_FAILED", "Background network lists did not match the requested state.")
+            }
+            return buildJson {
+                put("uid", uid)
+                put("whitelist", desiredWl)
+                put("blacklist", desiredBl)
+            }
+        } catch (error: Exception) {
+            // A failed second list write must not leave the first one applied
+            // with no undo entry.
+            if (beforeWl != desiredWl) tryRevertNetUid("restrict-background-whitelist", uid, beforeWl)
+            if (beforeBl != desiredBl) tryRevertNetUid("restrict-background-blacklist", uid, beforeBl)
+            throw error
+        }
+    }
+
+    private fun tryRevertNetUid(list: String, uid: Int, present: Boolean) {
+        try {
+            executor.execute(
+                CommandBuilders.netPolicySetUid(list, uid, present),
                 20_000,
+                outputCapBytes = 64 * 1024,
             )
-        }
-        if (beforeBl != desiredBl) {
-            runOk(
-                CommandBuilders.netPolicySetUid("restrict-background-blacklist", uid, desiredBl),
-                20_000,
-            )
-        }
-        val live = readNetLists() ?: throw OperationException("UNSUPPORTED_OP", "Network lists unavailable.")
-        if ((uid in live.first) != desiredWl || (uid in live.second) != desiredBl) {
-            throw OperationException("VERIFY_FAILED", "Background network lists did not match the requested state.")
-        }
-        return buildJson {
-            put("uid", uid)
-            put("whitelist", desiredWl)
-            put("blacklist", desiredBl)
+        } catch (_: Exception) {
+            // Best effort.
         }
     }
 
@@ -1048,7 +1129,17 @@ class OperationRegistry(
         val error = InputScript.validate(steps, size.first, size.second)
         if (error != null) throw OperationException("BAD_PARAM", error)
         var executed = 0
+        val scriptStart = clock()
+        fun checkWallTime() {
+            if (clock() - scriptStart > InputScript.MAX_TOTAL_MS) {
+                throw OperationException(
+                    "TIMEOUT",
+                    "Input script exceeded the ${InputScript.MAX_TOTAL_MS / 1000} s wall-time limit.",
+                )
+            }
+        }
         for ((index, step) in steps.withIndex()) {
+            checkWallTime()
             if (!state.isActive() || executor.isKilled()) throw OperationException("KILLED", "Kill switch active.")
             val liveSize = displaySize()
             if (liveSize != null && liveSize != size) {
@@ -1081,6 +1172,7 @@ class OperationRegistry(
                     durationMs = clock() - stepStarted,
                 ),
             )
+            checkWallTime()
         }
         val extra = buildJson {
             put("executed", executed)
@@ -1172,28 +1264,41 @@ class OperationRegistry(
         val tempDir = File("/data/local/tmp/clopsie-backup-${shortId()}")
         if (!fs.mkdirs700(tempDir.absolutePath)) throw OperationException("STAGING_FAILED", "Could not create backup staging directory.")
         try {
-            val entries = ArrayList<String>()
-            var fileCount = 0
+            val collected = try {
+                BackupIncludeList.collect(sourceDir, pkg)
+            } catch (_: BackupIncludeList.TooManyEntries) {
+                throw OperationException("BACKUP_FAILED", "App data has too many files to back up safely.")
+            }
+            val entries = ArrayList<String>(collected.entries.size + 1)
+            // The package root header keeps its mode and owner. tar runs with
+            // --no-recursion, so listing it cannot pull in excluded trees.
             val pkgEntry = BackupIncludeList.shouldInclude(pkg, isDirectory = true, isRegularFile = false)
             if (pkgEntry) entries.add(pkg)
-            collectBackupEntries(sourceDir, pkg, entries) { fileCount++ }
+            entries.addAll(collected.entries)
+            val fileCount = collected.fileCount
             val listFile = File(tempDir, "include.list")
             if (!fs.writeFileSynced(listFile, BackupIncludeList.encodeNullSeparated(entries))) {
                 throw OperationException("STAGING_FAILED", "Could not write backup include list.")
             }
             val digest = java.security.MessageDigest.getInstance("SHA-256")
             var streamed = 0L
+            var tooLarge = false
             val result = executor.execute(
                 CommandBuilders.tarCreateGzip("/data/user/0", listFile.absolutePath),
                 180_000,
                 outputCapBytes = 64 * 1024,
                 captureMode = CaptureMode.HEAD,
                 streamStdout = { chunk ->
-                    digest.update(chunk)
                     streamed += chunk.size
+                    if (streamed > MAX_BACKUP_BYTES) {
+                        tooLarge = true
+                        throw OperationException("BACKUP_TOO_LARGE", "Backup exceeded the 4 GiB archive limit.")
+                    }
+                    digest.update(chunk)
                     sink(chunk)
                 },
             )
+            if (tooLarge) throw OperationException("BACKUP_TOO_LARGE", "Backup exceeded the 4 GiB archive limit.")
             if (result.killed) throw OperationException("KILLED", "Kill switch active.")
             if (!result.isSuccess) {
                 throw OperationException(
@@ -1244,40 +1349,6 @@ class OperationRegistry(
                 fs.deleteRecursively(tempDir.absolutePath)
             } catch (_: Exception) {
                 // best effort
-            }
-        }
-    }
-
-    private fun collectBackupEntries(
-        dir: File,
-        pkg: String,
-        out: MutableList<String>,
-        onFile: () -> Unit,
-    ) {
-        val children = try {
-            dir.listFiles()?.sortedBy { it.name } ?: emptyList()
-        } catch (_: Exception) {
-            emptyList()
-        }
-        val base = File("/data/user/0")
-        for (child in children) {
-            val relative = child.relativeTo(base).path.replace('\\', '/')
-            val attrs = try {
-                Files.readAttributes(child.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-            } catch (_: Exception) {
-                continue
-            }
-            if (attrs.isSymbolicLink || (!attrs.isDirectory && !attrs.isRegularFile)) continue
-            if (!BackupIncludeList.shouldInclude(relative, attrs.isDirectory, attrs.isRegularFile)) continue
-            if (!relative.startsWith("$pkg/")) continue
-            out.add(relative)
-            if (attrs.isDirectory) {
-                collectBackupEntries(child, pkg, out, onFile)
-            } else {
-                onFile()
-            }
-            if (out.size > BackupIncludeList.MAX_ENTRIES) {
-                throw OperationException("BACKUP_FAILED", "App data has too many files to back up safely.")
             }
         }
     }
@@ -1426,7 +1497,13 @@ class OperationRegistry(
             }
             val archiveFile = File(rollbackDir, "rollback.tar.gz")
             val listFile = File(rollbackDir, "include.list")
-            fs.writeFileSynced(listFile, BackupIncludeList.encodeNullSeparated(listOf(pkg)))
+            val rollbackEntries = try {
+                listOf(pkg) + BackupIncludeList.collect(targetDir, pkg).entries
+            } catch (_: BackupIncludeList.TooManyEntries) {
+                fs.deleteRecursively(rollbackDir.absolutePath)
+                throw OperationException("ROLLBACK_FAILED", "App data has too many files to snapshot safely.")
+            }
+            fs.writeFileSynced(listFile, BackupIncludeList.encodeNullSeparated(rollbackEntries))
             val rollback = executor.execute(
                 CommandBuilders.tarCreateGzipToFile("/data/user/0", listFile.absolutePath, archiveFile.absolutePath),
                 120_000,
@@ -1551,6 +1628,10 @@ class OperationRegistry(
             } catch (_: Exception) {
                 // old data no longer needed; startup cleanup can finish
             }
+            // Delete the rollback archive while the STATE marker still names it,
+            // so a crash cannot orphan it.
+            cleanupRollbackArchive(rollbackArchive)
+            rollbackArchive = null
             RestoreStateStore.clear(stateFile)
             try {
                 fs.deleteRecursively(stagingDir.absolutePath)
@@ -1586,6 +1667,7 @@ class OperationRegistry(
             val rolledBack = rollbackSwap(fs, targetDir, oldBackup, stagedPkg, movedOld, swapped, restoreState)
             if (rolledBack) {
                 RestoreStateStore.clear(stateFile)
+                cleanupRollbackArchive(rollbackArchive)
                 try {
                     fs.deleteRecursively(stagingDir.absolutePath)
                 } catch (_: Exception) {
@@ -1597,8 +1679,18 @@ class OperationRegistry(
             val rolledBack = rollbackSwap(fs, targetDir, oldBackup, stagedPkg, movedOld, swapped, restoreState)
             if (rolledBack) {
                 RestoreStateStore.clear(stateFile)
+                cleanupRollbackArchive(rollbackArchive)
             }
             throw OperationException("RESTORE_FAILED", error.message ?: error.javaClass.simpleName)
+        }
+    }
+
+    private fun cleanupRollbackArchive(archive: File?) {
+        val dir = archive?.parentFile ?: return
+        try {
+            fs.deleteRecursively(dir.absolutePath)
+        } catch (_: Exception) {
+            // best effort
         }
     }
 
@@ -1841,24 +1933,39 @@ class OperationRegistry(
             }
             return result
         }
-        val home = packageFromComponent(bestEffort(CommandBuilders.homeResolveActivity(), 5_000))
-        val defaultIme = packageFromComponent(bestEffort(CommandBuilders.settingsGetSecure("default_input_method"), 5_000))
-        val enabledImes = packagesFromComponents(bestEffort(CommandBuilders.imeList(), 5_000), '\n')
+        val unverified = LinkedHashSet<String>()
+        fun probe(argv: List<String>, label: String): GuardProbe {
+            val result = try {
+                val exec = executor.execute(argv, 5_000, outputCapBytes = 128 * 1024)
+                GuardProbe(if (exec.isSuccess) exec.stdoutText() else "", exec.isSuccess)
+            } catch (_: Exception) {
+                GuardProbe("", false)
+            }
+            if (!result.ok) unverified.add(label)
+            return result
+        }
+        val homeProbe = probe(CommandBuilders.homeResolveActivity(), "launcher")
+        val home = packageFromComponent(homeProbe.text)
+        if (homeProbe.ok && home == null) unverified.add("launcher")
+        val imeProbe = probe(CommandBuilders.settingsGetSecure("default_input_method"), "keyboard")
+        val defaultIme = packageFromComponent(imeProbe.text)
+        if (imeProbe.ok && defaultIme == null) unverified.add("keyboard")
+        val enabledImes = packagesFromComponents(probe(CommandBuilders.imeList(), "keyboards").text, '\n')
         val imeSet = LinkedHashSet<String>(enabledImes)
         defaultIme?.let { imeSet.add(it) }
-        val sms = packagesFromRole(bestEffort(CommandBuilders.roleHolders("android.app.role.SMS"), 5_000))
-        val smsSetting = packageFromComponent(bestEffort(CommandBuilders.settingsGetSecure("sms_default_application"), 5_000))
+        val sms = packagesFromRole(probe(CommandBuilders.roleHolders("android.app.role.SMS"), "SMS app").text)
+        val smsSetting = packageFromComponent(probe(CommandBuilders.settingsGetSecure("sms_default_application"), "SMS app").text)
         smsSetting?.let { sms.add(it) }
-        val dialer = packagesFromRole(bestEffort(CommandBuilders.roleHolders("android.app.role.DIALER"), 5_000))
-        val dialerSetting = packageFromComponent(bestEffort(CommandBuilders.settingsGetSecure("dialer_default_application"), 5_000))
+        val dialer = packagesFromRole(probe(CommandBuilders.roleHolders("android.app.role.DIALER"), "dialer").text)
+        val dialerSetting = packageFromComponent(probe(CommandBuilders.settingsGetSecure("dialer_default_application"), "dialer").text)
         dialerSetting?.let { dialer.add(it) }
         val admins = LinkedHashSet<String>()
-        for (match in packageRegex.findAll(bestEffort(CommandBuilders.dpmList(), 5_000))) admins.add(match.value)
+        for (match in packageRegex.findAll(probe(CommandBuilders.dpmList(), "device admins").text)) admins.add(match.value)
         val accessibility = packagesFromComponents(
-            bestEffort(CommandBuilders.settingsGetSecure("enabled_accessibility_services"), 5_000),
+            probe(CommandBuilders.settingsGetSecure("enabled_accessibility_services"), "accessibility").text,
             ':',
         )
-        val vpn = packageFromComponent(bestEffort(CommandBuilders.settingsGetSecure("always_on_vpn_app"), 5_000))
+        val vpn = packageFromComponent(probe(CommandBuilders.settingsGetSecure("always_on_vpn_app"), "VPN").text)
         return DynamicGuards(
             launcherPackages = home?.let { setOf(it) } ?: emptySet(),
             inputMethodPackages = imeSet,
@@ -1868,8 +1975,11 @@ class OperationRegistry(
             deviceAdminPackages = admins,
             accessibilityPackages = accessibility,
             alwaysOnVpnPackage = vpn,
+            unverified = unverified,
         )
     }
+
+    private data class GuardProbe(val text: String, val ok: Boolean)
 
     private fun safetyConfirmFor(pkg: String): String? {
         val decision = PackageSafety.check(pkg, readGuards())
@@ -1964,6 +2074,7 @@ class OperationRegistry(
 
     companion object {
         const val ROLLBACK_MARGIN_BYTES = 64L * 1024 * 1024
+        const val MAX_BACKUP_BYTES = 4L * 1024 * 1024 * 1024
 
         fun estimateDirectoryBytes(path: String): Long {
             val root = File(path)
