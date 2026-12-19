@@ -225,6 +225,106 @@ class LinkTransferTest {
     }
 
     @Test
+    fun retryAfterLostDoneReplaysTheCommittedFile() {
+        val root = temp.newFolder("idempotent")
+        val bytes = "only-one-copy".toByteArray()
+        val offer = offer("take.mp4", bytes)
+
+        val first = LinkTransferReceiver(root)
+        first.begin(offer)
+        sendAll(first, offer, bytes)
+        assertEquals("take.mp4", first.complete(offer.transferId, offer.sha256).relativePath)
+
+        // The sender never saw done and retries the same offer on a new session.
+        val retry = LinkTransferReceiver(root)
+        val begin = retry.begin(offer)
+        assertEquals(bytes.size.toLong(), begin.acceptedOffset)
+        assertEquals("take.mp4", begin.finalRelativePath)
+        // No chunks are sent: the accepted offset is the full size.
+        val replay = retry.complete(offer.transferId, offer.sha256)
+        assertEquals("take.mp4", replay.relativePath)
+        assertArrayEquals(bytes, replay.file.readBytes())
+        assertEquals(1, root.listFiles()!!.count { it.isFile && it.name.startsWith("take") })
+        assertFalse(File(root, "take (2).mp4").exists())
+    }
+
+    @Test
+    fun doneLedgerDoesNotReplayADifferentPayload() {
+        val root = temp.newFolder("idempotent-mismatch")
+        val firstBytes = "first".toByteArray()
+        val offer = offer("data.bin", firstBytes)
+        val receiver = LinkTransferReceiver(root)
+        receiver.begin(offer)
+        sendAll(receiver, offer, firstBytes)
+        receiver.complete(offer.transferId, offer.sha256)
+
+        val otherBytes = "other".toByteArray()
+        val reused = OfferMessage(
+            transferId = offer.transferId,
+            name = "data.bin",
+            size = otherBytes.size.toLong(),
+            sha256 = Hashes.sha256Hex(otherBytes),
+            kind = "file",
+            bundleId = null,
+        )
+        val retry = LinkTransferReceiver(root)
+        assertEquals(0L, retry.begin(reused).acceptedOffset)
+        sendAll(retry, reused, otherBytes)
+        val completed = retry.complete(reused.transferId, reused.sha256)
+        assertEquals("data (2).bin", completed.relativePath)
+        assertArrayEquals(firstBytes, File(root, "data.bin").readBytes())
+        assertArrayEquals(otherBytes, File(root, "data (2).bin").readBytes())
+    }
+
+    @Test
+    fun doneLedgerIsDroppedWhenTheCommittedFileIsGone() {
+        val root = temp.newFolder("idempotent-deleted")
+        val bytes = "delete-me".toByteArray()
+        val offer = offer("gone.txt", bytes)
+        val receiver = LinkTransferReceiver(root)
+        receiver.begin(offer)
+        sendAll(receiver, offer, bytes)
+        receiver.complete(offer.transferId, offer.sha256)
+        assertTrue(File(root, "gone.txt").delete())
+
+        val retry = LinkTransferReceiver(root)
+        assertEquals(0L, retry.begin(offer).acceptedOffset)
+        retry.cancel(offer.transferId)
+    }
+
+    @Test
+    fun longFileNamesAreTruncatedOnCharacterBoundaries() {
+        val sanitized = LinkPaths.sanitizeFileName("x".repeat(400) + ".mp4")
+        assertTrue(sanitized.toByteArray(Charsets.UTF_8).size <= LinkPaths.MAX_NAME_BYTES)
+        assertTrue(sanitized.endsWith(".mp4"))
+
+        val truncated = LinkPaths.sanitizeFileName("😀".repeat(100) + ".txt")
+        assertTrue(truncated.toByteArray(Charsets.UTF_8).size <= LinkPaths.MAX_NAME_BYTES)
+        assertEquals(truncated, String(truncated.toByteArray(Charsets.UTF_8), Charsets.UTF_8))
+        assertTrue(truncated.endsWith(".txt"))
+
+        val member = LinkPaths.validateBundleMemberName("frames/" + "y".repeat(400) + "/001.jpg")
+        assertTrue(member.length <= LinkPaths.MAX_BUNDLE_PATH_CHARS)
+        assertThrows(TransferPathException::class.java) {
+            LinkPaths.validateBundleMemberName((1..40).joinToString("/") { "d$it" })
+        }
+    }
+
+    @Test
+    fun longOfferedNameStillCommits() {
+        val root = temp.newFolder("long-name")
+        val bytes = "long".toByteArray()
+        val offer = offer("z".repeat(300) + ".bin", bytes)
+        val receiver = LinkTransferReceiver(root)
+        val begin = receiver.begin(offer)
+        assertTrue(begin.finalRelativePath.toByteArray(Charsets.UTF_8).size <= LinkPaths.MAX_NAME_BYTES)
+        sendAll(receiver, offer, bytes)
+        val completed = receiver.complete(offer.transferId, offer.sha256)
+        assertTrue(completed.file.isFile)
+        assertArrayEquals(bytes, completed.file.readBytes())
+    }
+
+    @Test
     fun senderChecksOffsetsAndComputesSha() {
         val bytes = "payload".toByteArray()
         val offer = offer("p.bin", bytes)
@@ -397,6 +497,19 @@ class LinkTransferTest {
         val started = System.currentTimeMillis()
         assertFalse(broker.request("offer-3", 50))
         assertTrue(System.currentTimeMillis() - started >= 40)
+    }
+
+    @Test
+    fun incomingOfferBrokerBoundsPendingOffers() {
+        val broker = IncomingOfferBroker(maxPending = 1)
+        val first = CompletableFuture<Boolean>()
+        val thread = Thread { first.complete(broker.request("offer-a", 2_000)) }
+        thread.start()
+        waitForPending(broker, "offer-a")
+        assertFalse(broker.request("offer-b", 50))
+        assertTrue(broker.resolve("offer-a", true))
+        thread.join(2_000)
+        assertTrue(first.get(1, TimeUnit.SECONDS))
     }
 
     private fun waitForPending(broker: IncomingOfferBroker, transferId: String) {

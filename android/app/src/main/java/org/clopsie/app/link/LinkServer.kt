@@ -7,22 +7,25 @@ import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
 import kotlin.concurrent.thread
 
 sealed interface PairingAttemptDecision {
-    data class Ready(val password: String) : PairingAttemptDecision
+    data class Ready(val password: String, val attemptId: Long) : PairingAttemptDecision
     data class Rejected(val reason: String) : PairingAttemptDecision
 }
 
 interface LinkServerCallbacks {
     /** Reserve one SPAKE2 attempt against the active one-time invite. */
-    fun beginPairingAttempt(passwordKind: String): PairingAttemptDecision
-    /** A SPAKE2 attempt failed; consume an attempt / expire the invite. */
-    fun failPairingAttempt()
+    fun beginPairingAttempt(passwordKind: String, source: String): PairingAttemptDecision
+    /** A SPAKE2 guess failed; consume an attempt / expire the invite. */
+    fun failPairingAttempt(attemptId: Long, source: String)
+    /** An attempt ended without a guess (malformed, timeout, I/O); release it uncounted. */
+    fun abortPairingAttempt(attemptId: Long)
     /** Consume the invite after both SPAKE2 confirmation MACs verified. */
-    fun consumePairingInvite(): Boolean
+    fun consumePairingInvite(attemptId: Long): Boolean
     fun onPeerPaired(peer: PairedPeer)
     fun onPairingSas(peer: PairedPeer, sas: String)
     /** Blocking: true accepts the offer, false declines/times out. */
@@ -47,11 +50,11 @@ class LinkServer(
     private val incomingRoot: File,
     private val callbacks: LinkServerCallbacks,
 ) {
-    private val executor = Executors.newCachedThreadPool { runnable ->
-        Thread(runnable, "clopsie-link-session").apply { isDaemon = true }
-    }
+    private var executor = newExecutor()
     private val connections: MutableSet<SSLSocket> = ConcurrentHashMap.newKeySet()
     private val connectionFingerprints = ConcurrentHashMap<SSLSocket, String>()
+    private val connectionCount = AtomicInteger()
+    private val sourceConnections = ConcurrentHashMap<String, AtomicInteger>()
 
     @Volatile
     private var running = false
@@ -62,6 +65,8 @@ class LinkServer(
     @Synchronized
     fun start(port: Int = LinkProtocol.DEFAULT_PORT) {
         if (running) return
+        // stop() shuts the pool down; a later start needs a fresh one.
+        if (executor.isShutdown) executor = newExecutor()
         val tls = LinkCrypto.newTlsContext(
             identity = localIdentity.identity,
             expectedPeerFingerprints = emptySet(),
@@ -130,11 +135,22 @@ class LinkServer(
         while (running) {
             try {
                 val client = socket.accept() as SSLSocket
+                val source = sourceOf(client)
+                if (!admitConnection(source)) {
+                    // Bound slow or hostile peers instead of growing threads and memory.
+                    try {
+                        client.close()
+                    } catch (_: IOException) {
+                        // ignore
+                    }
+                    continue
+                }
                 connections.add(client)
                 try {
-                    executor.execute { handleConnection(client) }
+                    executor.execute { handleConnection(client, source) }
                 } catch (_: Exception) {
                     connections.remove(client)
+                    releaseConnection(source)
                     try {
                         client.close()
                     } catch (_: IOException) {
@@ -142,19 +158,53 @@ class LinkServer(
                     }
                 }
             } catch (error: Exception) {
-                if (running) {
-                    callbacks.onServerError("Link accept failed: ${error.message ?: error.javaClass.simpleName}")
-                } else {
+                if (!running) break
+                callbacks.onServerError("Link accept failed: ${error.message ?: error.javaClass.simpleName}")
+                // Avoid a hot loop when accept keeps failing (for example fd exhaustion).
+                try {
+                    Thread.sleep(ACCEPT_ERROR_BACKOFF_MS)
+                } catch (_: InterruptedException) {
                     break
                 }
             }
         }
     }
 
-    private fun handleConnection(socket: SSLSocket) {
+    private fun newExecutor() = Executors.newCachedThreadPool { runnable ->
+        Thread(runnable, "clopsie-link-session").apply { isDaemon = true }
+    }
+
+    private fun sourceOf(socket: SSLSocket): String = try {
+        socket.inetAddress?.hostAddress ?: UNKNOWN_SOURCE
+    } catch (_: Exception) {
+        UNKNOWN_SOURCE
+    }
+
+    private fun admitConnection(source: String): Boolean {
+        if (connectionCount.incrementAndGet() > MAX_CONNECTIONS) {
+            connectionCount.decrementAndGet()
+            return false
+        }
+        val perSource = sourceConnections.computeIfAbsent(source) { AtomicInteger() }
+        if (perSource.incrementAndGet() > MAX_CONNECTIONS_PER_SOURCE) {
+            perSource.decrementAndGet()
+            connectionCount.decrementAndGet()
+            return false
+        }
+        return true
+    }
+
+    private fun releaseConnection(source: String) {
+        connectionCount.decrementAndGet()
+        val perSource = sourceConnections[source] ?: return
+        if (perSource.decrementAndGet() <= 0) sourceConnections.remove(source, perSource)
+    }
+
+    private fun handleConnection(socket: SSLSocket, source: String) {
         var connection: LinkConnection? = null
         var receiver: LinkTransferReceiver? = null
         var peer: PairedPeer? = null
+        var pairingAttemptId: Long? = null
         try {
             socket.soTimeout = HANDSHAKE_TIMEOUT_MS
             socket.startHandshake()
@@ -257,12 +307,13 @@ class LinkServer(
                     )
                     return
                 }
-                val decision = callbacks.beginPairingAttempt(request.passwordKind ?: "code")
+                val decision = callbacks.beginPairingAttempt(request.passwordKind ?: "code", source)
                 if (decision is PairingAttemptDecision.Rejected) {
                     conn.send(PairRejectMessage(localDevice, localFingerprint, decision.reason))
                     return
                 }
                 val attempt = decision as PairingAttemptDecision.Ready
+                pairingAttemptId = attempt.attemptId
                 val spake2 = try {
                     Spake2Session(
                         role = "B",
@@ -272,7 +323,9 @@ class LinkServer(
                         aad = LinkSpake2.pairingAad(remoteFingerprint, localFingerprint).toByteArray(Charsets.UTF_8),
                     ).also { it.finish(request.message) }
                 } catch (error: Exception) {
-                    callbacks.failPairingAttempt()
+                    // A malformed SPAKE2 share is not a password guess.
+                    callbacks.abortPairingAttempt(attempt.attemptId)
+                    pairingAttemptId = null
                     conn.send(
                         PairRejectMessage(
                             localDevice,
@@ -291,21 +344,26 @@ class LinkServer(
                     null
                 }
                 if (confirmFrame == null) {
-                    callbacks.failPairingAttempt()
+                    callbacks.abortPairingAttempt(attempt.attemptId)
+                    pairingAttemptId = null
                     return
                 }
                 val confirm = (confirmFrame as? LinkFrame.Json)?.message as? PairConfirmMessage
                 if (confirm == null) {
-                    callbacks.failPairingAttempt()
+                    callbacks.abortPairingAttempt(attempt.attemptId)
+                    pairingAttemptId = null
                     conn.send(PairRejectMessage(localDevice, localFingerprint, "SPAKE2 confirmation required"))
                     return
                 }
                 if (!spake2.verifyConfirmation("A", confirm.mac)) {
-                    callbacks.failPairingAttempt()
+                    callbacks.failPairingAttempt(attempt.attemptId, source)
+                    pairingAttemptId = null
                     conn.send(PairRejectMessage(localDevice, localFingerprint, "pairing confirmation failed"))
                     return
                 }
-                if (!callbacks.consumePairingInvite()) {
+                val consumed = callbacks.consumePairingInvite(attempt.attemptId)
+                pairingAttemptId = null
+                if (!consumed) {
                     conn.send(PairRejectMessage(localDevice, localFingerprint, "no active pairing code"))
                     return
                 }
@@ -339,7 +397,9 @@ class LinkServer(
             }
             val activePeer: PairedPeer = pairedPeer ?: return
             peer = activePeer
-            conn.setReadTimeout(0)
+            // An authorized session still gets an idle deadline; a peer that
+            // goes silent is disconnected instead of holding a thread forever.
+            conn.setReadTimeout(IDLE_SESSION_TIMEOUT_MS)
 
             val transferReceiver = LinkTransferReceiver(incomingRoot)
             receiver = transferReceiver
@@ -361,6 +421,10 @@ class LinkServer(
                         is OfferMessage -> {
                             if (offers.containsKey(message.transferId)) {
                                 val reason = "transfer ${message.transferId} is already active"
+                                callbacks.onTransferFailed(activePeer, message.transferId, reason)
+                                conn.send(RejectMessage(message.transferId, reason))
+                            } else if (offers.size >= MAX_ACTIVE_OFFERS_PER_SESSION) {
+                                val reason = "too many active transfers on this session"
                                 callbacks.onTransferFailed(activePeer, message.transferId, reason)
                                 conn.send(RejectMessage(message.transferId, reason))
                             } else {
@@ -453,6 +517,13 @@ class LinkServer(
                 callbacks.onServerError(error.message ?: error.javaClass.simpleName)
             }
         } finally {
+            pairingAttemptId?.let { attemptId ->
+                try {
+                    callbacks.abortPairingAttempt(attemptId)
+                } catch (_: Exception) {
+                    // ignore
+                }
+            }
             try {
                 receiver?.suspendAll()
             } catch (_: Exception) {
@@ -470,11 +541,19 @@ class LinkServer(
             }
             connections.remove(socket)
             connectionFingerprints.remove(socket)
+            releaseConnection(source)
         }
     }
 
     companion object {
         private const val HANDSHAKE_TIMEOUT_MS = 10_000
         private const val PAIRING_WINDOW_MS = 30_000
+        /** Idle deadline between frames on an authorized session. */
+        private const val IDLE_SESSION_TIMEOUT_MS = 10 * 60 * 1000
+        private const val MAX_CONNECTIONS = 16
+        private const val MAX_CONNECTIONS_PER_SOURCE = 4
+        private const val MAX_ACTIVE_OFFERS_PER_SESSION = 4
+        private const val ACCEPT_ERROR_BACKOFF_MS = 200L
+        private const val UNKNOWN_SOURCE = "unknown"
     }
 }

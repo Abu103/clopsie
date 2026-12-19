@@ -353,9 +353,9 @@ fun SettingsScreen(graph: AppGraph) {
                     }
                 }
                 Text(
-                    text = "When recording with Shizuku or root ready, Clopsie also reads touchscreen getevent " +
-                        "events for raw taps, long presses, swipes, and scrolls, and merges matching accessibility " +
-                        "events into one merged event.",
+                    text = "When Interaction capture is on and Shizuku or root is ready, Clopsie also reads " +
+                        "touchscreen getevent events for raw taps, long presses, swipes, and scrolls, and merges " +
+                        "matching accessibility events into one merged event.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -534,7 +534,8 @@ fun SettingsScreen(graph: AppGraph) {
                 Text(
                     text = "• No microphone track: privileged screenrecord is always silent; capture.json records " +
                         "audio=false and the AREC sidecar explains the gap.\n" +
-                        "• Quality: --size and --bit-rate come from the chosen RecordingProfile scaling, with --time-limit 0.\n" +
+                        "• Quality: --size and --bit-rate come from the chosen RecordingProfile scaling, with " +
+                        "--time-limit 180 seconds.\n" +
                         "• Segments: some Android versions cap a single screenrecord invocation. If one ends on its own " +
                         "after 60 seconds or more while still recording, Clopsie chains recording-part-N.mp4 segments " +
                         "and lists them in capture.json and recording.arec.\n" +
@@ -542,9 +543,10 @@ fun SettingsScreen(graph: AppGraph) {
                         "/sdcard/Movies/Clopsie and copies into app storage. Part 1 is published to Movies/Clopsie.\n" +
                         "• Link: a recording bundle sends recording.mp4 (part 1), any later recording-part-N.mp4 " +
                         "segments, and the AREC sidecars.\n" +
-                        "• Raw input: when Shizuku or root is ready during a recording, Clopsie runs getevent -lt " +
-                        "only for selected touchscreen devices and maps taps, long presses, swipes, and scrolls to " +
-                        "screen coordinates. Accessibility and raw events for the same gesture are merged.\n" +
+                        "• Raw input: when Interaction capture is on and Shizuku or root is ready during a " +
+                        "recording, Clopsie runs getevent -lt only for selected touchscreen devices and maps taps, " +
+                        "long presses, swipes, and scrolls to screen coordinates. Accessibility and raw events for " +
+                        "the same gesture are merged.\n" +
                         "• Stop: pkill -INT screenrecord, falling back to killall -INT screenrecord.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

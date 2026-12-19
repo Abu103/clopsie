@@ -322,6 +322,39 @@ object RecordingCommandPolicy {
     }
 }
 
+/**
+ * Tracks remote `screenrecord` segments produced by the Shizuku backend so the
+ * only copy is never deleted: the remote directory may be removed only after
+ * every produced segment has a verified local copy. A failed copy leaves the
+ * segment unverified, and the remote originals are kept.
+ */
+class RemoteSegmentLedger {
+    private var produced = 0
+    private var verified = 0
+
+    @Synchronized
+    fun onSegmentProduced() {
+        produced += 1
+    }
+
+    @Synchronized
+    fun onCopyVerified() {
+        verified += 1
+    }
+
+    @Synchronized
+    fun unverifiedSegments(): Int = (produced - verified).coerceAtLeast(0)
+
+    @Synchronized
+    fun canRemoveRemote(): Boolean = unverifiedSegments() == 0
+
+    @Synchronized
+    fun reset() {
+        produced = 0
+        verified = 0
+    }
+}
+
 object SegmentDecisions {
     /**
      * True when a `screenrecord` process that ended on its own ran long enough

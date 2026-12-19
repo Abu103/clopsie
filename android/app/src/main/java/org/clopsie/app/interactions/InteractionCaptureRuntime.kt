@@ -41,7 +41,13 @@ class InteractionCaptureRuntime(
     ): InteractionCaptureSession {
         val accessibilityActive = interactionCaptureSetting &&
             InteractionAccessibilityService.isEnabled(appContext)
-        val rawBackend = resolveRawBackend(recordingBackend)
+        // Every source, including privileged raw getevent, is gated on the setting.
+        val rawBackend = InteractionCapturePolicy.rawBackend(
+            interactionCaptureSetting = interactionCaptureSetting,
+            recordingBackend = recordingBackend,
+            shizukuReady = privilege.shizukuStatus.value == ShizukuStatus.READY,
+            rootReady = privilege.rootStatus.value.isReady,
+        )
         val session = InteractionCaptureSession(
             appContext = appContext,
             privilege = privilege,
@@ -78,15 +84,6 @@ class InteractionCaptureRuntime(
     fun onAccessibilitySignal(signal: AccessibilitySignal) {
         activeSession?.onAccessibilitySignal(signal)
     }
-
-    private fun resolveRawBackend(recordingBackend: EffectiveBackend): EffectiveBackend? {
-        if (recordingBackend.isPrivileged) return recordingBackend
-        return when {
-            privilege.shizukuStatus.value == ShizukuStatus.READY -> EffectiveBackend.SHIZUKU
-            privilege.rootStatus.value.isReady -> EffectiveBackend.ROOT
-            else -> null
-        }
-    }
 }
 
 class InteractionCaptureSession internal constructor(
@@ -120,7 +117,7 @@ class InteractionCaptureSession internal constructor(
                     "service is not enabled in Android Accessibility settings.",
             )
         }
-        if (rawBackend == null) {
+        if (rawBackend == null && accessibilityRequested) {
             notes.add("Privileged raw input capture is unavailable because neither Shizuku nor root is ready.")
         }
     }

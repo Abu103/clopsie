@@ -109,8 +109,8 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
     private val _state = MutableStateFlow(LinkUiState())
     val state: StateFlow<LinkUiState> = _state.asStateFlow()
 
-    private val pairingLock = Any()
-    private var pendingPairing: PendingPairing? = null
+    private val pairingGate = LinkPairingGate()
+    private val pairingStateLock = Any()
     private val offerBroker = IncomingOfferBroker()
 
     private val discovered = ConcurrentHashMap<String, DiscoveredPeer>()
@@ -119,12 +119,6 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
     private var serverActive = false
     private var server: LinkServer? = null
     private var nsd: LinkNsdDiscovery? = null
-
-    private data class PendingPairing(
-        val code: String,
-        val expiresAtMs: Long,
-        var attempts: Int = 0,
-    )
 
     init {
         scope.launch { ensureInitializedBlocking() }
@@ -260,36 +254,40 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
         serverActive = false
         discovered.clear()
         offerBroker.cancelAll()
-        synchronized(pairingLock) { pendingPairing = null }
-        updateState {
-            it.copy(
-                serviceActive = false,
-                serverRunning = false,
-                discoveredPeers = emptyList(),
-                pendingOffers = emptyList(),
-                pairingCode = null,
-                pairingExpiresAtMs = 0L,
-                nsdStatus = null,
-            )
+        synchronized(pairingStateLock) {
+            pairingGate.clear()
+            updateState {
+                it.copy(
+                    serviceActive = false,
+                    serverRunning = false,
+                    discoveredPeers = emptyList(),
+                    pendingOffers = emptyList(),
+                    pairingCode = null,
+                    pairingExpiresAtMs = 0L,
+                    nsdStatus = null,
+                )
+            }
         }
     }
 
     /** Called by LinkService on Android's six-hour dataSync foreground limit. */
     fun onServiceTimeout(message: String) {
         offerBroker.cancelAll()
-        synchronized(pairingLock) { pendingPairing = null }
-        updateState {
-            it.copy(
-                serviceActive = false,
-                serverRunning = false,
-                discoveredPeers = emptyList(),
-                pendingOffers = emptyList(),
-                pairingCode = null,
-                pairingExpiresAtMs = 0L,
-                serviceLimitReached = true,
-                serviceLimitMessage = message,
-                lastOperationError = message,
-            )
+        synchronized(pairingStateLock) {
+            pairingGate.clear()
+            updateState {
+                it.copy(
+                    serviceActive = false,
+                    serverRunning = false,
+                    discoveredPeers = emptyList(),
+                    pendingOffers = emptyList(),
+                    pairingCode = null,
+                    pairingExpiresAtMs = 0L,
+                    serviceLimitReached = true,
+                    serviceLimitMessage = message,
+                    lastOperationError = message,
+                )
+            }
         }
     }
 
@@ -309,65 +307,60 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
     fun createPairingCode(): String {
         val code = (100_000 + SecureRandom().nextInt(900_000)).toString()
         val expiresAt = System.currentTimeMillis() + PAIRING_CODE_VALIDITY_MS
-        synchronized(pairingLock) {
-            pendingPairing = PendingPairing(code, expiresAt)
-        }
-        updateState {
-            it.copy(
-                pairingCode = code,
-                pairingExpiresAtMs = expiresAt,
-                lastOperationError = null,
-            )
+        synchronized(pairingStateLock) {
+            pairingGate.newInvite(code, expiresAt)
+            updateState {
+                it.copy(
+                    pairingCode = code,
+                    pairingExpiresAtMs = expiresAt,
+                    lastOperationError = null,
+                )
+            }
         }
         return code
     }
 
-    private fun clearPairingCodeLocked() {
-        pendingPairing = null
-        updateState { it.copy(pairingCode = null, pairingExpiresAtMs = 0L) }
-    }
-
-    override fun beginPairingAttempt(passwordKind: String): PairingAttemptDecision {
-        val now = System.currentTimeMillis()
-        synchronized(pairingLock) {
-            val pending = pendingPairing
-                ?: return PairingAttemptDecision.Rejected("No active pairing code")
-            if (now > pending.expiresAtMs) {
-                clearPairingCodeLocked()
-                return PairingAttemptDecision.Rejected("Pairing code expired")
-            }
-            if (pending.attempts >= MAX_PAIRING_ATTEMPTS) {
-                clearPairingCodeLocked()
-                return PairingAttemptDecision.Rejected("Too many pairing attempts")
-            }
-            if (passwordKind != "code") {
-                return PairingAttemptDecision.Rejected("No active pairing secret")
-            }
-            pending.attempts += 1
-            return PairingAttemptDecision.Ready(pending.code)
+    /** Reflect an invite the gate cleared (expired, exhausted, or consumed). Caller holds the lock. */
+    private fun syncPairingStateLocked() {
+        val invite = pairingGate.activeInvite()
+        updateState {
+            it.copy(
+                pairingCode = invite?.code,
+                pairingExpiresAtMs = invite?.expiresAtMs ?: 0L,
+            )
         }
     }
 
-    override fun failPairingAttempt() {
-        val now = System.currentTimeMillis()
-        synchronized(pairingLock) {
-            val pending = pendingPairing ?: return
-            if (now > pending.expiresAtMs || pending.attempts >= MAX_PAIRING_ATTEMPTS) {
-                clearPairingCodeLocked()
+    override fun beginPairingAttempt(passwordKind: String, source: String): PairingAttemptDecision {
+        synchronized(pairingStateLock) {
+            val decision = pairingGate.begin(System.currentTimeMillis(), passwordKind, source)
+            if (pairingGate.activeInvite() == null) syncPairingStateLocked()
+            return when (decision) {
+                is LinkPairingGate.Decision.Ready ->
+                    PairingAttemptDecision.Ready(decision.code, decision.attemptId)
+                is LinkPairingGate.Decision.Rejected ->
+                    PairingAttemptDecision.Rejected(decision.reason)
             }
         }
     }
 
-    override fun consumePairingInvite(): Boolean {
-        val now = System.currentTimeMillis()
-        synchronized(pairingLock) {
-            val pending = pendingPairing ?: return false
-            if (now > pending.expiresAtMs) {
-                clearPairingCodeLocked()
-                return false
-            }
-            clearPairingCodeLocked()
-            return true
+    override fun failPairingAttempt(attemptId: Long, source: String) {
+        synchronized(pairingStateLock) {
+            pairingGate.failedGuess(attemptId, System.currentTimeMillis(), source)
+            syncPairingStateLocked()
+        }
+    }
+
+    override fun abortPairingAttempt(attemptId: Long) {
+        // No UI change: the invite stays active.
+        pairingGate.abort(attemptId)
+    }
+
+    override fun consumePairingInvite(attemptId: Long): Boolean {
+        synchronized(pairingStateLock) {
+            val consumed = pairingGate.consume(attemptId, System.currentTimeMillis())
+            syncPairingStateLocked()
+            return consumed
         }
     }
 
@@ -659,12 +652,20 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
             bundleId = offer.bundleId,
             expiresAtMs = System.currentTimeMillis() + LinkInboxLimits.OFFER_DECISION_TIMEOUT_MS,
         )
+        var admitted = false
         updateState { state ->
-            state.copy(
-                pendingOffers = state.pendingOffers.filterNot { it.transferId == offer.transferId } + pending,
-                lastOperationError = null,
-            )
+            val duplicate = state.pendingOffers.any { it.transferId == offer.transferId }
+            if (duplicate || state.pendingOffers.size >= LinkInboxLimits.MAX_PENDING_OFFERS) {
+                state
+            } else {
+                admitted = true
+                state.copy(
+                    pendingOffers = state.pendingOffers + pending,
+                    lastOperationError = null,
+                )
+            }
         }
+        if (!admitted) return false
         return try {
             offerBroker.request(offer.transferId, LinkInboxLimits.OFFER_DECISION_TIMEOUT_MS)
         } finally {
@@ -901,7 +902,6 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
 
     companion object {
         private const val PAIRING_CODE_VALIDITY_MS = 10 * 60 * 1000L
-        private const val MAX_PAIRING_ATTEMPTS = 5
         private const val MAX_MESSAGES = 100
         private const val MAX_TRANSFERS = 100
 

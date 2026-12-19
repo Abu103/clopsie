@@ -80,8 +80,18 @@ class LinkService : Service() {
             }
             return START_NOT_STICKY
         }
+        if (lifecycle.onStartCommand(intentPresent = intent != null) == LinkServiceStartDecision.STOP) {
+            // Sticky restart without user intent: never resume listening silently.
+            stopRequested = true
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } catch (_: Exception) {
+                // service may not be in the foreground
+            }
+            stopSelf()
+            return START_NOT_STICKY
+        }
         stopRequested = false
-        lifecycle.onStart()
         startForegroundCompat(buildNotification("Starting Link listener on port ${LinkProtocol.DEFAULT_PORT}…"))
         // Engine startup binds sockets, reads identity files and queries network interfaces; keep it
         // off the main thread and report the outcome back to the service lifecycle.
@@ -104,7 +114,7 @@ class LinkService : Service() {
                 }
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     @SuppressLint("NotificationPermission")

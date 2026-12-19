@@ -40,6 +40,21 @@ class LinkServiceTimeoutTest {
     }
 
     @Test
+    fun stickyRestartWithoutIntentStopsInsteadOfListening() {
+        val host = FakeHost()
+        val lifecycle = LinkServiceLifecycle(host)
+        assertEquals(
+            LinkServiceStartDecision.START,
+            lifecycle.onStartCommand(intentPresent = true),
+        )
+        assertEquals(
+            LinkServiceStartDecision.STOP,
+            lifecycle.onStartCommand(intentPresent = false),
+        )
+        assertEquals(0L, lifecycle.elapsedMs())
+    }
+
+    @Test
     fun onStartClearsTimedOutStateAndTracksElapsed() {
         val host = FakeHost()
         var now = 0L
