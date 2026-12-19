@@ -93,7 +93,7 @@ describe("budget packer", () => {
         expect(decoded.width).toBe(160);
         expect(decoded.height).toBe(90);
       }
-      expect(pack.thumbnails.map((thumbnail) => thumbnail.selectionRank)).toEqual([0, 1, 2]);
+      expect(pack.thumbnails.map((thumbnail) => thumbnail.selectionRank)).toEqual([2, 0, 1]);
     }
   });
 

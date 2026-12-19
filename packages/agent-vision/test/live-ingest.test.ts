@@ -106,7 +106,7 @@ describe("live ingest from Agent Bridge messages", () => {
   });
 
   it("validates bridge messages, snapshots, screenshots, and audio", () => {
-    const ingest = new LiveIngest({ maxSnapshotNodes: 2, maxScreenshotBytes: 500 });
+    const ingest = new LiveIngest({ maxSnapshotNodes: 2, maxScreenshotBytes: 5000 });
     expect(ingest.pushBridgeMessage({ type: "ping", nonce: "x" })).toEqual({ kind: "ignored" });
     expect(() => ingest.pushBridgeMessage({ type: "bogus" })).toThrow(VisionError);
     expect(() => ingest.pushBridgeMessage({ type: "snapshot", seq: -1, timestamp: 0, package: "p", screen: { width: 1, height: 1 }, nodes: [] })).toThrow(VisionError);
@@ -119,7 +119,7 @@ describe("live ingest from Agent Bridge messages", () => {
 
     expect(() => ingest.pushBridgeMessage(screenshot(3, 100, "not-base64!!"))).toThrowError(/base64/);
     expect(() => ingest.pushBridgeMessage(screenshot(3, 100, jpegBase64([0, 0, 0]), 8, 8))).toThrowError(/dimensions/);
-    expect(() => ingest.pushBridgeMessage(screenshot(3, 100, Buffer.alloc(800).toString("base64")))).toThrowError(/specified|exceeds|limit/);
+    expect(() => new LiveIngest({ maxScreenshotBytes: 500 }).pushBridgeMessage(screenshot(3, 100, Buffer.alloc(800).toString("base64")))).toThrowError(/specified|exceeds|limit/);
     expect(() => ingest.pushAudio(tonePcm(10), { sampleRate: 8000 })).toThrowError(/16 kHz/);
     expect(() => ingest.pushAudio(new Uint8Array([1]), { tMs: 0 })).toThrowError(/even/);
     expect(() => ingest.pushTranscriptSegment({ startMs: 10, endMs: 5, text: "bad" })).toThrowError(/timestamps/);

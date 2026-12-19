@@ -302,7 +302,7 @@ describe("vision MCP server", () => {
     expect(astraStructured.request.thumbnails[0].dataBase64.startsWith("[omitted ")).toBe(true);
     expect(astraStructured.request.tool_calls[0].name).toBe("video_read");
     expect(astraStructured.request.tool_calls[0].arguments.input_video_reference.id).toBe("sample-rec");
-    expect(textOf(astraPlan)).toContain("Nothing was sent");
+    expect(textOf(astraPlan)).toContain("Nothing is sent");
 
     const geminiPlan = await callTool(server, "vision_adapter_plan", { adapter: "gemini-live" });
     expect(geminiPlan.isError).toBe(false);

@@ -78,7 +78,16 @@ ${overrides.frameBody ?? ""}
 `;
 }
 
-function expectVisionError(error: unknown, code: string): VisionError {
+function expectVisionError(fnOrError: unknown, code: string): VisionError {
+  let error: unknown = fnOrError;
+  if (typeof fnOrError === "function") {
+    try {
+      (fnOrError as () => unknown)();
+      error = undefined;
+    } catch (caught) {
+      error = caught;
+    }
+  }
   expect(error).toBeInstanceOf(VisionError);
   expect((error as VisionError).code).toBe(code);
   return error as VisionError;

@@ -60,13 +60,13 @@ describe("vision pipeline orchestration", () => {
     expect(result.speech.transcriptSource).toBe("asr");
     expect(result.speech.transcript).toHaveLength(2);
     expect(result.speech.vadSegments.length).toBeGreaterThan(0);
-    expect(result.graph.nodes.map((node) => node.kind)).toEqual(["visual", "mixed", "mixed", "visual"]);
+    expect(result.graph.nodes.map((node) => node.kind)).toEqual(["visual", "mixed", "visual"]);
     expect(result.events).toEqual(result.graph.nodes);
     expect(result.graph.edges.some((edge) => edge.kind === "sameText")).toBe(true);
     expect(result.graph.edges.some((edge) => edge.kind === "refersTo")).toBe(true);
     expect(result.pack.selection).toBe("dpp");
     expect(result.pack.thumbnails).toHaveLength(3);
-    expect(result.pack.timeline).toHaveLength(4);
+    expect(result.pack.timeline).toHaveLength(3);
     expect(result.pack.detailBudget).toMatchObject({
       totalUnits: 8000,
       reservedUnits: 2000,

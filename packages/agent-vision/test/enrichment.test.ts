@@ -4,13 +4,12 @@ import { enrichAudio, enrichKeyframes } from "../src/enrichment.js";
 import {
   FakeAsrProvider,
   FakeOcrProvider,
-  FakeVadProvider,
   LocalCaptionProvider,
   LocalOcrProvider,
   NoopOcrProvider,
   type CaptionInput,
 } from "../src/providers.js";
-import { detectSpeechSegments, EnergyVadProvider, makeAudioChunk } from "../src/audio.js";
+import { detectSpeechSegments, EnergyVadProvider, FakeVadProvider, makeAudioChunk } from "../src/audio.js";
 import type { Keyframe } from "../src/gate.js";
 import type { TranscriptSegment, VisualFrame } from "../src/types.js";
 import { silencePcm, solidFrame, toneChunk, tonePcm } from "./helpers.js";
@@ -174,7 +173,8 @@ describe("VAD and streaming ASR enrichment", () => {
     });
     const chunks = [toneChunk(0, 500), toneChunk(500, 500)];
     const speech = await enrichAudio(chunks, { asrProvider: provider });
-    expect(speech.providers.asr).toBe("fake:asr");
+    expect(speech.asrProvider).toBe("fake:asr");
+    expect(speech.vadProvider).toBe("local:energy-vad");
     expect(speech.transcriptSource).toBe("asr");
     expect(speech.transcript.map((segment) => [segment.startMs, segment.endMs, segment.text, segment.source])).toEqual([
       [100, 600, "hello world", "asr"],
@@ -190,7 +190,7 @@ describe("VAD and streaming ASR enrichment", () => {
     const existing: TranscriptSegment[] = [{ startMs: 100, endMs: 900, text: "existing text", source: "transcript" }];
     const speech = await enrichAudio([], { existingTranscript: existing });
     expect(speech.transcriptSource).toBe("transcript");
-    expect(speech.providers.asr).toBe("none");
+    expect(speech.asrProvider).toBe("none");
     expect(speech.vadSegments).toEqual([]);
     expect(speech.transcript).toEqual([{ startMs: 100, endMs: 900, text: "existing text", source: "transcript" }]);
 

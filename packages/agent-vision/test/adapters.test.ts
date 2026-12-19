@@ -59,7 +59,7 @@ describe("Astra adapter", () => {
     expect(plan.kind).toBe("astra");
     expect(plan.uploads).toBe(true);
     expect(plan.explicitActionRequired).toBe(true);
-    expect(plan.stats).toMatchObject({ model: "astra-test", thumbnails: 5, audioMs: 1000, toolCalls: 1 });
+    expect(plan.stats).toMatchObject({ model: "astra-test", thumbnails: 5, audioMs: 1000, videoRead: true });
     const request = plan.request as AstraPreparedRequest;
     expect(request.adapter).toBe("astra");
     expect(request.model).toBe("astra-test");
