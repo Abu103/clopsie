@@ -6,4 +6,7 @@
     <files-path
         name="clopsie_files"
         path="recordings/" />
+    <files-path
+        name="clopsie_inbox"
+        path="link/inbox/" />
 </paths>

@@ -132,7 +132,10 @@ object LinkCrypto {
     val COMMON_NAME_OID: LongArray = longArrayOf(2, 5, 4, 3)
 
     fun normalizeFingerprint(fingerprint: String): String =
-        fingerprint.replace(":", "").replace(" ", "").lowercase().trim()
+        fingerprint.replace(Regex("[:\\s-]"), "").lowercase()
+
+    fun isValidFingerprint(fingerprint: String): Boolean =
+        Regex("^[0-9a-f]{64}$").matches(normalizeFingerprint(fingerprint))
 
     fun fingerprintOf(certificate: X509Certificate): String =
         Hashes.sha256Hex(certificate.encoded)

@@ -89,6 +89,32 @@ class LinkProtocolTest {
     }
 
     @Test
+    fun spake2ControlMessagesRoundTripAndAcceptContractAliases() {
+        val point = "04" + "11".repeat(64)
+        val spake2 = PairSpake2Message(device, "a".repeat(64), point, "secret")
+        assertEquals(spake2, LinkMessageCodec.decode(LinkMessageCodec.encode(spake2)))
+        val reply = PairSpake2ReplyMessage(device, "b".repeat(64), point)
+        assertEquals(reply, LinkMessageCodec.decode(LinkMessageCodec.encode(reply)))
+        val confirm = PairConfirmMessage("c".repeat(64))
+        assertEquals(confirm, LinkMessageCodec.decode(LinkMessageCodec.encode(confirm)))
+        val accept = PairAcceptMessage(device, "d".repeat(64), mac = "e".repeat(64))
+        assertEquals(accept, LinkMessageCodec.decode(LinkMessageCodec.encode(accept)))
+
+        val alias = LinkMessageCodec.decode(
+            """{"type":"pair.spake2","device":{"id":"d","name":"n","platform":"android","version":"1"},"fingerprint":"${"a".repeat(64)}","pA":"${point.uppercase()}"}""",
+        ) as PairSpake2Message
+        assertEquals(point, alias.message)
+        assertThrows(LinkProtocolException::class.java) {
+            LinkMessageCodec.decode("""{"type":"pair.confirm","mac":"short"}""")
+        }
+        assertThrows(LinkProtocolException::class.java) {
+            LinkMessageCodec.decode(
+                """{"type":"pair.spake2","device":{"id":"d","name":"n","platform":"android","version":"1"},"fingerprint":"${"a".repeat(64)}","message":"${"05" + "11".repeat(64)}"}""",
+            )
+        }
+    }
+
+    @Test
     fun jsonAndBinaryFramesRoundTripInSequence() {
         val out = ByteArrayOutputStream()
         val hello = HelloMessage(1, device, LinkProtocol.CAPABILITIES)

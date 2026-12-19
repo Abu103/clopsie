@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,6 +36,32 @@ class LinkService : Service() {
     @Volatile
     private var stopRequested = false
 
+    private val lifecycle = LinkServiceLifecycle(object : LinkServiceHost {
+        override fun markTimedOut(message: String) {
+            runtime.onServiceTimeout(message)
+        }
+
+        override fun stopEngineAsync() {
+            stopRequested = true
+            thread(name = "clopsie-link-timeout-stop", isDaemon = true) {
+                try {
+                    runtime.stopEngine()
+                } catch (_: Exception) {
+                    // Best effort during timeout teardown.
+                }
+            }
+        }
+
+        override fun stopForegroundAndSelf() {
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } catch (_: Exception) {
+                // service may already be detached
+            }
+            stopSelf()
+        }
+    })
+
     override fun onCreate() {
         super.onCreate()
         createChannel()
@@ -42,6 +69,7 @@ class LinkService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            lifecycle.onStopRequested()
             stopRequested = true
             scope.launch {
                 runtime.stopEngine()
@@ -53,6 +81,7 @@ class LinkService : Service() {
             return START_NOT_STICKY
         }
         stopRequested = false
+        lifecycle.onStart()
         startForegroundCompat(buildNotification("Starting Link listener on port ${LinkProtocol.DEFAULT_PORT}…"))
         // Engine startup binds sockets, reads identity files and queries network interfaces; keep it
         // off the main thread and report the outcome back to the service lifecycle.
@@ -88,7 +117,13 @@ class LinkService : Service() {
         }
     }
 
+    @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        lifecycle.onTimeout()
+    }
+
     override fun onDestroy() {
+        lifecycle.onStopRequested()
         stopRequested = true
         thread(name = "clopsie-link-stop", isDaemon = true) {
             try {
@@ -116,7 +151,8 @@ class LinkService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val detail = "$text. Reachability is best-effort: the phone answers while this foreground service runs; " +
-            "battery restrictions or Doze may pause discovery and transfers."
+            "battery restrictions or Doze may pause discovery and transfers. Android 15+ stops dataSync services " +
+            "after about six hours; Clopsie stops cleanly and asks you to start it again."
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_clopsie)
             .setContentTitle("Clopsie Link is available nearby")

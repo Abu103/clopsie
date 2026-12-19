@@ -80,9 +80,37 @@ data class PairRequestMessage(
     override val type: String get() = "pair.request"
 }
 
+/** SPAKE2 client-to-host share (wire field `message`; legacy contract alias `pA` accepted on decode). */
+data class PairSpake2Message(
+    val device: LinkDevice,
+    val fingerprint: String,
+    val message: String,
+    val passwordKind: String? = null,
+) : LinkMessage {
+    override val type: String get() = "pair.spake2"
+}
+
+/** SPAKE2 host-to-client share (wire field `message`; legacy contract alias `pB` accepted on decode). */
+data class PairSpake2ReplyMessage(
+    val device: LinkDevice,
+    val fingerprint: String,
+    val message: String,
+) : LinkMessage {
+    override val type: String get() = "pair.spake2.reply"
+}
+
+/** SPAKE2 client confirmation MAC cA (wire field `mac`; legacy contract alias `cA` accepted on decode). */
+data class PairConfirmMessage(
+    val mac: String,
+) : LinkMessage {
+    override val type: String get() = "pair.confirm"
+}
+
 data class PairAcceptMessage(
     val device: LinkDevice,
     val fingerprint: String,
+    val reason: String? = null,
+    val mac: String? = null,
 ) : LinkMessage {
     override val type: String get() = "pair.accept"
 }
@@ -180,6 +208,8 @@ object LinkValidation {
         "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
     )
     private val SHA256_PATTERN = Regex("^[0-9a-fA-F]{64}$")
+    private val FINGERPRINT_PATTERN = Regex("^[0-9a-f]{64}$")
+    private val PLATFORMS = setOf("android", "windows", "linux", "macos", "unknown")
 
     fun isUuid(value: String): Boolean = UUID_PATTERN.matches(value)
 
@@ -198,6 +228,27 @@ object LinkValidation {
     fun normalizeSha256(value: String, field: String): String {
         if (!SHA256_PATTERN.matches(value)) throw LinkProtocolException("$field must be a 64-character SHA-256 hex string")
         return value.lowercase()
+    }
+
+    fun normalizeFingerprint(value: String, field: String): String {
+        val normalized = LinkCrypto.normalizeFingerprint(value)
+        if (!FINGERPRINT_PATTERN.matches(normalized)) {
+            throw LinkProtocolException("$field must be a 64-character hex SHA-256 fingerprint")
+        }
+        return normalized
+    }
+
+    fun requirePlatform(value: String, field: String): String {
+        if (value !in PLATFORMS) throw LinkProtocolException("$field is not a known platform")
+        return value
+    }
+
+    fun normalizeSpake2Point(value: String, field: String): String {
+        val lower = value.lowercase()
+        if (!Regex("^[0-9a-f]{130}$").matches(lower) || !lower.startsWith("04")) {
+            throw LinkProtocolException("$field must be an uncompressed SEC1 P-256 point (0x04 prefix)")
+        }
+        return lower
     }
 }
 
@@ -226,10 +277,29 @@ object LinkMessageCodec {
                 put("device", encodeDevice(message.device))
                 put("fingerprint", message.fingerprint)
             }
+            is PairSpake2Message -> buildJson {
+                put("type", message.type)
+                put("device", encodeDevice(message.device))
+                put("fingerprint", message.fingerprint)
+                put("message", message.message.lowercase())
+                message.passwordKind?.let { put("passwordKind", it) }
+            }
+            is PairSpake2ReplyMessage -> buildJson {
+                put("type", message.type)
+                put("device", encodeDevice(message.device))
+                put("fingerprint", message.fingerprint)
+                put("message", message.message.lowercase())
+            }
+            is PairConfirmMessage -> buildJson {
+                put("type", message.type)
+                put("mac", message.mac.lowercase())
+            }
             is PairAcceptMessage -> buildJson {
                 put("type", message.type)
                 put("device", encodeDevice(message.device))
                 put("fingerprint", message.fingerprint)
+                message.reason?.let { put("reason", it) }
+                message.mac?.let { put("mac", it.lowercase()) }
             }
             is PairRejectMessage -> buildJson {
                 put("type", message.type)
@@ -303,31 +373,84 @@ object LinkMessageCodec {
             when (type) {
                 "hello" -> {
                     val protocol = obj.requireLong("protocol").toInt()
+                    if (protocol != LinkProtocol.VERSION) {
+                        throw LinkProtocolException("unsupported protocol version: $protocol")
+                    }
                     val device = decodeDevice(obj.requireObject("device"))
                     val capabilities = obj.requireArrayCompat("capabilities").strings("capabilities")
+                    if (capabilities.size > 128) throw LinkProtocolException("capabilities are too many")
+                    for (capability in capabilities) {
+                        if (capability.isEmpty() || capability.length > 128) {
+                            throw LinkProtocolException("capabilities must contain non-empty strings")
+                        }
+                    }
                     HelloMessage(protocol, device, capabilities)
                 }
                 "ping" -> PingMessage(
-                    nonce = requireNonBlank(obj.requireString("nonce"), "ping.nonce"),
+                    nonce = bounded(requireNonBlank(obj.requireString("nonce"), "ping.nonce"), "ping.nonce", 256),
                     sentAt = requireNonNegative(obj.requireLong("sentAt"), "ping.sentAt"),
                 )
                 "pong" -> PongMessage(
-                    nonce = requireNonBlank(obj.requireString("nonce"), "pong.nonce"),
+                    nonce = bounded(requireNonBlank(obj.requireString("nonce"), "pong.nonce"), "pong.nonce", 256),
                     sentAt = requireNonNegative(obj.requireLong("sentAt"), "pong.sentAt"),
                 )
                 "pair.request" -> PairRequestMessage(
-                    code = requireNonBlank(obj.requireString("code"), "pair.request.code"),
+                    code = bounded(requireNonBlank(obj.requireString("code"), "pair.request.code"), "pair.request.code", 64),
                     device = decodeDevice(obj.requireObject("device")),
-                    fingerprint = requireNonBlank(obj.requireString("fingerprint"), "pair.request.fingerprint"),
+                    fingerprint = LinkValidation.normalizeFingerprint(
+                        obj.requireString("fingerprint"),
+                        "pair.request.fingerprint",
+                    ),
+                )
+                "pair.spake2" -> {
+                    val passwordKind = obj.optString("passwordKind")
+                    if (passwordKind != null && passwordKind != "code" && passwordKind != "secret") {
+                        throw LinkProtocolException("pair.spake2.passwordKind must be code or secret")
+                    }
+                    PairSpake2Message(
+                        device = decodeDevice(obj.requireObject("device")),
+                        fingerprint = LinkValidation.normalizeFingerprint(
+                            obj.requireString("fingerprint"),
+                            "pair.spake2.fingerprint",
+                        ),
+                        message = LinkValidation.normalizeSpake2Point(
+                            decodeSpake2Field(obj, "pair.spake2.message", "message", "pA"),
+                            "pair.spake2.message",
+                        ),
+                        passwordKind = passwordKind,
+                    )
+                }
+                "pair.spake2.reply" -> PairSpake2ReplyMessage(
+                    device = decodeDevice(obj.requireObject("device")),
+                    fingerprint = LinkValidation.normalizeFingerprint(
+                        obj.requireString("fingerprint"),
+                        "pair.spake2.reply.fingerprint",
+                    ),
+                    message = LinkValidation.normalizeSpake2Point(
+                        decodeSpake2Field(obj, "pair.spake2.reply.message", "message", "pB"),
+                        "pair.spake2.reply.message",
+                    ),
+                )
+                "pair.confirm" -> PairConfirmMessage(
+                    mac = decodeMac(obj, "pair.confirm.mac", "mac", "cA")
+                        ?: throw LinkProtocolException("missing field \"mac\""),
                 )
                 "pair.accept" -> PairAcceptMessage(
                     device = decodeDevice(obj.requireObject("device")),
-                    fingerprint = requireNonBlank(obj.requireString("fingerprint"), "pair.accept.fingerprint"),
+                    fingerprint = LinkValidation.normalizeFingerprint(
+                        obj.requireString("fingerprint"),
+                        "pair.accept.fingerprint",
+                    ),
+                    reason = obj.optString("reason")?.let { bounded(it, "pair.accept.reason", 1024, allowBlank = true) },
+                    mac = decodeMac(obj, "pair.accept.mac", "mac", "cB"),
                 )
                 "pair.reject" -> PairRejectMessage(
                     device = decodeDevice(obj.requireObject("device")),
-                    fingerprint = requireNonBlank(obj.requireString("fingerprint"), "pair.reject.fingerprint"),
-                    reason = obj.optString("reason"),
+                    fingerprint = LinkValidation.normalizeFingerprint(
+                        obj.requireString("fingerprint"),
+                        "pair.reject.fingerprint",
+                    ),
+                    reason = obj.optString("reason")?.let { bounded(it, "pair.reject.reason", 1024, allowBlank = true) },
                 )
                 "text" -> {
                     val id = obj.requireString("id")
@@ -345,7 +468,7 @@ object LinkMessageCodec {
                 "offer" -> {
                     val transferId = obj.requireString("transferId")
                     LinkValidation.requireUuid(transferId, "offer.transferId")
-                    val name = requireNonBlank(obj.requireString("name"), "offer.name")
+                    val name = bounded(requireNonBlank(obj.requireString("name"), "offer.name"), "offer.name", 1024)
                     val size = requireNonNegative(obj.requireLong("size"), "offer.size")
                     val sha256 = LinkValidation.normalizeSha256(obj.requireString("sha256"), "offer.sha256")
                     val kind = obj.requireString("kind")
@@ -353,7 +476,10 @@ object LinkMessageCodec {
                         throw LinkProtocolException("offer.kind must be \"file\" or \"bundle-member\"")
                     }
                     val bundleId = obj.optString("bundleId")
-                    if (bundleId != null) LinkValidation.requireUuid(bundleId, "offer.bundleId")
+                    if (bundleId != null) {
+                        bounded(bundleId, "offer.bundleId", 64)
+                        LinkValidation.requireUuid(bundleId, "offer.bundleId")
+                    }
                     if (kind == "bundle-member" && bundleId == null) {
                         throw LinkProtocolException("bundle-member offers require bundleId")
                     }
@@ -370,7 +496,10 @@ object LinkMessageCodec {
                 "reject" -> {
                     val transferId = obj.requireString("transferId")
                     LinkValidation.requireUuid(transferId, "reject.transferId")
-                    RejectMessage(transferId, obj.requireString("reason"))
+                    RejectMessage(
+                        transferId,
+                        bounded(requireNonBlank(obj.requireString("reason"), "reject.reason"), "reject.reason", 1024),
+                    )
                 }
                 "complete" -> {
                     val transferId = obj.requireString("transferId")
@@ -383,16 +512,22 @@ object LinkMessageCodec {
                 "done" -> {
                     val transferId = obj.requireString("transferId")
                     LinkValidation.requireUuid(transferId, "done.transferId")
-                    DoneMessage(transferId, obj.optString("path"))
+                    DoneMessage(
+                        transferId,
+                        obj.optString("path")?.let { bounded(it, "done.path", 1024, allowBlank = true) },
+                    )
                 }
                 "cancel" -> {
                     val transferId = obj.requireString("transferId")
                     LinkValidation.requireUuid(transferId, "cancel.transferId")
-                    CancelMessage(transferId, obj.requireString("reason"))
+                    CancelMessage(
+                        transferId,
+                        bounded(requireNonBlank(obj.requireString("reason"), "cancel.reason"), "cancel.reason", 1024),
+                    )
                 }
                 "error" -> {
-                    val code = requireNonBlank(obj.requireString("code"), "error.code")
-                    val message = obj.requireString("message")
+                    val code = bounded(requireNonBlank(obj.requireString("code"), "error.code"), "error.code", 128)
+                    val message = bounded(obj.requireString("message"), "error.message", 2048, allowBlank = true)
                     val transferId = obj.optString("transferId")
                     if (transferId != null) LinkValidation.requireUuid(transferId, "error.transferId")
                     ErrorMessage(code, message, transferId)
@@ -419,6 +554,35 @@ object LinkMessageCodec {
         return value
     }
 
+    private fun bounded(value: String, field: String, maxChars: Int, allowBlank: Boolean = false): String {
+        if (!allowBlank && value.isBlank()) throw LinkProtocolException("$field must not be empty")
+        if (value.length > maxChars) throw LinkProtocolException("$field is too long")
+        return value
+    }
+
+    private fun decodeSpake2Field(obj: JsonValue.Obj, field: String, vararg keys: String): String {
+        var found: String? = null
+        for (key in keys) {
+            val value = obj.optString(key) ?: continue
+            if (found != null) throw LinkProtocolException("$field must not be repeated")
+            found = value
+        }
+        return found ?: throw LinkProtocolException("missing field \"${keys.first()}\"")
+    }
+
+    private fun decodeMac(obj: JsonValue.Obj, field: String, vararg keys: String): String? {
+        var found: String? = null
+        for (key in keys) {
+            val value = obj.optString(key) ?: continue
+            if (found != null) throw LinkProtocolException("$field must not be repeated")
+            if (!Regex("^[0-9a-fA-F]{64}$").matches(value)) {
+                throw LinkProtocolException("$field must be 64 hex characters")
+            }
+            found = value.lowercase()
+        }
+        return found
+    }
+
     private fun encodeDevice(device: LinkDevice): JsonValue.Obj = jsonObj(
         "id" to jsonString(device.id),
         "name" to jsonString(device.name),
@@ -426,12 +590,16 @@ object LinkMessageCodec {
         "version" to jsonString(device.version),
     )
 
-    private fun decodeDevice(value: JsonValue.Obj): LinkDevice = LinkDevice(
-        id = requireNonBlank(value.requireString("id"), "device.id"),
-        name = requireNonBlank(value.requireString("name"), "device.name"),
-        platform = requireNonBlank(value.requireString("platform"), "device.platform"),
-        version = requireNonBlank(value.requireString("version"), "device.version"),
-    )
+    private fun decodeDevice(value: JsonValue.Obj): LinkDevice {
+        val id = bounded(requireNonBlank(value.requireString("id"), "device.id"), "device.id", 128)
+        val name = bounded(requireNonBlank(value.requireString("name"), "device.name"), "device.name", 256)
+        val platform = LinkValidation.requirePlatform(
+            bounded(requireNonBlank(value.requireString("platform"), "device.platform"), "device.platform", 32),
+            "device.platform",
+        )
+        val version = bounded(value.requireString("version"), "device.version", 128, allowBlank = true)
+        return LinkDevice(id = id, name = name, platform = platform, version = version)
+    }
 }
 
 sealed interface LinkFrame {

@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import org.clopsie.app.core.AtomicFiles
 import org.clopsie.app.core.Json
 import org.clopsie.app.core.arr
 import org.clopsie.app.core.buildJson
@@ -89,7 +90,7 @@ class LinkIdentityStore(context: Context) {
             put("fingerprint", identity.fingerprint)
             put("created_at_ms", jsonLong(System.currentTimeMillis()))
         }
-        metaFile.writeText(Json.stringify(meta, pretty = true))
+        AtomicFiles.writeAtomic(metaFile, Json.stringify(meta, pretty = true))
         return LocalLinkIdentity(id, name, identity)
     }
 
@@ -124,8 +125,9 @@ data class PairedPeer(
     }
 }
 
-class LinkPeerStore(context: Context) {
-    private val file = File(context.applicationContext.filesDir, "link/peers.json")
+class LinkPeerStore(private val file: File) {
+    constructor(context: Context) : this(File(context.applicationContext.filesDir, "link/peers.json"))
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val loadLock = Any()
 
@@ -195,7 +197,6 @@ class LinkPeerStore(context: Context) {
 
     private fun persist(peers: List<PairedPeer>) {
         try {
-            file.parentFile?.mkdirs()
             val array = jsonArr(peers.map { peer ->
                 buildJson {
                     put("id", peer.id)
@@ -209,32 +210,32 @@ class LinkPeerStore(context: Context) {
                     peer.lastTransport?.let { put("last_transport", it) }
                 }
             })
-            file.writeText(Json.stringify(array, pretty = true))
+            AtomicFiles.writeAtomic(file, Json.stringify(array, pretty = true))
         } catch (_: Exception) {
             // Keeping the in-memory list is still useful for this session.
         }
     }
 
     private fun read(): List<PairedPeer> = try {
-        if (!file.isFile) {
-            emptyList()
-        } else {
-            Json.parse(file.readText()).arr("peers").items.map { item ->
-                val obj = item.obj("peer")
-                PairedPeer(
-                    id = obj.requireString("id"),
-                    name = obj.requireString("name"),
-                    platform = obj.optString("platform") ?: "unknown",
-                    version = obj.optString("version") ?: "unknown",
-                    fingerprint = LinkCrypto.normalizeFingerprint(obj.requireString("fingerprint")),
-                    host = obj.optString("host"),
-                    port = obj.optLong("port")?.toInt(),
-                    pairedAtMs = obj.optLong("paired_at_ms") ?: 0L,
-                    lastTransport = obj.optString("last_transport"),
-                )
-            }
-        }
+        AtomicFiles.readWithBackup(file) { text -> parsePeers(text) } ?: emptyList()
     } catch (_: Exception) {
         emptyList()
+    }
+
+    private fun parsePeers(text: String): List<PairedPeer> {
+        return Json.parse(text).arr("peers").items.map { item ->
+            val obj = item.obj("peer")
+            PairedPeer(
+                id = obj.requireString("id"),
+                name = obj.requireString("name"),
+                platform = obj.optString("platform") ?: "unknown",
+                version = obj.optString("version") ?: "unknown",
+                fingerprint = LinkCrypto.normalizeFingerprint(obj.requireString("fingerprint")),
+                host = obj.optString("host"),
+                port = obj.optLong("port")?.toInt(),
+                pairedAtMs = obj.optLong("paired_at_ms") ?: 0L,
+                lastTransport = obj.optString("last_transport"),
+            )
+        }
     }
 }

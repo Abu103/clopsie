@@ -14,6 +14,10 @@ import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class LinkTransferTest {
     @get:Rule
@@ -71,8 +75,24 @@ class LinkTransferTest {
         assertEquals(bytes.size.toLong(), completed.size)
         assertArrayEquals(bytes, File(root, "notes.txt").readBytes())
         assertTrue(receiver.activeTransferIds().isEmpty())
+        assertFalse(File(root, "${offer.transferId}.part").exists())
+        assertFalse(File(root, "${offer.transferId}.part.json").exists())
+    }
+
+    @Test
+    fun partAndMetaNamesIncludeTransferId() {
+        val root = temp.newFolder("part-names")
+        val bytes = "named-by-transfer".toByteArray()
+        val offer = offer("notes.txt", bytes)
+        val receiver = LinkTransferReceiver(root)
+        receiver.begin(offer)
+        assertTrue(File(root, "${offer.transferId}.part").isFile)
+        assertTrue(File(root, "${offer.transferId}.part.json").isFile)
         assertFalse(File(root, "notes.txt.part").exists())
         assertFalse(File(root, "notes.txt.part.json").exists())
+        receiver.cancel(offer.transferId, deletePart = true)
+        assertFalse(File(root, "${offer.transferId}.part").exists())
+        assertFalse(File(root, "${offer.transferId}.part.json").exists())
     }
 
     @Test
@@ -184,7 +204,7 @@ class LinkTransferTest {
             receiver.complete(offer.transferId, "b".repeat(64))
         }
         assertFalse(File(root, "data.bin").exists())
-        assertFalse(File(root, "data.bin.part").exists())
+        assertFalse(File(root, "${offer.transferId}.part").exists())
         assertTrue(receiver.activeTransferIds().isEmpty())
 
         val badContent = "wrong-content".toByteArray()
@@ -229,9 +249,163 @@ class LinkTransferTest {
         val receiver = LinkTransferReceiver(root)
         receiver.begin(offer)
         receiver.writeChunk(offer.transferId, 0L, bytes.copyOfRange(0, 4))
-        assertTrue(File(root, "cancel.bin.part").exists())
+        assertTrue(File(root, "${offer.transferId}.part").exists())
         receiver.cancel(offer.transferId, deletePart = true)
-        assertFalse(File(root, "cancel.bin.part").exists())
-        assertFalse(File(root, "cancel.bin.part.json").exists())
+        assertFalse(File(root, "${offer.transferId}.part").exists())
+        assertFalse(File(root, "${offer.transferId}.part.json").exists())
+    }
+
+    @Test
+    fun concurrentSameNameOffersGetUniquePartsAndConflictFreeCommits() {
+        val root = temp.newFolder("concurrent")
+        val firstBytes = "first-concurrent-content".toByteArray()
+        val secondBytes = "second-concurrent-content".toByteArray()
+        val first = offer("take.mp4", firstBytes, "00000000-0000-4000-8000-000000000401")
+        val second = offer("take.mp4", secondBytes, "00000000-0000-4000-8000-000000000402")
+        val receiverA = LinkTransferReceiver(root)
+        val receiverB = LinkTransferReceiver(root)
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val beginA = executor.submit<BeginTransferResult> { receiverA.begin(first) }
+            val beginB = executor.submit<BeginTransferResult> { receiverB.begin(second) }
+            beginA.get(5, TimeUnit.SECONDS)
+            beginB.get(5, TimeUnit.SECONDS)
+            assertTrue(File(root, "${first.transferId}.part").isFile)
+            assertTrue(File(root, "${second.transferId}.part").isFile)
+            assertTrue(File(root, "${first.transferId}.part.json").isFile)
+            assertTrue(File(root, "${second.transferId}.part.json").isFile)
+            assertFalse(File(root, "take.mp4.part").exists())
+
+            val writeLatch = CountDownLatch(2)
+            val writeA = executor.submit<Unit> {
+                LinkTransferSender.sendChunks(first, source(firstBytes), 0L, 3) { offset, data ->
+                    receiverA.writeChunk(first.transferId, offset, data)
+                }
+                writeLatch.countDown()
+            }
+            val writeB = executor.submit<Unit> {
+                LinkTransferSender.sendChunks(second, source(secondBytes), 0L, 3) { offset, data ->
+                    receiverB.writeChunk(second.transferId, offset, data)
+                }
+                writeLatch.countDown()
+            }
+            assertTrue(writeLatch.await(5, TimeUnit.SECONDS))
+            writeA.get(5, TimeUnit.SECONDS)
+            writeB.get(5, TimeUnit.SECONDS)
+
+            val completeA = executor.submit<CompletedTransfer> { receiverA.complete(first.transferId, first.sha256) }
+            val completeB = executor.submit<CompletedTransfer> { receiverB.complete(second.transferId, second.sha256) }
+            val doneA = completeA.get(5, TimeUnit.SECONDS)
+            val doneB = completeB.get(5, TimeUnit.SECONDS)
+            assertTrue(doneA.relativePath != doneB.relativePath)
+            assertEquals(setOf("take.mp4", "take (2).mp4"), setOf(doneA.relativePath, doneB.relativePath))
+            assertArrayEquals(firstBytes, doneA.file.readBytes())
+            assertArrayEquals(secondBytes, doneB.file.readBytes())
+            assertFalse(File(root, "${first.transferId}.part").exists())
+            assertFalse(File(root, "${second.transferId}.part").exists())
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun rejectsOversizedAndInsufficientSpaceOffers() {
+        val root = temp.newFolder("limits")
+        val small = LinkTransferReceiver(
+            rootDirectory = root,
+            maxTransferBytes = 8L,
+            freeSpaceProvider = { Long.MAX_VALUE / 4 },
+            freeSpaceMarginBytes = 0L,
+        )
+        val tooBig = offer("big.bin", ByteArray(9) { 1 }, "00000000-0000-4000-8000-000000000411")
+        assertThrows(TransferLimitException::class.java) { small.begin(tooBig) }
+        assertFalse(File(root, "${tooBig.transferId}.part").exists())
+
+        val tight = LinkTransferReceiver(
+            rootDirectory = root,
+            maxTransferBytes = 1024L,
+            freeSpaceProvider = { 4L },
+            freeSpaceMarginBytes = 0L,
+        )
+        val noSpace = offer("space.bin", ByteArray(8) { 1 }, "00000000-0000-4000-8000-000000000412")
+        val error = assertThrows(TransferLimitException::class.java) { tight.begin(noSpace) }
+        assertTrue(error.message?.contains("free space", ignoreCase = true) == true)
+        assertFalse(File(root, "${noSpace.transferId}.part").exists())
+        assertFalse(File(root, "${noSpace.transferId}.part.json").exists())
+    }
+
+    @Test
+    fun cleanupRemovesStalePartsButKeepsActiveAndFreshOnes() {
+        val root = temp.newFolder("cleanup")
+        val bytes = "keep-me".toByteArray()
+        val activeOffer = offer("active.bin", bytes, "00000000-0000-4000-8000-000000000421")
+        val receiver = LinkTransferReceiver(root)
+        receiver.begin(activeOffer)
+        val activePart = File(root, "${activeOffer.transferId}.part")
+        val now = System.currentTimeMillis()
+        val old = now - 48L * 60 * 60 * 1000
+        activePart.setLastModified(old)
+        val stalePart = File(root, "00000000-0000-4000-8000-000000000422.part").apply {
+            writeBytes(byteArrayOf(1))
+            setLastModified(old)
+        }
+        val staleMeta = File(root, "00000000-0000-4000-8000-000000000422.part.json").apply {
+            writeText("{}")
+            setLastModified(old)
+        }
+        val freshPart = File(root, "00000000-0000-4000-8000-000000000423.part").apply {
+            writeBytes(byteArrayOf(2))
+            setLastModified(now)
+        }
+
+        val removed = LinkTransferReceiver.cleanupStaleParts(root, olderThanMs = 24L * 60 * 60 * 1000, nowMs = now)
+        assertEquals(2, removed)
+        assertTrue(activePart.exists())
+        assertFalse(stalePart.exists())
+        assertFalse(staleMeta.exists())
+        assertTrue(freshPart.exists())
+
+        receiver.suspendAll()
+        val removedAfterSuspend = LinkTransferReceiver.cleanupStaleParts(
+            root,
+            olderThanMs = 24L * 60 * 60 * 1000,
+            nowMs = now,
+        )
+        assertTrue(removedAfterSuspend >= 1)
+        assertFalse(activePart.exists())
+    }
+
+    @Test
+    fun incomingOfferBrokerHandlesAcceptRejectAndTimeout() {
+        val broker = IncomingOfferBroker()
+        val accepted = CompletableFuture<Boolean>()
+        val acceptThread = Thread { accepted.complete(broker.request("offer-1", 2_000)) }
+        acceptThread.start()
+        waitForPending(broker, "offer-1")
+        assertTrue(broker.resolve("offer-1", true))
+        acceptThread.join(2_000)
+        assertTrue(accepted.get(1, TimeUnit.SECONDS))
+
+        val rejected = CompletableFuture<Boolean>()
+        val rejectThread = Thread { rejected.complete(broker.request("offer-2", 2_000)) }
+        rejectThread.start()
+        waitForPending(broker, "offer-2")
+        assertTrue(broker.resolve("offer-2", false))
+        rejectThread.join(2_000)
+        assertFalse(rejected.get(1, TimeUnit.SECONDS))
+
+        val started = System.currentTimeMillis()
+        assertFalse(broker.request("offer-3", 50))
+        assertTrue(System.currentTimeMillis() - started >= 40)
+    }
+
+    private fun waitForPending(broker: IncomingOfferBroker, transferId: String) {
+        val deadline = System.currentTimeMillis() + 2_000
+        while (transferId !in broker.pendingIds()) {
+            if (System.currentTimeMillis() > deadline) {
+                throw AssertionError("offer $transferId was not registered")
+            }
+            Thread.sleep(5)
+        }
     }
 }
