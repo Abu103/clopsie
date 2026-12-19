@@ -48,7 +48,7 @@ export interface PipelineOptions {
   ocrEveryFrame?: boolean;
   episodeGapMs?: number;
   graph?: EventGraphOptions;
-  packer?: BudgetPackerOptions;
+  packer?: BudgetPackOptions;
   /** Keep AREC key moment frames as keyframes even if visually similar. Default true. */
   forceKeyMoments?: boolean;
 }
