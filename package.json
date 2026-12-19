@@ -6,9 +6,9 @@
   "type": "module",
   "packageManager": "pnpm@10.18.0",
   "scripts": {
-    "build:core": "pnpm --filter @clopsie/ai-catalog --filter @clopsie/link-core --filter @clopsie/agent-bridge --filter @clopsie/cli... build",
-    "typecheck:core": "pnpm --filter @clopsie/ai-catalog --filter @clopsie/link-core --filter @clopsie/agent-bridge --filter @clopsie/cli... typecheck",
-    "test:core": "pnpm --filter @clopsie/ai-catalog --filter @clopsie/link-core --filter @clopsie/agent-bridge --filter @clopsie/cli... test",
+    "build:core": "pnpm --filter @clopsie/ai-catalog --filter @clopsie/link-core --filter @clopsie/agent-bridge --filter @clopsie/agent-vision --filter @clopsie/cli... build",
+    "typecheck:core": "pnpm --filter @clopsie/ai-catalog --filter @clopsie/link-core --filter @clopsie/agent-bridge --filter @clopsie/agent-vision --filter @clopsie/cli... typecheck",
+    "test:core": "pnpm --filter @clopsie/ai-catalog --filter @clopsie/link-core --filter @clopsie/agent-bridge --filter @clopsie/agent-vision --filter @clopsie/cli... test",
     "test:workflows": "node scripts/workflow-pins.test.mjs",
     "licenses": "node scripts/check-licenses.mjs",
     "catalog:update": "pnpm --filter @clopsie/ai-catalog catalog:update",
