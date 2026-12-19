@@ -47,15 +47,15 @@ describe("EyeFrameRing 60 second eviction and backpressure", () => {
     expect(byCount.all().map((frame) => frame.seq)).toEqual([3, 4, 5]);
     expect(byCount.stats().evicted).toBe(2);
 
-    const byBytes = new EyeFrameRing({ windowMs: 60_000, maxFrames: 10, maxBytes: 10 });
-    const first = byBytes.add(frameInput(1, 1000, Buffer.alloc(6, 1)), 1000);
+    const byBytes = new EyeFrameRing({ windowMs: 60_000, maxFrames: 10, maxBytes: 1024 });
+    const first = byBytes.add(frameInput(1, 1000, Buffer.alloc(600, 1)), 1000);
     expect(first.evicted).toBe(0);
-    const second = byBytes.add(frameInput(2, 1001, Buffer.alloc(6, 2)), 1001);
+    const second = byBytes.add(frameInput(2, 1001, Buffer.alloc(600, 2)), 1001);
     expect(second.evicted).toBe(1);
     expect(byBytes.all().map((frame) => frame.seq)).toEqual([2]);
-    expect(byBytes.stats().bytes).toBe(6);
+    expect(byBytes.stats().bytes).toBe(600);
 
-    const oversized = byBytes.add(frameInput(3, 1002, Buffer.alloc(11, 3)), 1002);
+    const oversized = byBytes.add(frameInput(3, 1002, Buffer.alloc(1025, 3)), 1002);
     expect(oversized.dropped).toBe(true);
     expect(oversized.frame).toBeNull();
     expect(byBytes.all().map((frame) => frame.seq)).toEqual([2]);

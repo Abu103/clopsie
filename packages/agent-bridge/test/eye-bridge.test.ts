@@ -278,10 +278,10 @@ describe("Eye daemon lifecycle over the loopback mock bridge", () => {
     );
     const callsAfterOne = providerCalls;
     expect(callsAfterOne).toBeGreaterThanOrEqual(baselineCalls);
+    const completedBeforeRepeat = fixture.bridge.eyeStatus().daemon?.ocr.completed ?? 0;
     await fixture.mock.pushScreenshot({ data: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x01, 0xff, 0xd9]) });
-    const completed = fixture.bridge.eyeStatus().daemon?.ocr.completed ?? 0;
     await waitFor(
-      () => (fixture.bridge.eyeStatus().daemon?.ocr.completed ?? 0) > completed,
+      () => (fixture.bridge.eyeStatus().daemon?.ocr.completed ?? 0) > completedBeforeRepeat,
       2000,
       "cached OCR result",
     );

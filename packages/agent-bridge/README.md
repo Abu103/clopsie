@@ -168,11 +168,13 @@ Methodology (`test/eye-perf.test.ts`, runs in CI with `pnpm --filter @clopsie/ag
 - Model turns: scripted policy for "tap Save and confirm the label changed" counts Eye tool calls: `eye_state` -> `eye_act` = 2 turns; direct `eye_act` with a known ref = 1 turn.
 - Measured values from the CI run are recorded here after the workflow run (see `docs/contracts/agent-bridge-v1.md` Eye v1 section for the measurement contract and run methodology):
 
+- Measured on GitHub Actions (`ubuntu-latest`, Node v24.24.0) in run 50458662920 (`EYE_PERF` line in `test/eye-perf.test.ts`):
+
 | Metric | Target | Measured (GitHub Actions, ubuntu-latest, Node 24) |
 | --- | --- | --- |
-| `eye_state` local query | < 10 ms | pending final CI run |
-| local extractive `eye_ask` | < 10 ms | pending final CI run |
-| `eye_act` loopback round trip | 100-300 ms | pending final CI run |
+| `eye_state` local query (250 calls) | < 10 ms | avg 0.003 ms, p50 0.003 ms, p95 0.004 ms, max 0.019 ms |
+| local extractive `eye_ask` (50 calls) | < 10 ms | avg 0.011 ms, p50 0.008 ms, p95 0.028 ms, max 0.065 ms |
+| `eye_act` loopback round trip (8 calls, 100 ms quiet) | 100-300 ms | avg 106.27 ms, p50 100.90 ms, p95 143.56 ms, min 100.86 ms, max 143.56 ms (within target) |
 | model turns per instruction | 1-2 | 2 (discover + act), 1 (known stable ref) |
 
 ## Wire details clarified for v1
