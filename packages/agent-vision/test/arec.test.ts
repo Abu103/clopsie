@@ -220,6 +220,8 @@ describe("AREC parsing and ingest", () => {
     const dir = await makeTempDir();
     await mkdir(join(dir, "frames"));
     await writeFile(join(dir, "outside.jpg"), jpegBytes(8, 8, 0, 0, 0));
+    await writeFile(join(dir, "recording.cursor.json"), JSON.stringify({ version: 1, events: [] }));
+    await writeFile(join(dir, "metadata.json"), JSON.stringify({ recording_id: "tiny-1", duration_ms: 4000 }));
 
     await writeFile(join(dir, "recording.arec"), minimalArec({ frameUrl: "../outside.jpg" }));
     const traversal = await ingestArecBundle(join(dir, "recording.arec")).catch((error: unknown) => error);
