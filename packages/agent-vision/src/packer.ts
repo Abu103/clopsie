@@ -79,6 +79,8 @@ export interface BudgetPackInput {
   graph: EventGraph;
   keyframes: readonly EnrichedKeyframe[];
   framesById: ReadonlyMap<string, VisualFrame>;
+  /** Frames evicted by rolling retention before analysis; noted in the pack. */
+  evictedFrames?: number;
 }
 
 export interface BudgetPack {
@@ -445,6 +447,12 @@ function timelineEntryUnits(entry: TimelineEntry): number {
 export function packBudget(input: BudgetPackInput, options: BudgetPackOptions = {}): BudgetPack {
   const opts = resolvePackerOptions(options);
   const notes: string[] = [];
+  const evictedFrames = input.evictedFrames ?? 0;
+  if (evictedFrames > 0) {
+    notes.push(
+      `${evictedFrames} early frame${evictedFrames === 1 ? "" : "s"} evicted by rolling retention; the timeline covers only the frames still buffered.`,
+    );
+  }
   const candidates = buildCandidates(input);
   const events = [...input.graph.nodes].sort((a, b) => a.startMs - b.startMs || a.id.localeCompare(b.id));
   const totalUnits = opts.totalUnits;

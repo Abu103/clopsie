@@ -84,6 +84,8 @@ export interface IngestMetadata {
   captureGaps: string[];
   audioAvailable: boolean;
   transcriptEngine?: string;
+  /** Live ingest only: frames evicted by rolling retention before this snapshot. */
+  evictedFrames?: number;
 }
 
 export interface IngestData {

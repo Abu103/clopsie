@@ -55,6 +55,8 @@ export interface PipelineOptions {
 
 export interface IngestSummary {
   frameCount: number;
+  /** Frames evicted by rolling retention before analysis. */
+  evictedFrames: number;
   audioChunkCount: number;
   audioMs: number;
   a11yCount: number;
@@ -174,7 +176,11 @@ export async function runVisionPipeline(
     options.episodeGapMs === undefined ? {} : { mergeGapMs: options.episodeGapMs },
   );
   const graph = buildEventGraph(events, options.graph ?? {});
-  const pack = packBudget({ graph, keyframes: enriched, framesById }, options.packer ?? {});
+  const evictedFrames = metadata.evictedFrames ?? 0;
+  const pack = packBudget(
+    { graph, keyframes: enriched, framesById, evictedFrames },
+    options.packer ?? {},
+  );
 
   const audioMs = audio.reduce((sum, chunk) => sum + Math.ceil((chunk.pcm.length * 1000) / chunk.sampleRate), 0);
   const resultMetadata: IngestMetadata = { ...metadata, captureGaps: [...metadata.captureGaps] };
@@ -192,6 +198,7 @@ export async function runVisionPipeline(
     metadata: resultMetadata,
     ingest: {
       frameCount: frames.length,
+      evictedFrames,
       audioChunkCount: audio.length,
       audioMs,
       a11yCount: a11y.length,

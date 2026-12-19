@@ -30,6 +30,13 @@ import {
 
 export type LiveSource = "live" | "bridge";
 
+/**
+ * Frame buffer policy when `maxFrames` is reached:
+ * - `rolling` (default): evict the oldest frame and keep ingesting.
+ * - `strict`: throw `too_many_items`, for deterministic replay.
+ */
+export type FrameRetentionMode = "rolling" | "strict";
+
 export interface LiveIngestOptions {
   source?: LiveSource;
   originTimestampMs?: number;
@@ -38,6 +45,8 @@ export interface LiveIngestOptions {
   maxAudioChunkBytes?: number;
   maxTotalAudioMs?: number;
   maxFrames?: number;
+  /** Frame buffer policy at `maxFrames`. Default `rolling`. */
+  frameRetention?: FrameRetentionMode;
   maxA11yEvents?: number;
   maxTranscriptSegments?: number;
 }
@@ -224,6 +233,11 @@ function cloneTranscriptSegment(raw: unknown): TranscriptSegment {
  * Accumulates live data from the Clopsie Agent Bridge (snapshot / event /
  * screenshot messages), decoded frames, audio chunks, and transcript segments.
  * Bridge timestamps are normalized to session-relative milliseconds.
+ *
+ * Frames use a rolling window by default: when `maxFrames` is reached the oldest
+ * frame is evicted and counted (`counts().evictedFrames`) instead of throwing.
+ * `frameRetention: "strict"` restores the hard cap for replay. The worst-case
+ * retained memory at the defaults is documented in the package README.
  */
 export class LiveIngest {
   private readonly source: LiveSource;
@@ -240,12 +254,17 @@ export class LiveIngest {
   private snapshotHeight: number | undefined;
   private lastSnapshotTextKey: string | undefined;
   private frameCounter = 0;
+  private evictedFrames = 0;
   private audioClockMs = 0;
   private totalAudioMs = 0;
 
   constructor(options: LiveIngestOptions = {}) {
     this.source = options.source ?? "live";
     this.originTimestampMs = options.originTimestampMs ?? null;
+    const frameRetention = options.frameRetention ?? "rolling";
+    if (frameRetention !== "rolling" && frameRetention !== "strict") {
+      throw invalid('frameRetention must be "rolling" or "strict"');
+    }
     this.options = {
       source: this.source,
       maxScreenshotBytes: options.maxScreenshotBytes ?? MAX_FRAME_BYTES,
@@ -253,6 +272,7 @@ export class LiveIngest {
       maxAudioChunkBytes: options.maxAudioChunkBytes ?? MAX_AUDIO_CHUNK_BYTES,
       maxTotalAudioMs: options.maxTotalAudioMs ?? MAX_AUDIO_TOTAL_MS,
       maxFrames: options.maxFrames ?? MAX_FRAMES,
+      frameRetention,
       maxA11yEvents: options.maxA11yEvents ?? MAX_A11Y_EVENTS,
       maxTranscriptSegments: options.maxTranscriptSegments ?? MAX_TRANSCRIPT_SEGMENTS,
     };
@@ -262,6 +282,26 @@ export class LiveIngest {
     const value = requireTimestamp(timestamp);
     if (this.originTimestampMs === null) this.originTimestampMs = value;
     return Math.max(0, Math.round(value - this.originTimestampMs));
+  }
+
+  /**
+   * Make room for one more frame. Strict mode keeps the original hard cap;
+   * rolling mode (the default) evicts the oldest frame in arrival order and
+   * counts it. Frames are the only owner of frame ids in the ingest: keyframes,
+   * episodes and graph nodes are derived at flush time from the frames still
+   * retained, so eviction cannot leave a dangling reference behind.
+   */
+  private reserveFrameSlot(): void {
+    const maxFrames = this.options.maxFrames;
+    if (maxFrames < 1) {
+      throw new VisionError("too_many_items", `session exceeds ${maxFrames} frames`);
+    }
+    if (this.frames.length < maxFrames) return;
+    if (this.options.frameRetention === "strict") {
+      throw new VisionError("too_many_items", `session exceeds ${maxFrames} frames`);
+    }
+    this.frames.shift();
+    this.evictedFrames += 1;
   }
 
   private currentSnapshotText(): string {
@@ -446,9 +486,7 @@ export class LiveIngest {
         `screenshot dimensions ${width}x${height} do not match JPEG ${image.width}x${image.height}`,
       );
     }
-    if (this.frames.length >= this.options.maxFrames) {
-      throw new VisionError("too_many_items", `session exceeds ${this.options.maxFrames} frames`);
-    }
+    this.reserveFrameSlot();
     const tMs = this.normalizeTimestamp(timestamp);
     this.frameCounter += 1;
     const frame: VisualFrame = {
@@ -489,9 +527,7 @@ export class LiveIngest {
     if (input.rgba.byteLength !== input.width * input.height * 4) {
       throw invalid("frame RGBA buffer length does not match its dimensions");
     }
-    if (this.frames.length >= this.options.maxFrames) {
-      throw new VisionError("too_many_items", `session exceeds ${this.options.maxFrames} frames`);
-    }
+    this.reserveFrameSlot();
     this.frameCounter += 1;
     const frame: VisualFrame = {
       id: `live_${String(this.frameCounter).padStart(4, "0")}`,
@@ -557,9 +593,17 @@ export class LiveIngest {
     return segment;
   }
 
-  counts(): { frames: number; audioChunks: number; audioMs: number; a11y: number; transcript: number } {
+  counts(): {
+    frames: number;
+    evictedFrames: number;
+    audioChunks: number;
+    audioMs: number;
+    a11y: number;
+    transcript: number;
+  } {
     return {
       frames: this.frames.length,
+      evictedFrames: this.evictedFrames,
       audioChunks: this.audio.length,
       audioMs: this.totalAudioMs,
       a11y: this.a11y.length,
@@ -584,6 +628,7 @@ export class LiveIngest {
       captureGaps: [],
       audioAvailable: audio.length > 0,
       durationMs,
+      evictedFrames: this.evictedFrames,
     };
     if (this.snapshotWidth !== undefined && this.snapshotHeight !== undefined) {
       metadata.captureWidth = this.snapshotWidth;
@@ -611,6 +656,7 @@ export class LiveIngest {
     this.snapshotHeight = undefined;
     this.lastSnapshotTextKey = undefined;
     this.frameCounter = 0;
+    this.evictedFrames = 0;
     this.audioClockMs = 0;
     this.totalAudioMs = 0;
   }
