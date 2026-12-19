@@ -49,7 +49,7 @@ class LinkServiceTimeoutTest {
         assertEquals(60_000L, lifecycle.elapsedMs())
         lifecycle.onTimeout()
         assertTrue(lifecycle.timedOut)
-        lifecycle.onStart(now = 100L)
+        lifecycle.onStart(nowMs = 100L)
         assertFalse(lifecycle.timedOut)
         assertEquals(0L, lifecycle.elapsedMs(nowMs = 100L))
         lifecycle.onStopRequested()
