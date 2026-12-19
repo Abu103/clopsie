@@ -181,6 +181,13 @@ fun GateScreen(onAcknowledge: () -> Unit, onBack: () -> Unit) {
                         "or erase app data. Every change is logged. Reversible changes keep a restore entry.",
                     style = MaterialTheme.typography.bodyMedium,
                 )
+                Text(
+                    text = "The bridge is a safety and audit layer for this app, not isolation from Clopsie's own app UID. " +
+                        "On Android 13 and older, overlay and tapjacking protection for confirmation dialogs is best-effort; " +
+                        "close untrusted overlays before confirming changes.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = checked, onCheckedChange = { checked = it })
                     Text(

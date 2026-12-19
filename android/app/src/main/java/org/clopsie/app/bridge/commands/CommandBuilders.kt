@@ -233,8 +233,8 @@ object CommandBuilders {
     const val BIN_GETPROP = "/system/bin/getprop"
     const val BIN_SETSID = "/system/bin/setsid"
 
-    private val packageRegex = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+$")
-    private val permissionRegex = Regex("^android\\.permission\\.[A-Z0-9_]+$")
+    private val packageRegex = Regex("\\A[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+\\z")
+    private val permissionRegex = Regex("\\Aandroid\\.permission\\.[A-Z0-9_]+\\z")
     private val appOpTokenRegex = Regex("^[A-Za-z][A-Za-z0-9_:]*$")
     private val modeRegex = Regex("^(allow|ignore|deny|default|foreground)$")
     private val propertyRegex = Regex("^[a-z0-9._-]+$")

@@ -183,7 +183,7 @@ object PermissionCatalog {
     )
 
     /** All runtime permission names the UI knows about plus the strict Android permission regex. */
-    private val regex = Regex("^android\\.permission\\.[A-Z0-9_]+$")
+    private val regex = Regex("\\Aandroid\\.permission\\.[A-Z0-9_]+\\z")
 
     fun isValidName(permission: String): Boolean =
         permission.length <= 128 && regex.matches(permission)
