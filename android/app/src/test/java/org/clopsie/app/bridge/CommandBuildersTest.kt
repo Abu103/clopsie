@@ -103,7 +103,7 @@ class CommandBuildersTest {
     fun tarBuildersValidateRootsAndTempPaths() {
         assertEquals(
             listOf(
-                "/system/bin/tar", "--selinux", "--numeric-owner", "-czf", "-",
+                "/system/bin/tar", "--selinux", "--numeric-owner", "--no-recursion", "-czf", "-",
                 "-C", "/data/user/0", "--null", "-T", "/data/local/tmp/clopsie-test/list",
             ),
             CommandBuilders.tarCreateGzip("/data/user/0", "/data/local/tmp/clopsie-test/list"),
@@ -157,6 +157,27 @@ class CommandBuildersTest {
         assertFalse(parsed.runtimePermissions.containsKey("android.permission.INTERNET"))
         val disabled = PackageDetailsParser.parse("com.example.app", fixture.replace("enabled=1", "enabled=3"))
         assertTrue(disabled.isDisabled)
+    }
+
+    @Test
+    fun dumpsysParserPrefersTheUserZeroLineEnabledToken() {
+        val fixture = """
+            Package [com.example.app] (abc):
+              appId=10123
+              User 0: ceDataInode=1 installed=true hidden=false stopped=false enabled=2
+              User 10: ceDataInode=2 installed=true hidden=false stopped=false enabled=0
+              Packages:
+                Package [com.example.other] (def):
+                  User 0: ceDataInode=3 installed=true hidden=false stopped=false enabled=1
+        """.trimIndent()
+        assertEquals(2, PackageDetailsParser.parse("com.example.app", fixture).enabled)
+
+        val wrapped = """
+            Package [com.example.app] (abc):
+              User 0: ceDataInode=1 installed=true
+                enabled=4
+        """.trimIndent()
+        assertEquals(4, PackageDetailsParser.parse("com.example.app", wrapped).enabled)
     }
 
     @Test
@@ -244,6 +265,9 @@ class CommandBuildersTest {
         )) {
             assertTrue(pkg, PackageSafety.check(pkg, guards) is SafetyDecision.Blocked)
         }
+        val unverified = guards.copy(unverified = setOf("launcher"))
+        val failClosed = PackageSafety.check("com.example.app", unverified)
+        assertTrue(failClosed is SafetyDecision.Blocked && failClosed.code == "GUARDS_UNAVAILABLE")
     }
 
     @Test

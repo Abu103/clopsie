@@ -100,4 +100,18 @@ class RestoreStateTest {
         assertFalse(missing.ok)
         assertEquals("read_failed", missing.action)
     }
+
+    @Test
+    fun committedRecoveryDeletesTheRollbackArchive() {
+        val dir = tempDir("recover-rollback")
+        val (state, stateFile) = stateFor(dir, RestoreStateStore.PHASE_COMMITTED)
+        val rollbackDir = File(dir, "clopsie-rollback-test").apply { mkdirs() }
+        val archive = File(rollbackDir, "rollback.tar.gz").apply { writeText("archive") }
+        RestoreStateStore.write(stateFile, state.copy(rollbackArchive = archive.absolutePath))
+        File(state.target).mkdirs()
+        val result = RestoreStateStore.recover(stateFile, ::moveNoClobber, verifyTarget = { true })
+        assertTrue(result.ok)
+        assertEquals("committed", result.action)
+        assertFalse(rollbackDir.exists())
+    }
 }

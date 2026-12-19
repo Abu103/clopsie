@@ -931,6 +931,11 @@ fun BackupScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                 )
+                Text(
+                    text = "A restore has no manual undo. If it is interrupted, Clopsie recovers the previous app data the next time the bridge starts.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 PackageFilterChips(filter, onFilter = {
                     filter = it
                     selected = emptySet()

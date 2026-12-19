@@ -87,9 +87,11 @@ class BrokerServer(
                     }
                     val receiver = incomingTransfers[chunk.transferId]
                     if (receiver == null) {
-                        log("clopsie-broker: binary chunk for unknown transfer")
-                        beginShutdown("protocol_error", canAudit = false)
-                        break
+                        // Late chunk for a transfer that already ended (timeout,
+                        // cancel, cleanup). The operation's own error reports the
+                        // failure; keep the session for the next request.
+                        log("clopsie-broker: dropping binary chunk for unknown transfer")
+                        continue
                     }
                     receiver.onChunk(chunk.offset, chunk.data)
                     continue

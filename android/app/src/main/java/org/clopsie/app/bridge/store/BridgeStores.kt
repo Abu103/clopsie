@@ -128,7 +128,8 @@ class JournalStore(context: Context) {
     @Synchronized
     fun reload() {
         _entries.value = try {
-            file.all()
+            // Bound the file before any mutation rewrites it under the intent timeout.
+            file.prune().sortedByDescending { it.createdAtMs }
         } catch (_: Exception) {
             emptyList()
         }
@@ -187,6 +188,15 @@ class JournalStore(context: Context) {
     @Synchronized
     fun markConflict(id: String, reason: String): JournalEntry? = try {
         val updated = file.markConflict(id, reason)
+        refresh()
+        updated
+    } catch (_: Exception) {
+        null
+    }
+
+    @Synchronized
+    fun markAuditGap(id: String, reason: String): JournalEntry? = try {
+        val updated = file.markAuditGap(id, reason)
         refresh()
         updated
     } catch (_: Exception) {
