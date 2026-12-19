@@ -182,6 +182,26 @@ describe("budget packer", () => {
     expect(pack.notes.some((note) => note.includes("omitted 2 events"))).toBe(true);
   });
 
+  it("names the eviction limit honestly in the pack note", () => {
+    const input = fixture();
+    const base = { graph: { nodes: input.nodes, edges: [] }, keyframes: input.keyframes, framesById: input.framesById };
+    const opts = { thumbnailCount: 3, thumbnailMaxPx: 80 };
+
+    const countOnly = packBudget({ ...base, evictedFrames: 4, evictedFramesByBytes: 0 }, opts);
+    expect(countOnly.notes.some((note) => note.includes("4 early frames evicted by frame count"))).toBe(true);
+
+    const byteOnly = packBudget({ ...base, evictedFrames: 3, evictedFramesByBytes: 3 }, opts);
+    expect(byteOnly.notes.some((note) => note.includes("3 early frames evicted by the retained-bytes budget"))).toBe(true);
+
+    const mixed = packBudget({ ...base, evictedFrames: 5, evictedFramesByBytes: 2 }, opts);
+    expect(
+      mixed.notes.some((note) => note.includes("5 early frames evicted (2 by the retained-bytes budget, 3 by frame count)")),
+    ).toBe(true);
+
+    const none = packBudget(base, opts);
+    expect(none.notes.some((note) => note.includes("evicted"))).toBe(false);
+  });
+
   it("validates options and missing frames", () => {
     const input = fixture();
     const base = { graph: { nodes: input.nodes, edges: [] }, keyframes: input.keyframes, framesById: input.framesById };

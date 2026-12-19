@@ -84,8 +84,10 @@ export interface IngestMetadata {
   captureGaps: string[];
   audioAvailable: boolean;
   transcriptEngine?: string;
-  /** Live ingest only: frames evicted by rolling retention before this snapshot. */
+  /** Live ingest only: frames evicted by rolling retention before this snapshot (count- plus byte-driven). */
   evictedFrames?: number;
+  /** Live ingest only: subset of `evictedFrames` evicted by the retained-bytes budget rather than the frame-count cap. */
+  evictedFramesByBytes?: number;
 }
 
 export interface IngestData {

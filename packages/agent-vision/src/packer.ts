@@ -81,6 +81,8 @@ export interface BudgetPackInput {
   framesById: ReadonlyMap<string, VisualFrame>;
   /** Frames evicted by rolling retention before analysis; noted in the pack. */
   evictedFrames?: number;
+  /** Subset of `evictedFrames` evicted by the retained-bytes budget; drives the note wording. */
+  evictedFramesByBytes?: number;
 }
 
 export interface BudgetPack {
@@ -206,6 +208,26 @@ function clamp01(value: number): number {
 
 function round6(value: number): number {
   return Math.round(value * 1_000_000) / 1_000_000;
+}
+
+/**
+ * Honest eviction provenance for the pack note: name the limit that caused each
+ * eviction. `byBytes` of `total` evictions came from the retained-bytes budget;
+ * the rest came from the frame-count cap. Eviction only happens in rolling
+ * mode, so "evicted" already implies rolling retention.
+ */
+function retentionNote(total: number, byBytes: number): string {
+  const safeByBytes = Math.max(0, Math.min(byBytes, total));
+  const byCount = total - safeByBytes;
+  const frameWord = total === 1 ? "frame" : "frames";
+  const tail = "the timeline covers only the frames still buffered.";
+  if (safeByBytes > 0 && byCount > 0) {
+    return `${total} early ${frameWord} evicted (${safeByBytes} by the retained-bytes budget, ${byCount} by frame count); ${tail}`;
+  }
+  if (safeByBytes > 0) {
+    return `${total} early ${frameWord} evicted by the retained-bytes budget; ${tail}`;
+  }
+  return `${total} early ${frameWord} evicted by frame count; ${tail}`;
 }
 
 function buildCandidates(input: BudgetPackInput): Candidate[] {
@@ -449,9 +471,7 @@ export function packBudget(input: BudgetPackInput, options: BudgetPackOptions = 
   const notes: string[] = [];
   const evictedFrames = input.evictedFrames ?? 0;
   if (evictedFrames > 0) {
-    notes.push(
-      `${evictedFrames} early frame${evictedFrames === 1 ? "" : "s"} evicted by rolling retention; the timeline covers only the frames still buffered.`,
-    );
+    notes.push(retentionNote(evictedFrames, input.evictedFramesByBytes ?? 0));
   }
   const candidates = buildCandidates(input);
   const events = [...input.graph.nodes].sort((a, b) => a.startMs - b.startMs || a.id.localeCompare(b.id));
