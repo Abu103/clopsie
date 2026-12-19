@@ -17,3 +17,4 @@ Clopsie is licensed under Apache-2.0. It depends on and incorporates the followi
 | Native Shell (NSH) | Not used in the base | Apache-2.0 | The pre-base NSH port was removed; see `docs/decisions/android-ui-framework.md`. |
 
 If a dependency is added, update this file and ensure `scripts/check-licenses.mjs` allows its license.
+| jpeg-js 0.4.4 | JPEG encode/decode for the live-vision frame ring | BSD-3-Clause | Copyright the jpeg-js contributors. Source: https://github.com/eugeneware/jpeg-js. Zero transitive dependencies. |
