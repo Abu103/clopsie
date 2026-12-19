@@ -23,14 +23,14 @@ Every message has `type` and, where noted, `seq` (monotonic per connection).
 
 | Type | Direction | Fields | Meaning |
 | --- | --- | --- | --- |
-| `hello` | both | `protocol`, `device{id,name,platform,version}`, `capabilities[]` | Must be the first message. |
+| `hello` | both | `protocol`, `device{id,name,platform,version}`, `capabilities[]` | Must be the first message. Capabilities are duplex (v1.1 below); unknown strings are ignored. |
 | `subscribe` | PC to phone | `includeScreenshots`, `maxFps`, `maxEvents` | Set what is streamed. |
-| `snapshot` | phone to PC | `seq`, `timestamp`, `package`, `screen{width,height}`, `nodes[]`, `diff?` | Full tree, or a diff against the previous sequence. |
+| `snapshot` | phone to PC | `seq`, `timestamp`, `package`, `screen{width,height}`, `nodes[]`, `diff?`, `truncated?` | Full tree, or a diff against the previous sequence. `truncated` is v1.1. |
 | `event` | phone to PC | `seq`, `timestamp`, `event`, `package`, `detail?` | Window, content, focus, text or scroll change. |
-| `screenshot` | phone to PC | `seq`, `timestamp`, `format:"jpeg"`, `width`, `height`, `data` (base64) | Sent on change when subscribed, or after `capture`. |
+| `screenshot` | phone to PC | `seq`, `timestamp`, `format:"jpeg"`, `width`, `height`, `data` (base64), `captureId?` | Sent on change when subscribed, or after `capture`. `captureId` is v1.1. |
 | `capture` | PC to phone | `id` | Request one screenshot. |
-| `action` | PC to phone | `id`, `action`, `ref?`, `x?`, `y?`, `text?`, `durationMs?` | `tap`, `longPress`, `swipe`, `type`, `back`, `home`, `recents`. |
-| `action.result` | phone to PC | `id`, `ok`, `error?` | Result of an action. |
+| `action` | PC to phone | `id`, `action`, `ref?`, `x?`, `y?`, `text?`, `durationMs?`, `direction?` | `tap`, `longPress`, `swipe`, `type`, `scroll`, `focus`, `back`, `home`, `recents`. `scroll`/`focus` and `direction` are v1.1. |
+| `action.result` | phone to PC | `id`, `ok`, `error?`, `code?`, `elapsedMs?` | Result of an action. `code`/`elapsedMs` are v1.1. |
 | `ping` / `pong` | both | `nonce` | Health and latency probe. |
 | `error` | both | `code`, `message` | Recoverable protocol error. |
 
@@ -57,6 +57,58 @@ Node shape:
 - `wait_for_change(sinceSeq, timeoutMs)` returns as soon as a newer snapshot or event arrives, or reports a timeout. It must not poll the device.
 - Actions are serialized per peer and acknowledged with `action.result`.
 - On reconnect the PC requests a fresh snapshot; sequence numbers restart.
+
+## v1.1 additions (capability gated)
+
+v1.1 is additive: `hello.protocol` stays `1`, every v1 message keeps its shape, and a peer that advertises only the base capabilities (`snapshot`, `diff`, `events`, `screenshot`, `actions`) behaves exactly as before. Both peers advertise capabilities in `hello.capabilities` (duplex). Unknown capabilities are ignored; absence means the peer does not support the feature.
+
+| Capability | Advertised by | Enables |
+| --- | --- | --- |
+| `scroll` | phone | PC may send `action` with `action:"scroll"`. |
+| `focus` | phone | PC may send `action` with `action:"focus"`. |
+| `capture-id` | both | `screenshot.captureId` and correlated capture matching. |
+| `node-package` | both | node `package`. |
+| `snapshot-truncated` | both | `snapshot.truncated`. |
+| `action-error-code` | both | `action.result.code` and `action.result.elapsedMs`. |
+
+Example PC hello (base plus the fields it can receive):
+
+```json
+{"type":"hello","protocol":1,"device":{"id":"22222222-2222-4222-8222-222222222222","name":"Test PC","platform":"windows","version":"0.1.0"},"capabilities":["snapshot","diff","events","screenshot","actions","capture-id","node-package","snapshot-truncated","action-error-code"]}
+```
+
+Example phone hello:
+
+```json
+{"type":"hello","protocol":1,"device":{"id":"11111111-1111-4111-8111-111111111111","name":"Mock Pixel","platform":"android","version":"0.1.0"},"capabilities":["snapshot","diff","events","screenshot","actions","scroll","focus","capture-id","node-package","snapshot-truncated","action-error-code"]}
+```
+
+The advertisement binds the sender: the PC sends `scroll`/`focus` only when the phone advertised them, and the phone sends a v1.1 field only when the PC advertised it. Inbound v1.1 actions from an authenticated paired peer are accepted on their own validity.
+
+New actions:
+
+```json
+{"type":"action","id":"a1","action":"scroll","ref":"n12","direction":"forward"}
+{"type":"action","id":"a2","action":"scroll","x":360,"y":900,"direction":"backward"}
+{"type":"action","id":"a3","action":"focus","ref":"n9"}
+```
+
+- `scroll`: `direction` is required, one of `forward`, `backward`, `left`, `right`. The target is `ref` xor an (`x`,`y`) anchor, both optional, falling back to the focused scrollable node. No `text`, no `durationMs`.
+- `focus`: `ref` is required. No coordinates, `text`, or `durationMs`.
+
+New optional fields:
+
+```json
+{"type":"screenshot","seq":9,"timestamp":1760000000300,"format":"jpeg","width":720,"height":1600,"data":"...","captureId":"capture-1"}
+{"type":"snapshot","seq":10,"timestamp":1760000000400,"package":"com.example.app","screen":{"width":720,"height":1600},"truncated":true,"nodes":[{"ref":"n2","role":"button","bounds":[48,1900,672,2010],"package":"com.example.app"}]}
+{"type":"action.result","id":"a1","ok":false,"error":"ref n12 is stale","code":"stale_ref","elapsedMs":12}
+```
+
+- `screenshot.captureId` echoes `capture.id` for a capture answer; streamed frames omit it. The PC prefers the frame whose id matches an in-flight capture, rejects a `captureId` that matches none as a protocol error, and falls back to FIFO when the field is absent.
+- `snapshot.truncated: true` means the phone node cap dropped nodes. Node `package` (1-256 chars) is the owning window package.
+- `action.result.code` is a closed enum: `stale_ref`, `password_refused`, `secure_window`, `own_app_refused`, `locked`, `busy`, and the generic `failed`. `elapsedMs` is a non-negative integer of phone execution time. An unknown code is treated as `failed`, never thrown.
+
+Strict validation is preserved: when a capability was not advertised by the sender, its fields or actions are unknown keys/values and the receiver closes the connection with `protocol_error`. Size and rate limits are unchanged.
 
 ## MCP tools (PC server)
 
