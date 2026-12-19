@@ -221,7 +221,8 @@ Keyframe gate inputs the phone must provide:
 - Visible text through `snapshot` node `text`/`label` and content-free `event` details. Editable
   values, password text, and keyboard content are never sent (the #37 rules already enforce this).
 - Event timing near visual changes: the PC gate forces a keyframe for a frame within 300 ms of an
-  accessibility event (`a11yWindowMs`). 3 fps gives the gate more than one frame in that window.
+  accessibility event (`a11yWindowMs`). 3 fps puts at least one frame in or near that window for
+  most events; 5 fps leaves more margin, and the gate also keeps a pending change peak.
 - No phone-side dHash, OCR, or keyframe selection. The PC gate owns duplicates, change peaks,
   periodic anchors, and backpressure.
 
