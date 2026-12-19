@@ -431,10 +431,10 @@ function isForbiddenRelativePath(rel: string): boolean {
   return false;
 }
 
-async function resolveBundleAsset(
+export async function resolveBundleAsset(
   bundleRealDir: string,
   relativePath: string,
-  kind: string,
+  kind = "asset",
 ): Promise<{ absolutePath: string; relativePath: string; realPath: string }> {
   if (typeof relativePath !== "string" || isForbiddenRelativePath(relativePath)) {
     throw new VisionError("path_outside_bundle", `Unsafe ${kind} path "${String(relativePath).slice(0, 120)}"`, {
