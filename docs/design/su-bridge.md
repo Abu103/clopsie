@@ -641,3 +641,29 @@ Acceptance mapping from #20: section 5.11. Root helper is report-only, clearly l
 6. Q6 navigation: Settings entry with a full-screen Power tools hub, not a sixth tab.
 7. Q7 backup scope: v1 excludes external `/sdcard/Android/data` and APK files.
 8. Q8 audit retention: 2 MiB x 3 JSONL with text export is sufficient.
+
+## Claude security review triage (2026-12-19)
+
+Source: `docs/reviews/su-bridge-claude-brief.md` run in the user's Claude web account. Claude fetched this document from GitHub. Decisions below supersede the named sections where they conflict.
+
+| ID | Severity | Decision | Superseding change |
+| --- | --- | --- | --- |
+| C1 | High | Accepted | The launch secret, socket name, and expiry go on the broker's stdin (Shizuku stream or root ProcessBuilder stdin), never in a 0600 config file. The broker reads once and discards. Supersedes §2.2 steps 1/3/4 and the config details of Q3. |
+| C2 | High | Accepted | The app is the only writer of `audit.jsonl` and `journal.json`. The broker sends an `intent` event and blocks for `intent.ack` (sent after fsync), then executes and sends `result`. Supersedes the broker-written journal in §2.2/§2.7. |
+| C3 | High | Accepted | Kill switch sets a lock-free atomic flag first and kills tracked children immediately; `tryLock(2s)` only for the audit entry. Use a dedicated socket-reader thread. Launch children with `setsid` and kill the process group, or kill the PID plus `/proc` descendants. Add kill-during-restore to A03 tests. |
+| C4 | High | Accepted | Set and verify ownership and labels in staging before touching the live dir. Swap by rename with a root-only `STATE` marker and startup recovery. Label verification is mandatory: refuse restore if it fails. Capture and restore `cache`/`code_cache` ownership. Supersedes the reduced-fidelity wording of Q4. |
+| C5 | Medium | Device test | Test connecting to the shell-domain abstract socket from the app on the A03. If SELinux denies it, switch to inherited stdio transport with the same framing and HMAC. |
+| C6 | Medium | Accepted | One broker-side `PackageSafety` check for every mutating op. Hard-block Clopsie itself, installed root managers, Shizuku, launcher/IME/dialer/SMS, and device admins. |
+| C7 | Medium | Device test | Compare `/proc/self/ns/mnt` with `/proc/1/ns/mnt` at broker start. `nsenter` to the init namespace, or report `MOUNT_NS_ISOLATED` and disable backup/restore. |
+| C8 | Medium | Device test | Gate features on `CapEff` plus a staging capability probe, not on UID 0. A non-zero tar exit or "Permission denied" means a failed backup. |
+| C9 | Medium | Accepted | Suspend the target for the whole backup/restore, journal it, re-check `pidof` before the swap, and use no-clobber moves. |
+| C10 | Medium | Accepted | Count decompressed bytes in the TarGuard pass and during extraction. A root `lstat` walk of staging is authoritative before any live change. |
+| C11 | Medium | Accepted | Refuse to start unless `UserHandle.myUserId() == 0`; the broker also requires `uid / 100000 == 0`. |
+| C12 | Medium | Accepted | State the trust boundary plainly: the bridge is a safety and audit layer, not isolation from the Clopsie UID. Lock `runShell` down to recording with constant commands before v1, and prevent Link/AI from depending on the privilege package. |
+| C13 | Medium | Accepted | Use `android.util.AtomicFile` or an append-only fsynced journal, and derive the audit head from the last line. |
+| C14 | Low | Waived, partial fix | Set `accessibilityDataSensitive` on Power screens and dialogs on API 34+. Residual tapjacking risk below 34 is documented. |
+| C15 | Low | Accepted | Extend redaction: URL userinfo, `x-api-key`/`apikey`/`authorization`, JSON and escaped key forms, stateful PEM blocks, NFKC normalization, long base64/hex runs, possessive regexes, and an 8 KiB fuzz test. |
+| C16 | Low | Accepted | Stream dropbox through a tail ring buffer with a truncation flag and longer timeout; run logcat per PID. |
+| C17 | Low | Accepted | Apply the listed one-line fixes (exact package token parse, peercred-only rate cap, delete failed launch configs, absolute `/system/bin` paths in the shim, mark plans used before exec, warn that Keystore-wrapped restore data will not decrypt after reinstall). |
+
+**Checked and believed sound by Claude:** mutual HMAC domain separation and nonce binding, constant-time compare, peercred-before-read, frame caps, command/argument building, the `input` charset and keycode allowlist, `pm path` equality, plan single-use/TTL/recheck, tracked-PID stop, the root-detection helper wording, the screen-off limit, and the shell rows in the privilege matrix.
