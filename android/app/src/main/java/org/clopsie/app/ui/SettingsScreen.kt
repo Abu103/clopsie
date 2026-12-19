@@ -38,7 +38,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 import org.clopsie.app.AppGraph
+import org.clopsie.app.bridge.BridgeState
 import org.clopsie.app.interactions.InteractionAccessibilityService
+import org.clopsie.app.ui.power.PowerPanelScreen
 import org.clopsie.app.privilege.BackendResolver
 import org.clopsie.app.privilege.RecordingBackendPreference
 import org.clopsie.app.privilege.RootStatusKind
@@ -55,6 +57,12 @@ fun SettingsScreen(graph: AppGraph) {
     val scope = rememberCoroutineScope()
     val dynamicColorSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
     var backendMessage by rememberSaveable { mutableStateOf<String?>(null) }
+    var showPowerPanel by rememberSaveable { mutableStateOf(false) }
+    val bridgeState by graph.bridge.state.collectAsStateWithLifecycle()
+    if (showPowerPanel) {
+        PowerPanelScreen(graph = graph, onBack = { showPowerPanel = false })
+        return
+    }
     var checkingRoot by remember { mutableStateOf(false) }
     var accessibilityEnabled by remember {
         mutableStateOf(InteractionAccessibilityService.isEnabled(context))
@@ -97,6 +105,42 @@ fun SettingsScreen(graph: AppGraph) {
                 title = "Settings",
                 subtitle = "Appearance, recording defaults, optional privileged backends, and what stays on this device.",
             )
+        }
+
+        item {
+            SectionCard(
+                title = "Power tools",
+                subtitle = "Explicit privileged actions with restore lists, auditing, and a persistent kill switch. " +
+                    "Not reachable from Link, AI, Agent Bridge, or PC callers.",
+            ) {
+                val status = when (bridgeState.state) {
+                    BridgeState.ACTIVE -> (
+                        "Bridge active · " + (if (bridgeState.backendLabel == "root") "Root (UID 0)" else "Shell (UID 2000)")
+                        ) to PillTone.PRIMARY
+                    BridgeState.STARTING -> "Bridge starting" to PillTone.TERTIARY
+                    BridgeState.STOPPING -> "Bridge stopping" to PillTone.TERTIARY
+                    BridgeState.KILLED -> "Kill switch used" to PillTone.TERTIARY
+                    BridgeState.STOPPED -> if (bridgeState.error != null) "Stopped with error" to PillTone.ERROR else "Off" to PillTone.NEUTRAL
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "Status",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    StatusPill(label = status.first.uppercase(), tone = status.second)
+                }
+                Button(
+                    onClick = { showPowerPanel = true },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Open Power tools")
+                }
+            }
         }
 
         item {
