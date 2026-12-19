@@ -3,6 +3,7 @@ package org.clopsie.app.bridge
 import android.content.Context
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
+import android.util.Log
 import java.io.Closeable
 import java.io.File
 import java.io.InputStream
@@ -169,18 +170,19 @@ object BridgeLauncher {
             }
             if (connected == null) {
                 if (cancelled()) throw BridgeException("CANCELLED", "Bridge start was cancelled.")
-                if (!isAlive(started)) {
-                    val stderrText = synchronized(stderrLock) { stderr.toString() }
-                    throw BridgeException(
-                        if (mode == BridgeLaunchMode.ROOT) "ROOT_LAUNCH_FAILED" else "SHIZUKU_LAUNCH_FAILED",
-                        mapFailure(mode, exitCodeOf(started), stderrText, lastSocketError),
-                    )
-                }
+                // Try inherited stdio even if process liveness cannot be read;
+                // a dead process returns EOF immediately from the handshake read.
                 // Inherited-stdio fallback with the same framing and HMAC (C5).
                 try {
                     BridgeFraming.writeJson(started.outputStream, buildJson { put("type", "stdio") })
                     started.outputStream.flush()
                 } catch (error: Exception) {
+                    val stderrText = synchronized(stderrLock) { stderr.toString() }
+                    Log.e(
+                        "ClopsieBridge",
+                        "stdio fallback write failed: alive=${isAlive(started)} exit=${exitCodeOf(started)} " +
+                            "stderr=${stderrText.take(500)} lastSocket=$lastSocketError",
+                    )
                     throw BridgeException("STARTUP_FAILED", "Could not signal the stdio fallback: ${error.message}")
                 }
                 connected = ConnectedTransport(null, started.inputStream, started.outputStream)
@@ -422,13 +424,21 @@ object BridgeLauncher {
         }
     }
 
-    private fun isAlive(process: Process): Boolean = try {
-        process.exitValue()
-        false
-    } catch (_: IllegalThreadStateException) {
-        true
-    } catch (_: Exception) {
-        false
+    private fun isAlive(process: Process): Boolean {
+        return try {
+            val method = process.javaClass.getMethod("alive")
+            (method.invoke(process) as? Boolean) ?: true
+        } catch (_: Exception) {
+            try {
+                process.exitValue()
+                false
+            } catch (_: IllegalThreadStateException) {
+                true
+            } catch (_: Exception) {
+                // Liveness is unknown; let the handshake read decide.
+                true
+            }
+        }
     }
 
     private fun exitCodeOf(process: Process?): Int? {
