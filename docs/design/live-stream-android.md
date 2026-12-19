@@ -234,7 +234,9 @@ One encoder worker serves both streams and stills:
   A streamed `screenshot` never carries `captureId`.
 - A `capture {id}` request sets a pending capture. It takes priority over live frames: any pending
   live JPEG slot is discarded, the current encode (at most ~90 ms) is allowed to finish, then the
-  capture frame is encoded with the #37 capture ladder and enqueued with `captureId: "<id>"`.
+  capture frame is encoded with the #37 capture ladder and enqueued with `captureId: "<id>"`. While
+  a capture frame is in the slot, live frames may not replace it; live ticks are skipped until the
+  sender takes the capture. A capture is therefore answered with exactly one matching frame.
 - Capture answers are rate-limited to 2/s, matching #37. Excess requests are answered with the
   existing recoverable `error` mechanism (`busy`) rather than queued without bound.
 - `captureId` is sent only when the PC `hello.capabilities` contains `capture-id`. The current PC
@@ -334,8 +336,9 @@ dropped before they can hurt that chain.
   skipped before encoding. This saves CPU on a slow PC instead of encoding and then dropping.
 - `ImageReader` images are always closed even when their tick is skipped. The virtual display is
   never allowed to wait on the app.
-- When a captured image starts encoding, the frame slot may be replaced by a newer frame before the
-  sender takes it. Replacing an older live frame is allowed and counted as `coalesced`.
+- When a live image starts encoding, its frame slot may be replaced by a newer live frame before the
+  sender takes it. Replacing an older live frame is allowed and counted as `coalesced`. A capture
+  frame in the slot is marked non-replaceable; live ticks skip until it is sent.
 - Dropped frames are counted by reason (`slot_busy`, `queue_full`, `oversize`, `paused`,
   `no_session`, `capture_priority`, `rotation`). Counters are local only; no frame bytes or node
   text are logged.
