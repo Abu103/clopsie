@@ -191,7 +191,7 @@ data class AuditEntry(
 
     companion object {
         const val VERSION = 1
-        const val GENESIS_PREV = "0".repeat(64)
+        val GENESIS_PREV: String = "0".repeat(64)
 
         fun parse(text: String): AuditEntry? = try {
             val obj = Json.parse(text).obj("audit")
