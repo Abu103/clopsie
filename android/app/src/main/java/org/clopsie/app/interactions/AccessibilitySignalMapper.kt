@@ -34,6 +34,7 @@ data class AccessibilitySignal(
 object AccessibilityEventMapper {
     const val REDACTED_TEXT = "[redacted]"
     const val MAX_LABEL_LENGTH = 120
+    private const val UNKNOWN_SCROLL_DELTA = -1L
 
     fun map(signal: AccessibilitySignal): InteractionEvent? {
         val bounds = signal.bounds?.takeIf { it.hasArea }
@@ -129,6 +130,10 @@ object AccessibilityEventMapper {
         }
         return event.copy(tMs = event.tMs.coerceAtLeast(0L))
     }
+
+    /** Rejects the framework sentinel pair (-1, -1) when no scroll delta was populated. */
+    fun sanitizeScrollDeltas(dx: Long, dy: Long): Pair<Long, Long> =
+        if (dx == UNKNOWN_SCROLL_DELTA && dy == UNKNOWN_SCROLL_DELTA) 0L to 0L else dx to dy
 
     /** Collapses whitespace/control characters and bounds label length. */
     fun sanitizeLabel(raw: String?): String? {

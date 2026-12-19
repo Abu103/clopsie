@@ -29,6 +29,10 @@ object AccessibilityEventAdapter {
             AccessibilityEvent.TYPE_TOUCH_INTERACTION_END -> AccessibilityKind.TOUCH_END
             else -> return null
         }
+        val eventTime = event.eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis()
+        // Ignore events that happened before this recording started (for example
+        // the permission dialog click that preceded the capture service start).
+        if (eventTime < originUptimeMs) return null
         val source: AccessibilityNodeInfo? = try {
             event.source
         } catch (_: Exception) {
@@ -94,8 +98,10 @@ object AccessibilityEventAdapter {
                 } catch (_: Exception) {
                     0L
                 }
+                val sanitized = AccessibilityEventMapper.sanitizeScrollDeltas(scrollDx, scrollDy)
+                scrollDx = sanitized.first
+                scrollDy = sanitized.second
             }
-            val eventTime = event.eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis()
             val tMs = (eventTime - originUptimeMs).coerceAtLeast(0L)
             return AccessibilitySignal(
                 kind = kind,

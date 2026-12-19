@@ -387,6 +387,9 @@ class InteractionsTest {
 
         val longLabel = AccessibilityEventMapper.sanitizeLabel("a".repeat(200))
         assertEquals(AccessibilityEventMapper.MAX_LABEL_LENGTH, longLabel!!.length)
+        assertEquals(0L to 0L, AccessibilityEventMapper.sanitizeScrollDeltas(-1L, -1L))
+        assertEquals(0L to 393L, AccessibilityEventMapper.sanitizeScrollDeltas(0L, 393L))
+        assertEquals(-450L to 0L, AccessibilityEventMapper.sanitizeScrollDeltas(-450L, 0L))
     }
 
     @Test
