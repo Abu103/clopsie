@@ -17,7 +17,7 @@ class LinkServiceLifecycle(
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
     @Volatile
-    private var startedAtMs: Long = 0L
+    private var startedAtMs: Long = -1L
 
     @Volatile
     var timedOut: Boolean = false
@@ -29,11 +29,11 @@ class LinkServiceLifecycle(
     }
 
     fun onStopRequested() {
-        startedAtMs = 0L
+        startedAtMs = -1L
     }
 
     fun elapsedMs(nowMs: Long = clock()): Long =
-        if (startedAtMs <= 0L) 0L else (nowMs - startedAtMs).coerceAtLeast(0L)
+        if (startedAtMs < 0L) 0L else (nowMs - startedAtMs).coerceAtLeast(0L)
 
     fun onTimeout() {
         if (timedOut) return
