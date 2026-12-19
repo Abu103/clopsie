@@ -3,7 +3,6 @@ package org.clopsie.app.bridge
 import android.content.Context
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
-import android.os.UserHandle
 import java.io.Closeable
 import java.io.File
 import java.io.InputStream
@@ -93,11 +92,7 @@ object BridgeLauncher {
         cancelled: () -> Boolean = { false },
     ): BridgeLaunchResult {
         val uid = android.os.Process.myUid()
-        val userId = try {
-            UserHandle.myUserId()
-        } catch (_: Exception) {
-            uid / 100000
-        }
+        val userId = uid / 100000
         if (userId != 0 || uid / 100000 != 0) {
             throw BridgeException(
                 "PRIMARY_USER_ONLY",

@@ -285,7 +285,7 @@ class BridgeManager(
                 val deadline = System.currentTimeMillis() + 3000L
                 while (System.currentTimeMillis() < deadline) {
                     val alive = launchResult?.processAlive() == true
-                    if (!alive || activeClient.isClosed) break
+                    if (!alive || activeClient.isClosed()) break
                     try {
                         Thread.sleep(50)
                     } catch (_: InterruptedException) {
@@ -918,8 +918,11 @@ class BridgeManager(
                     put("uidScoped", false)
                 }
             }
-            "netpolicy.setGlobal" -> buildJson {
-                put("restrictBackground", loadNetPolicy().restrictBackground ?: false)
+            "netpolicy.setGlobal" -> {
+                val snapshot = loadNetPolicy()
+                buildJson {
+                    put("restrictBackground", snapshot.restrictBackground ?: false)
+                }
             }
             "netpolicy.setUid" -> {
                 val pkg = request.params.optString("package") ?: throw BridgeException("BAD_PARAM", "Missing package.")

@@ -23,6 +23,7 @@ import org.clopsie.app.bridge.LaunchPayload
 import org.clopsie.app.bridge.commands.CommandBuilders
 import org.clopsie.app.bridge.commands.ContextParser
 import org.clopsie.app.bridge.commands.PackageListParser
+import org.clopsie.app.core.optString
 
 /**
  * Privileged broker entry point launched by the su shim or Shizuku through
@@ -35,6 +36,7 @@ import org.clopsie.app.bridge.commands.PackageListParser
 object BrokerMain {
     private const val TAG = "clopsie-broker"
     private const val STARTUP_TIMEOUT_MS = 30_000L
+    private const val MAX_ACCEPT_PER_SECOND = 4
 
     @JvmStatic
     fun main(args: Array<String>) {
@@ -48,7 +50,7 @@ object BrokerMain {
     }
 
     fun run(args: Array<String>): Int {
-        val stdin = BufferedInputStream(System.in)
+        val stdin = BufferedInputStream(System.`in`)
         val payload = try {
             val line = LaunchPayload.readLine(stdin, LaunchPayload.MAX_PAYLOAD_LINE_BYTES)
             LaunchPayload.parse(line, System.currentTimeMillis())
@@ -435,9 +437,5 @@ object BrokerMain {
                 // ignore
             }
         }
-    }
-
-    companion object {
-        private const val MAX_ACCEPT_PER_SECOND = 4
     }
 }

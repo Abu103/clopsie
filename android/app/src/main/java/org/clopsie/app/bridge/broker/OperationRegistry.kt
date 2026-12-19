@@ -13,6 +13,7 @@ import org.clopsie.app.bridge.CapabilityProbe
 import org.clopsie.app.bridge.TarGuard
 import org.clopsie.app.bridge.TarGuardException
 import org.clopsie.app.bridge.TarPolicy
+import org.clopsie.app.bridge.commands.BackupIncludeList
 import org.clopsie.app.bridge.commands.AppOpsCatalog
 import org.clopsie.app.bridge.commands.AppOpsParser
 import org.clopsie.app.bridge.commands.CommandBuilders
@@ -1825,7 +1826,7 @@ class OperationRegistry(
             }
             return null
         }
-        fun packagesFromRole(text: String): Set<String> {
+        fun packagesFromRole(text: String): LinkedHashSet<String> {
             val result = LinkedHashSet<String>()
             for (line in text.lines()) {
                 val trimmed = line.trim()
