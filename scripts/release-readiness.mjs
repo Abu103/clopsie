@@ -245,11 +245,11 @@ for (const library of gradle.libraries) {
   }
 }
 for (const gap of gradleGaps) {
-  if (testOnlyAlias(gap.library.alias)) {
-    warn(`${gap.label} is test-only and ships nothing, but THIRD_PARTY_NOTICES.md has no row (license: EPL-1.0 for JUnit 4)`);
-  } else if (mentionedInNotices(gap.library.name)) {
+  if (mentionedInNotices(gap.library.name)) {
     gradleCovered += 1;
     ok(`${gap.label}`);
+  } else if (testOnlyAlias(gap.library.alias)) {
+    warn(`${gap.label} is test-only and ships nothing, but THIRD_PARTY_NOTICES.md has no row (license: EPL-1.0 for JUnit 4)`);
   } else {
     bad(`${gap.label} has no THIRD_PARTY_NOTICES.md entry or allowlisted license line`);
   }

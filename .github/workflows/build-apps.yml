@@ -88,6 +88,9 @@ jobs:
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Release readiness and SBOM
+        run: node scripts/release-readiness.mjs
+
       - name: Build CLI dependencies and TypeScript
         run: pnpm --filter "@clopsie/cli..." build
 
@@ -122,6 +125,8 @@ jobs:
           $stage = "dist/clopsie-windows-x64"
           New-Item -ItemType Directory -Force $stage | Out-Null
           Copy-Item release/clopsie-windows-x64.exe $stage
+          Copy-Item release/sbom.cdx.json $stage
+          Copy-Item release/sbom.cdx.json dist/sbom.cdx.json
           Copy-Item LICENSE, NOTICE, THIRD_PARTY_NOTICES.md $stage
           Copy-Item packages/cli-foss/README.md "$stage/README.md"
           $exeHash = (Get-FileHash release/clopsie-windows-x64.exe -Algorithm SHA256).Hash.ToLower()
@@ -136,6 +141,7 @@ jobs:
           path: |
             dist/clopsie-windows-x64.zip
             dist/clopsie-windows-x64.zip.sha256
+            dist/sbom.cdx.json
           if-no-files-found: error
 
   release:
@@ -156,7 +162,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-assets
-          find artifacts -type f \( -name "*.apk" -o -name "*.zip" -o -name "*.sha256" -o -name "LICENSE" -o -name "NOTICE" -o -name "THIRD_PARTY_NOTICES.md" \) -exec cp {} release-assets/ \;
+          find artifacts -type f \( -name "*.apk" -o -name "*.zip" -o -name "*.sha256" -o -name "sbom.cdx.json" -o -name "LICENSE" -o -name "NOTICE" -o -name "THIRD_PARTY_NOTICES.md" \) -exec cp {} release-assets/ \;
           cd release-assets
           sha256sum *.apk *.zip > SHA256SUMS
           ls -la

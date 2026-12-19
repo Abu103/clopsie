@@ -48,6 +48,9 @@ jobs:
       - name: Check licenses
         run: pnpm run licenses
 
+      - name: Check release readiness
+        run: node scripts/release-readiness.mjs
+
   android:
     name: Android Compose (unit tests, lint, debug APK)
     runs-on: ubuntu-latest

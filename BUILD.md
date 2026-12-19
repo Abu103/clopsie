@@ -78,7 +78,7 @@ pnpm run catalog:test
 
 1. CI is green on `main`.
 2. Dispatch `Build apps` and download the Android and Windows CLI artifacts.
-3. Verify SHA-256 sums.
+3. Verify SHA-256 sums against `SHA256SUMS` in the GitHub Release (and the per-artifact `.sha256` files in the workflow artifacts).
 4. Test the Windows executable on Windows 11 (`--version`, `--help`, `doctor`, `sources`, short recording, `ai` catalog commands, `link` commands) and install the APK on a physical Android device.
 5. Tag `clopsie-vX.Y.Z` and let `Build apps` publish the release with licenses and source.
 
