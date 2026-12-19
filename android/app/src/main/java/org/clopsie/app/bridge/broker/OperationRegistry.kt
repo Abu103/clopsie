@@ -1971,15 +1971,19 @@ class OperationRegistry(
         val enabledImes = packagesFromComponents(probe(CommandBuilders.imeList()).text, '\n')
         val imeSet = LinkedHashSet<String>(enabledImes)
         defaultIme?.let { imeSet.add(it) }
-        val sms = packagesFromRole(probe(CommandBuilders.roleHolders("android.app.role.SMS")).text)
-        val smsSetting = packageFromComponent(probe(CommandBuilders.settingsGetSecure("sms_default_application")).text)
-        smsSetting?.let { sms.add(it) }
-        val dialer = packagesFromRole(probe(CommandBuilders.roleHolders("android.app.role.DIALER")).text)
-        val dialerSetting = packageFromComponent(probe(CommandBuilders.settingsGetSecure("dialer_default_application")).text)
-        dialerSetting?.let { dialer.add(it) }
+        val smsRole = probe(CommandBuilders.roleHolders("android.app.role.SMS"))
+        val smsSetting = probe(CommandBuilders.settingsGetSecure("sms_default_application"))
+        val sms = packagesFromRole(smsRole.text)
+        packageFromComponent(smsSetting.text)?.let { sms.add(it) }
+        if (!smsRole.ok && !smsSetting.ok) unverified.add("SMS app")
+        val dialerRole = probe(CommandBuilders.roleHolders("android.app.role.DIALER"))
+        val dialerSetting = probe(CommandBuilders.settingsGetSecure("dialer_default_application"))
+        val dialer = packagesFromRole(dialerRole.text)
+        packageFromComponent(dialerSetting.text)?.let { dialer.add(it) }
+        if (!dialerRole.ok && !dialerSetting.ok) unverified.add("dialer")
         val adminProbe = probe(CommandBuilders.dpmList())
         val admins = if (adminProbe.ok) {
-            LinkedHashSet(packageRegex.findAll(adminProbe.text).map { it.value })
+            LinkedHashSet(packageRegex.findAll(adminProbe.text).map { it.value }.toList())
         } else {
             // dpm list is missing on older Android; dumpsys is the fallback.
             val policyProbe = probe(CommandBuilders.dumpsysDevicePolicy())
