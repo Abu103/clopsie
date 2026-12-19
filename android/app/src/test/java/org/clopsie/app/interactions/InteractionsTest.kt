@@ -185,6 +185,18 @@ class InteractionsTest {
     }
 
     @Test
+    fun accessibilityAndTextSourcesAreGatedByTheInteractionCaptureSetting() {
+        // Off wins even when Android's accessibility service is enabled.
+        assertFalse(InteractionCapturePolicy.accessibilityEnabled(false, true))
+        assertFalse(InteractionCapturePolicy.textCaptureEnabled(false, true))
+        // On still needs the accessibility service / the text capture choice.
+        assertTrue(InteractionCapturePolicy.accessibilityEnabled(true, true))
+        assertFalse(InteractionCapturePolicy.accessibilityEnabled(true, false))
+        assertTrue(InteractionCapturePolicy.textCaptureEnabled(true, true))
+        assertFalse(InteractionCapturePolicy.textCaptureEnabled(true, false))
+    }
+
+    @Test
     fun coordinateMappingHandlesRangeAndRotation() {
         assertEquals(ScreenPoint(0, 0), CoordinateMapper.map(0, 0, xRange, yRange, portrait))
         assertEquals(ScreenPoint(719, 1599), CoordinateMapper.map(720, 1600, xRange, yRange, portrait))

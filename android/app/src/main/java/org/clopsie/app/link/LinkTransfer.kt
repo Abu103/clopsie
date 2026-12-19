@@ -90,8 +90,15 @@ object LinkPaths {
         var used = 0
         var index = 0
         while (index < base.length) {
-            val codePoint = base.codePointAt(index)
-            val chars = Character.charCount(codePoint)
+            // Keep a surrogate pair together so a code point is never split.
+            val chars = if (base[index].isHighSurrogate() &&
+                index + 1 < base.length &&
+                base[index + 1].isLowSurrogate()
+            ) {
+                2
+            } else {
+                1
+            }
             val piece = base.substring(index, index + chars)
             val bytes = piece.toByteArray(Charsets.UTF_8).size
             if (used + bytes > budget) break

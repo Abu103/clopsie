@@ -39,8 +39,10 @@ class InteractionCaptureRuntime(
         interactionCaptureSetting: Boolean,
         textCaptureSetting: Boolean,
     ): InteractionCaptureSession {
-        val accessibilityActive = interactionCaptureSetting &&
-            InteractionAccessibilityService.isEnabled(appContext)
+        val accessibilityActive = InteractionCapturePolicy.accessibilityEnabled(
+            interactionCaptureSetting = interactionCaptureSetting,
+            accessibilityServiceEnabled = InteractionAccessibilityService.isEnabled(appContext),
+        )
         // Every source, including privileged raw getevent, is gated on the setting.
         val rawBackend = InteractionCapturePolicy.rawBackend(
             interactionCaptureSetting = interactionCaptureSetting,
@@ -55,7 +57,10 @@ class InteractionCaptureRuntime(
             originUptimeMs = SystemClock.uptimeMillis(),
             accessibilityRequested = interactionCaptureSetting,
             accessibilityActive = accessibilityActive,
-            textCaptureEnabled = textCaptureSetting && interactionCaptureSetting,
+            textCaptureEnabled = InteractionCapturePolicy.textCaptureEnabled(
+                interactionCaptureSetting = interactionCaptureSetting,
+                textCaptureSetting = textCaptureSetting,
+            ),
             rawBackend = rawBackend,
         )
         val previous = synchronized(lock) {
@@ -92,7 +97,8 @@ class InteractionCaptureSession internal constructor(
     val originWallMs: Long,
     val originUptimeMs: Long,
     private val accessibilityRequested: Boolean,
-    private val accessibilityActive: Boolean,
+    /** True only when the Clopsie setting and the Android accessibility service are both on. */
+    val accessibilityActive: Boolean,
     val textCaptureEnabled: Boolean,
     private val rawBackend: EffectiveBackend?,
 ) {

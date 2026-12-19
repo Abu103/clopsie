@@ -72,10 +72,14 @@ class LinkService : Service() {
             lifecycle.onStopRequested()
             stopRequested = true
             scope.launch {
-                runtime.stopEngine()
-                mainHandler.post {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                try {
+                    runtime.stopEngine()
+                } finally {
+                    // Always leave the foreground, even if stopping the engine throws.
+                    mainHandler.post {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                    }
                 }
             }
             return START_NOT_STICKY

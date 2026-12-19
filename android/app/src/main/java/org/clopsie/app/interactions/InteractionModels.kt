@@ -77,6 +77,18 @@ data class ScreenMetrics(
  * when a privileged recording backend is active.
  */
 object InteractionCapturePolicy {
+    /** Accessibility capture needs both the Clopsie setting and the Android service enabled. */
+    fun accessibilityEnabled(
+        interactionCaptureSetting: Boolean,
+        accessibilityServiceEnabled: Boolean,
+    ): Boolean = interactionCaptureSetting && accessibilityServiceEnabled
+
+    /** Text labels are captured only when interaction capture and text capture are both on. */
+    fun textCaptureEnabled(
+        interactionCaptureSetting: Boolean,
+        textCaptureSetting: Boolean,
+    ): Boolean = interactionCaptureSetting && textCaptureSetting
+
     /**
      * The backend raw input capture may use, or null when it must not run.
      * A privileged recording backend is reused when the setting is on;
