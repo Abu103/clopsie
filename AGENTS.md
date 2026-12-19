@@ -26,6 +26,15 @@ These rules apply to every session and child session working in this repository.
 - The official `android/skills` guidance selected for this project is vendored under `.opencode/skills/` (`adaptive`, `agp-9-upgrade`, `android-cli`, `edge-to-edge`, `navigation-3`, `r8-analyzer`, `styles`, `testing-setup`). Read the relevant `SKILL.md` before Android changes.
 - The `android-skills` MCP server is also registered in the user's OpenCode config. If it is not yet visible in a session, use the vendored skills until OpenCode is restarted.
 
+## Device access
+
+- Default phone: Samsung A03 (`android:192.168.1.2:5555`), pinned as `PHONEDRIVER_DEVICE` in the phonedriver MCP config. Use phonedriver for phone interaction, never raw adb; if raw adb is unavoidable, pass `-s <serial>`.
+- Vivo V2437 (`android:192.168.1.4:5555`): allowed only on the hidden display, never on main. It is a personal phone.
+- Main display is allowed only on the A03, and only when the hidden display cannot do the action (for example `press lock`, `press notifications`, a lane refusing orientation presses, or an app that refuses virtual displays).
+- The phonedriver MCP is already set to the A03, so go straight to `launch` and actions. Call `phonedriver devices` only when you need the device list, a lease or lane check, or to switch device (for example `use: "android:192.168.1.4:5555"` for hidden-only Vivo work, then switch back to the A03). If another session holds the lease, use a lane (`+a`, `+b`) or wait instead of fighting for it.
+- Display modes: hidden needs Android 13+, the phone unlocked, and a few seconds to reconnect when switching. Hidden keeps the user's screen free but cannot do everything; switch back to hidden as soon as the main-only action is done.
+- Personal data: read-only outside the proof, never message anyone, uninstall test clones when done, redact screenshots.
+
 ## Session start protocol
 
 Orient from the current repository before editing, never from an earlier conversation:
