@@ -191,7 +191,7 @@ export async function runAsrStream(
             tMs: Math.max(0, Math.round(raw.tMs)),
             text: collapseWhitespace(raw.text).slice(0, MAX_TEXT_CHARS),
           };
-          if (raw.final === true) partial.final = true;
+          if (typeof raw.final === "boolean") partial.final = raw.final;
           if (typeof raw.startMs === "number" && Number.isFinite(raw.startMs)) partial.startMs = Math.max(0, Math.round(raw.startMs));
           if (typeof raw.endMs === "number" && Number.isFinite(raw.endMs)) partial.endMs = Math.max(0, Math.round(raw.endMs));
           if (partial.text.length > 0 && partials.length < 10_000) partials.push(partial);

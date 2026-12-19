@@ -126,15 +126,23 @@ function fencedBlocks(body: string): string[] {
 }
 
 function parseJsonBlocks<T>(body: string, section: string, expected: "array" | "any"): T | undefined {
-  for (const block of fencedBlocks(body)) {
+  const blocks = fencedBlocks(body);
+  for (const block of blocks) {
     let parsed: unknown;
     try {
       parsed = JSON.parse(block);
-    } catch {
+    } catch (error) {
+      if (blocks.length === 1) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new VisionError("invalid_bundle", `Invalid JSON in "${section}" section: ${message}`);
+      }
       continue;
     }
     if (expected === "array" && !Array.isArray(parsed)) continue;
     return parsed as T;
+  }
+  if (blocks.length > 0) {
+    throw new VisionError("invalid_bundle", `Invalid JSON in "${section}" section`);
   }
   return undefined;
 }
