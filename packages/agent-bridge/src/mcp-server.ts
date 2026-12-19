@@ -806,24 +806,29 @@ export class McpServer {
 
     this.register(
       "eye_act",
-      "Perform an action (tap, longPress, swipe, type, back, home, recents) using a stable ref from eye_state or coordinates, wait for the UI to settle, and return the resulting diff and current state in one turn. Use settleTimeoutMs for slower transitions.",
+      "Perform an action (tap, longPress, swipe, type, scroll, focus, back, home, recents) using a stable ref from eye_state or coordinates, wait for the UI to settle, and return the resulting diff and current state in one turn. Use settleTimeoutMs for slower transitions.",
       {
         type: "object",
         properties: {
           device: DEVICE_PROPERTY,
           action: {
             type: "string",
-            enum: ["tap", "longPress", "swipe", "type", "back", "home", "recents"],
+            enum: ["tap", "longPress", "swipe", "type", "scroll", "focus", "back", "home", "recents"],
             description: "Action to perform on the phone.",
           },
           ref: { type: "string", description: "Stable Eye ref from eye_state/eye_watch (for example e2), or a current snapshot ref." },
-          x: { type: "integer", minimum: 0, maximum: BRIDGE_MAX_ACTION_COORDINATE, description: "Tap/longPress X coordinate." },
-          y: { type: "integer", minimum: 0, maximum: BRIDGE_MAX_ACTION_COORDINATE, description: "Tap/longPress Y coordinate." },
+          x: { type: "integer", minimum: 0, maximum: BRIDGE_MAX_ACTION_COORDINATE, description: "Tap/longPress X coordinate or scroll anchor X." },
+          y: { type: "integer", minimum: 0, maximum: BRIDGE_MAX_ACTION_COORDINATE, description: "Tap/longPress Y coordinate or scroll anchor Y." },
           x1: { type: "integer", minimum: 0, maximum: BRIDGE_MAX_ACTION_COORDINATE, description: "Swipe start X." },
           y1: { type: "integer", minimum: 0, maximum: BRIDGE_MAX_ACTION_COORDINATE, description: "Swipe start Y." },
           x2: { type: "integer", minimum: 0, maximum: BRIDGE_MAX_ACTION_COORDINATE, description: "Swipe end X." },
           y2: { type: "integer", minimum: 0, maximum: BRIDGE_MAX_ACTION_COORDINATE, description: "Swipe end Y." },
           text: { type: "string", description: "Text for action type (up to 16 KiB UTF-8)." },
+          direction: {
+            type: "string",
+            enum: ["forward", "backward", "left", "right"],
+            description: "Required scroll direction.",
+          },
           durationMs: { type: "integer", minimum: 1, maximum: BRIDGE_MAX_DURATION_MS, description: "longPress (default 500) or swipe (default 300) duration." },
           settleTimeoutMs: {
             type: "integer",

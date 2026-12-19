@@ -2,6 +2,7 @@
 
 import { BridgeError } from "./errors.js";
 import {
+  BRIDGE_ALL_CAPABILITIES,
   BRIDGE_FRAME_HEADER_BYTES,
   BRIDGE_FRAME_JSON,
   BRIDGE_MAX_FRAME_BYTES,
@@ -20,7 +21,8 @@ function frameHeader(kind: number, length: number): Buffer {
 
 /** Encode and validate a bridge message as a single J frame. */
 export function encodeBridgeFrame(message: BridgeMessage | unknown): Buffer {
-  const validated = validateBridgeMessage(message);
+  // Structural validation only: negotiated capability gating happens in the session.
+  const validated = validateBridgeMessage(message, { capabilities: BRIDGE_ALL_CAPABILITIES });
   const payload = Buffer.from(JSON.stringify(validated), "utf8");
   if (payload.length > BRIDGE_MAX_FRAME_BYTES) {
     throw new BridgeError(
@@ -49,7 +51,8 @@ function decodeJsonPayload(payload: Buffer): BridgeMessage {
       reason: "invalid_json",
     });
   }
-  return validateBridgeMessage(parsed);
+  // Decode structurally; the session re-validates against negotiated capabilities.
+  return validateBridgeMessage(parsed, { capabilities: BRIDGE_ALL_CAPABILITIES });
 }
 
 /**

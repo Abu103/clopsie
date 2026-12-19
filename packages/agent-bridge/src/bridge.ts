@@ -56,7 +56,7 @@ import type {
   EyeWatchToolResult,
 } from "./eye-types.js";
 import {
-  BRIDGE_DEFAULT_CAPABILITIES,
+  BRIDGE_PC_DEFAULT_CAPABILITIES,
   BRIDGE_DEFAULT_MAX_EVENTS,
   BRIDGE_DEFAULT_MAX_FPS,
   BRIDGE_DEFAULT_PORT,
@@ -108,6 +108,8 @@ export interface AgentBridgeOptions {
   now?: () => number;
   /** Eye v1 daemon/provider settings (screenshots stream after eye_start). */
   eye?: EyeOptions;
+  /** PC hello capabilities override (default: base v1 plus v1.1 receive fields). */
+  capabilities?: readonly string[];
 }
 
 export interface BridgeConnectOptions {
@@ -322,6 +324,7 @@ export class AgentBridge {
   private readonly defaultIncludeScreenshots: boolean;
   private readonly defaultMaxFps: number;
   private readonly defaultMaxEvents: number;
+  private readonly defaultCapabilities: string[];
   private readonly now: () => number;
   private readonly eyeService: EyeService;
   private readonly sessions = new Map<string, BridgeSession>();
@@ -366,6 +369,7 @@ export class AgentBridge {
     this.defaultIncludeScreenshots = options.includeScreenshots ?? false;
     this.defaultMaxFps = options.maxFps ?? BRIDGE_DEFAULT_MAX_FPS;
     this.defaultMaxEvents = options.maxEvents ?? BRIDGE_DEFAULT_MAX_EVENTS;
+    this.defaultCapabilities = [...(options.capabilities ?? BRIDGE_PC_DEFAULT_CAPABILITIES)];
     this.now = options.now ?? (() => Date.now());
     this.eyeService = new EyeService(options.eye, this.now);
   }
@@ -824,7 +828,7 @@ export class AgentBridge {
             pinnedFingerprint: peer.fingerprint,
             transport: this.transport,
             timeoutMs,
-            capabilities: BRIDGE_DEFAULT_CAPABILITIES,
+            capabilities: this.defaultCapabilities,
           });
           live.set(kind, { prepared, endpoint });
           break;

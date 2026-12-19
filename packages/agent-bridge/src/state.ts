@@ -27,6 +27,7 @@ export interface BridgeScreenshotEntry {
   height: number;
   data: Buffer;
   receivedAt: number;
+  captureId?: string;
 }
 
 export interface BridgeScreenshotMeta {
@@ -37,6 +38,7 @@ export interface BridgeScreenshotMeta {
   height: number;
   bytes: number;
   receivedAt: number;
+  captureId?: string;
 }
 
 export interface BridgeSnapshotMeta {
@@ -45,6 +47,7 @@ export interface BridgeSnapshotMeta {
   package: string;
   screen: BridgeScreen;
   nodeCount: number;
+  truncated?: boolean;
 }
 
 export interface BridgeEventsSlice {
@@ -67,6 +70,7 @@ function cloneNode(node: BridgeNode): BridgeNode {
   if (node.label !== undefined) copy.label = node.label;
   if (node.parent !== undefined) copy.parent = node.parent;
   if (node.text !== undefined) copy.text = node.text;
+  if (node.package !== undefined) copy.package = node.package;
   return copy;
 }
 
@@ -147,24 +151,28 @@ export class BridgePeerCache {
 
   getSnapshot(): BridgeResolvedSnapshot | null {
     if (!this.snapshot) return null;
-    return {
+    const snapshot: BridgeResolvedSnapshot = {
       seq: this.snapshot.seq,
       timestamp: this.snapshot.timestamp,
       package: this.snapshot.package,
       screen: cloneScreen(this.snapshot.screen),
       nodes: this.snapshot.nodes.map(cloneNode),
     };
+    if (this.snapshot.truncated !== undefined) snapshot.truncated = this.snapshot.truncated;
+    return snapshot;
   }
 
   getSnapshotMeta(): BridgeSnapshotMeta | null {
     if (!this.snapshot) return null;
-    return {
+    const meta: BridgeSnapshotMeta = {
       seq: this.snapshot.seq,
       timestamp: this.snapshot.timestamp,
       package: this.snapshot.package,
       screen: cloneScreen(this.snapshot.screen),
       nodeCount: this.snapshot.nodes.length,
     };
+    if (this.snapshot.truncated !== undefined) meta.truncated = this.snapshot.truncated;
+    return meta;
   }
 
   hasSnapshot(): boolean {
@@ -246,6 +254,7 @@ export class BridgePeerCache {
         package: message.package,
         screen: cloneScreen(message.screen),
         nodes: [...nextMap.values()],
+        ...(message.truncated !== undefined ? { truncated: message.truncated } : {}),
       };
       this.lastSnapshotWasDiff = true;
     } else {
@@ -257,6 +266,7 @@ export class BridgePeerCache {
         package: message.package,
         screen: cloneScreen(message.screen),
         nodes: [...message.nodes],
+        ...(message.truncated !== undefined ? { truncated: message.truncated } : {}),
       };
       this.lastSnapshotWasDiff = false;
     }
@@ -293,6 +303,7 @@ export class BridgePeerCache {
       height: message.height,
       data,
       receivedAt,
+      ...(message.captureId !== undefined ? { captureId: message.captureId } : {}),
     };
     this.recordSequence(message.seq);
   }
@@ -304,7 +315,7 @@ export class BridgePeerCache {
 
   getScreenshotMeta(): BridgeScreenshotMeta | null {
     if (!this.screenshot) return null;
-    return {
+    const meta: BridgeScreenshotMeta = {
       seq: this.screenshot.seq,
       timestamp: this.screenshot.timestamp,
       format: this.screenshot.format,
@@ -313,6 +324,8 @@ export class BridgePeerCache {
       bytes: this.screenshot.data.length,
       receivedAt: this.screenshot.receivedAt,
     };
+    if (this.screenshot.captureId !== undefined) meta.captureId = this.screenshot.captureId;
+    return meta;
   }
 
   eventsSince(sinceSeq: number): BridgeEventsSlice {

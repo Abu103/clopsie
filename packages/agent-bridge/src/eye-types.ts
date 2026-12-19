@@ -1,7 +1,12 @@
 /** Types, limits, and result shapes for the Eye v1 layer over Agent Bridge. */
 
 import type { LinkDevice } from "@clopsie/link-core";
-import type { BridgeActionName, BridgeEventMessage, BridgeScreen } from "./protocol.js";
+import type {
+  BridgeActionName,
+  BridgeEventMessage,
+  BridgeScreen,
+  BridgeScrollDirection,
+} from "./protocol.js";
 
 export const EYE_EVENT_LOG_WINDOW_MS = 5 * 60_000;
 export const EYE_EVENT_LOG_MAX_ENTRIES = 5000;
@@ -101,7 +106,7 @@ export interface EyeState {
   ocrRegions: EyeOcrRegion[];
   frame: EyeFrameMeta | null;
   nodeCount: number;
-  /** True when output lists or text fields were truncated to Eye limits. */
+  /** True when output lists/text were clipped or the phone reported snapshot truncation. */
   truncated: boolean;
 }
 
@@ -168,6 +173,7 @@ export interface EyeActInput {
   y2?: number;
   text?: string;
   durationMs?: number;
+  direction?: BridgeScrollDirection;
   settleTimeoutMs?: number;
 }
 

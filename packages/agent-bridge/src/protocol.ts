@@ -39,13 +39,64 @@ export const BRIDGE_MAX_NONCE_CHARS = 128;
 export const BRIDGE_MAX_ID_CHARS = 128;
 export const BRIDGE_MAX_SCREENSHOT_BYTES = 1024 * 1024;
 
-export const BRIDGE_DEFAULT_CAPABILITIES = [
+export const BRIDGE_BASE_CAPABILITIES = [
   "snapshot",
   "diff",
   "events",
   "screenshot",
   "actions",
 ] as const;
+
+/** v1.1 capability strings. The phone advertises scroll/focus actions it accepts; the PC advertises the fields it can receive. */
+export const BRIDGE_V1_1_CAPABILITIES = [
+  "scroll",
+  "focus",
+  "capture-id",
+  "node-package",
+  "snapshot-truncated",
+  "action-error-code",
+] as const;
+
+/** v1.1 receive capabilities advertised by the PC hello (and gated by the phone hello). */
+export const BRIDGE_V1_1_RECEIVE_CAPABILITIES = [
+  "capture-id",
+  "node-package",
+  "snapshot-truncated",
+  "action-error-code",
+] as const;
+
+/** Base v1 capabilities for a plain v1 peer (mock phone default). */
+export const BRIDGE_DEFAULT_CAPABILITIES = [...BRIDGE_BASE_CAPABILITIES] as const;
+
+/** Default PC hello capabilities: base v1 plus the v1.1 fields this PC can receive. */
+export const BRIDGE_PC_DEFAULT_CAPABILITIES = [
+  ...BRIDGE_BASE_CAPABILITIES,
+  ...BRIDGE_V1_1_RECEIVE_CAPABILITIES,
+] as const;
+
+/** Every capability known to this build, used only for structural frame validation. */
+export const BRIDGE_ALL_CAPABILITIES = [
+  ...BRIDGE_BASE_CAPABILITIES,
+  ...BRIDGE_V1_1_CAPABILITIES,
+] as const;
+
+export const BRIDGE_ACTION_ERROR_CODES = [
+  "stale_ref",
+  "password_refused",
+  "secure_window",
+  "own_app_refused",
+  "locked",
+  "busy",
+  "failed",
+] as const;
+
+export type BridgeActionErrorCode = (typeof BRIDGE_ACTION_ERROR_CODES)[number];
+
+export function normalizeBridgeActionErrorCode(value: string): BridgeActionErrorCode {
+  return (BRIDGE_ACTION_ERROR_CODES as readonly string[]).includes(value)
+    ? (value as BridgeActionErrorCode)
+    : "failed";
+}
 
 export type BridgeDevice = LinkDevice;
 
@@ -76,6 +127,8 @@ export interface BridgeNode {
   label?: string;
   parent?: string;
   text?: string;
+  /** Owning window package (v1.1, gated by node-package). */
+  package?: string;
 }
 
 export interface BridgeSnapshotDiff {
@@ -97,6 +150,8 @@ export interface BridgeSnapshotMessage {
    */
   nodes: BridgeNode[];
   diff?: BridgeSnapshotDiff;
+  /** True when the phone node cap dropped nodes (v1.1, gated by snapshot-truncated). */
+  truncated?: boolean;
 }
 
 export type BridgeJsonValue =
@@ -124,6 +179,8 @@ export interface BridgeScreenshotMessage {
   width: number;
   height: number;
   data: string;
+  /** Echoes capture.id for a capture response (v1.1, gated by capture-id). */
+  captureId?: string;
 }
 
 export interface BridgeCaptureMessage {
@@ -131,11 +188,25 @@ export interface BridgeCaptureMessage {
   id: string;
 }
 
-export type BridgeActionName = "tap" | "longPress" | "swipe" | "type" | "back" | "home" | "recents";
+export type BridgeActionName =
+  | "tap"
+  | "longPress"
+  | "swipe"
+  | "type"
+  | "scroll"
+  | "focus"
+  | "back"
+  | "home"
+  | "recents";
+
+export type BridgeScrollDirection = "forward" | "backward" | "left" | "right";
 
 /**
  * Wire action message. For tap/longPress x and y are pixel coordinates; for
  * swipe x and y are [from, to] coordinate pairs ([x1, x2] and [y1, y2]).
+ * For scroll, direction is required and the target is ref xor x/y anchor
+ * (both optional; absent targets the focused scrollable node). Focus requires
+ * ref only.
  */
 export interface BridgeActionMessage {
   type: "action";
@@ -146,6 +217,7 @@ export interface BridgeActionMessage {
   y?: number | [number, number];
   text?: string;
   durationMs?: number;
+  direction?: BridgeScrollDirection;
 }
 
 export interface BridgeActionResultMessage {
@@ -153,6 +225,10 @@ export interface BridgeActionResultMessage {
   id: string;
   ok: boolean;
   error?: string;
+  /** Machine-readable failure reason (v1.1, gated by action-error-code; unknown values normalize to failed). */
+  code?: BridgeActionErrorCode;
+  /** Phone-reported execution duration (v1.1, gated by action-error-code). */
+  elapsedMs?: number;
 }
 
 export interface BridgePingMessage {
@@ -190,6 +266,7 @@ export interface BridgeResolvedSnapshot {
   package: string;
   screen: BridgeScreen;
   nodes: BridgeNode[];
+  truncated?: boolean;
 }
 
 export interface BridgeActionResult {
