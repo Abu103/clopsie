@@ -2,6 +2,7 @@ package org.clopsie.app.bridge
 
 import android.content.Context
 import android.os.Process
+import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
@@ -244,6 +245,7 @@ class BridgeManager(
                 BridgeService.start(appContext, label)
                 journalStore.markPendingUnknown()
             } catch (error: BridgeException) {
+                Log.e("ClopsieBridge", "bridge start failed ${error.code}: ${error.message}")
                 synchronized(stateLock) {
                     launchResult = null
                     client = null
@@ -255,6 +257,7 @@ class BridgeManager(
                 }
                 BridgeService.stop(appContext)
             } catch (error: Exception) {
+                Log.e("ClopsieBridge", "bridge start failed", error)
                 synchronized(stateLock) {
                     launchResult = null
                     client = null

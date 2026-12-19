@@ -211,14 +211,18 @@ object BridgeLauncher {
             } else {
                 error.message ?: error.code
             }
-            throw BridgeException(error.code, mapped)
+            val tail = stderrText.trim().take(400)
+            val detail = if (mode == BridgeLaunchMode.SHIZUKU && tail.isNotBlank()) "$mapped ($tail)" else mapped
+            throw BridgeException(error.code, detail)
         } catch (error: Exception) {
             secret.fill(0)
             val stderrText = synchronized(stderrLock) { stderr.toString() }
             cleanupFailed(process, socket, client)
+            val mapped = mapFailure(mode, exitCodeOf(process), stderrText, error.message)
+            val tail = stderrText.trim().take(400)
             throw BridgeException(
                 if (mode == BridgeLaunchMode.ROOT) "ROOT_LAUNCH_FAILED" else "SHIZUKU_LAUNCH_FAILED",
-                mapFailure(mode, exitCodeOf(process), stderrText, error.message),
+                if (mode == BridgeLaunchMode.SHIZUKU && tail.isNotBlank()) "$mapped ($tail)" else mapped,
             )
         }
     }
