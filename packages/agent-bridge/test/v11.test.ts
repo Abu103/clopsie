@@ -420,9 +420,14 @@ describe("Agent Bridge v1.1 screenshot captureId correlation", () => {
     });
     await fixture.bridge.connect();
     const pending = fixture.bridge.screenshot();
+    // Attach the rejection handler before the frame arrives so the rejection is never unhandled.
+    const rejection = expect(pending).rejects.toMatchObject({
+      code: "protocol_error",
+      reason: "capture_id_mismatch",
+    });
     await waitFor(() => fixture.mock.capturesReceived.length === 1, 2000, "capture request");
     await fixture.mock.pushScreenshot({ captureId: "wrong-capture-id" });
-    await expect(pending).rejects.toMatchObject({ code: "protocol_error", reason: "capture_id_mismatch" });
+    await rejection;
     await waitFor(() => fixture.bridge.listDevices().devices[0].connected === false, 2000, "mismatch disconnect");
     expect(fixture.bridge.listDevices().devices[0].lastError?.code).toBe("protocol_error");
   });
@@ -433,9 +438,10 @@ describe("Agent Bridge v1.1 screenshot captureId correlation", () => {
     });
     await fixture.bridge.connect();
     const pending = fixture.bridge.screenshot();
+    const rejection = expect(pending).rejects.toMatchObject({ code: "protocol_error" });
     await waitFor(() => fixture.mock.capturesReceived.length === 1, 2000, "capture request");
     await fixture.mock.pushScreenshot({ captureId: fixture.mock.capturesReceived[0] });
-    await expect(pending).rejects.toMatchObject({ code: "protocol_error" });
+    await rejection;
     expect(fixture.bridge.listDevices().devices[0].lastError?.code).toBe("protocol_error");
   });
 });
