@@ -21,6 +21,9 @@ import org.clopsie.app.AppGraph
 import org.clopsie.app.MainActivity
 import org.clopsie.app.R
 import org.clopsie.app.core.Formats
+import org.clopsie.app.interactions.InteractionCaptureResult
+import org.clopsie.app.interactions.InteractionCaptureSession
+import org.clopsie.app.interactions.InteractionEvent
 import org.clopsie.app.privilege.EffectiveBackend
 import org.clopsie.app.privilege.PrivilegeManager
 import org.clopsie.app.privilege.ScreenrecordCommands
@@ -83,6 +86,10 @@ class PrivilegedRecordingService : Service() {
 
     private val captureEvents = ArrayList<CaptureEvent>()
     private val warnings = ArrayList<String>()
+    private var captureSession: InteractionCaptureSession? = null
+    private var interactions: List<InteractionEvent> = emptyList()
+    private var interactionGaps: List<String> = emptyList()
+    private val captureLock = Any()
 
     override fun onCreate() {
         super.onCreate()
@@ -156,6 +163,7 @@ class PrivilegedRecordingService : Service() {
         }
         val activeBackend = backend ?: return
         thread(name = "clopsie-priv-stop", isDaemon = true) {
+            stopInteractionCapture()
             try {
                 privilege.stopScreenrecord(activeBackend)
             } catch (_: Exception) {
@@ -321,6 +329,9 @@ class PrivilegedRecordingService : Service() {
                     updateRecordingNotification(
                         "Recording · ${config.profile.label} · ${activeBackend.label} (no mic)",
                     )
+                    if (!stopRequested) {
+                        startInteractionCapture(activeBackend)
+                    }
                 }
                 val exitCode = process.waitFor()
                 currentProcess = null
@@ -377,6 +388,7 @@ class PrivilegedRecordingService : Service() {
                 }
                 break
             }
+            stopInteractionCapture()
             if (!stopRequested && index > MAX_SEGMENTS) {
                 warnings.add("Stopped chaining screenrecord segments after $MAX_SEGMENTS parts.")
             }
@@ -408,6 +420,7 @@ class PrivilegedRecordingService : Service() {
             failWith("Recording ended before it could be saved.")
             return
         }
+        val interactionResult = stopInteractionCapture()
         var segments = segmentFiles
         try {
             if (activeBackend == EffectiveBackend.SHIZUKU && remoteDir != null) {
@@ -519,6 +532,8 @@ class PrivilegedRecordingService : Service() {
                 videoWidth = videoWidth,
                 videoHeight = videoHeight,
                 events = captureEvents.toList(),
+                interactions = interactionResult.events,
+                interactionGaps = interactionResult.gaps,
                 warnings = warnings.toList(),
                 backendId = activeBackend.id,
                 segments = segmentInfos,
@@ -601,10 +616,61 @@ class PrivilegedRecordingService : Service() {
         finishService()
     }
 
+    private fun startInteractionCapture(backend: EffectiveBackend) {
+        synchronized(captureLock) {
+            if (captureSession != null) return
+            try {
+                val settings = graph.settings.settings.value
+                captureSession = graph.interactions.start(
+                    startWallMs = startedAtMs,
+                    recordingBackend = backend,
+                    interactionCaptureSetting = settings.interactionCapture,
+                    textCaptureSetting = settings.interactionTextCapture,
+                )
+            } catch (error: Exception) {
+                captureSession = null
+                interactions = emptyList()
+                interactionGaps = listOf(
+                    "Interaction capture could not start: " +
+                        (error.message ?: error.javaClass.simpleName),
+                )
+            }
+        }
+    }
+
+    private fun stopInteractionCapture(): InteractionCaptureResult {
+        synchronized(captureLock) {
+            val session = captureSession
+            captureSession = null
+            if (session == null) {
+                return InteractionCaptureResult(interactions, interactionGaps)
+            }
+            val result = try {
+                graph.interactions.stop(session)
+            } catch (error: Exception) {
+                InteractionCaptureResult(
+                    emptyList(),
+                    listOf(
+                        "Interaction capture could not stop cleanly: " +
+                            (error.message ?: error.javaClass.simpleName),
+                    ),
+                )
+            }
+            interactions = result.events
+            interactionGaps = result.gaps
+            return result
+        }
+    }
+
     private fun failWith(message: String) {
         if (!terminated) {
             terminated = true
             graph.recordingState.update(RecordingUiState.Error(message))
+        }
+        try {
+            stopInteractionCapture()
+        } catch (_: Exception) {
+            // Best effort cleanup.
         }
         // Best-effort remote cleanup if a Shizuku take failed before finalize.
         val activeBackend = backend

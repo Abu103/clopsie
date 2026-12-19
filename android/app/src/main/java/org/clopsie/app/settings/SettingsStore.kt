@@ -30,6 +30,8 @@ data class AppSettings(
     val reducedMotion: Boolean = false,
     val defaultProfile: RecordingProfile = RecordingProfile.BALANCED,
     val recordingBackend: RecordingBackendPreference = RecordingBackendPreference.AUTO,
+    val interactionCapture: Boolean = false,
+    val interactionTextCapture: Boolean = false,
 )
 
 class SettingsStore(context: Context) {
@@ -76,6 +78,8 @@ class SettingsStore(context: Context) {
     fun setDefaultProfile(profile: RecordingProfile) = mutate { it.copy(defaultProfile = profile) }
     fun setRecordingBackend(preference: RecordingBackendPreference) =
         mutate { it.copy(recordingBackend = preference) }
+    fun setInteractionCapture(enabled: Boolean) = mutate { it.copy(interactionCapture = enabled) }
+    fun setInteractionTextCapture(enabled: Boolean) = mutate { it.copy(interactionTextCapture = enabled) }
 
     private fun mutate(transform: (AppSettings) -> AppSettings) {
         var persistNow: AppSettings? = null
@@ -117,6 +121,8 @@ class SettingsStore(context: Context) {
             .putBoolean(KEY_REDUCED, settings.reducedMotion)
             .putString(KEY_PROFILE, settings.defaultProfile.id)
             .putString(KEY_BACKEND, settings.recordingBackend.id)
+            .putBoolean(KEY_INTERACTION, settings.interactionCapture)
+            .putBoolean(KEY_INTERACTION_TEXT, settings.interactionTextCapture)
             .apply()
     }
 
@@ -126,6 +132,8 @@ class SettingsStore(context: Context) {
         reducedMotion = prefs.getBoolean(KEY_REDUCED, false),
         defaultProfile = RecordingProfile.fromId(prefs.getString(KEY_PROFILE, null)),
         recordingBackend = RecordingBackendPreference.fromId(prefs.getString(KEY_BACKEND, null)),
+        interactionCapture = prefs.getBoolean(KEY_INTERACTION, false),
+        interactionTextCapture = prefs.getBoolean(KEY_INTERACTION_TEXT, false),
     )
 
     companion object {
@@ -135,5 +143,7 @@ class SettingsStore(context: Context) {
         private const val KEY_REDUCED = "reduced_motion"
         private const val KEY_PROFILE = "default_profile"
         private const val KEY_BACKEND = "recording_backend"
+        private const val KEY_INTERACTION = "interaction_capture"
+        private const val KEY_INTERACTION_TEXT = "interaction_text_capture"
     }
 }

@@ -6,6 +6,7 @@ import org.clopsie.app.ai.AiClient
 import org.clopsie.app.ai.ApiKeyStore
 import org.clopsie.app.ai.CatalogRepository
 import org.clopsie.app.ai.ProviderConfigStore
+import org.clopsie.app.interactions.InteractionCaptureRuntime
 import org.clopsie.app.link.LinkRuntime
 import org.clopsie.app.privilege.PrivilegeManager
 import org.clopsie.app.recording.RecordingStateStore
@@ -29,6 +30,9 @@ class AppGraph private constructor(context: Context) {
     val aiClient: AiClient by lazy { AiClient() }
     val link: LinkRuntime by lazy { LinkRuntime.get(appContext) }
     val privilege: PrivilegeManager by lazy { PrivilegeManager.get(appContext) }
+    val interactions: InteractionCaptureRuntime by lazy {
+        InteractionCaptureRuntime(appContext, privilege)
+    }
 
     companion object {
         @Volatile

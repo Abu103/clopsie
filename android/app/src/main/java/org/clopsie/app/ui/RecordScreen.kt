@@ -435,7 +435,8 @@ fun RecordScreen(graph: AppGraph) {
                 Text(
                     text = "• recording.mp4 in Movies/Clopsie (MediaStore on Android 10+, app storage on Android 8–9)\n" +
                         "• recording.arec — AREC 1.4 document with honest capture gaps\n" +
-                        "• interactions.json — empty with a gap note (Android has no global pointer stream)\n" +
+                        "• interactions.json — taps, long presses, swipes, scrolls, focus, and window events when " +
+                        "Interaction capture or privileged raw input is active; 0 events with an honest gap note otherwise\n" +
                         "• capture.json — backend, segments, profile, dimensions, codec, events, warnings\n" +
                         "• privileged takes may chain recording-part-N.mp4 segments when a screenrecord " +
                         "invocation hits an Android per-invocation time cap; Link sends them with part 1",
