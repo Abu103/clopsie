@@ -482,56 +482,30 @@ class PrivilegedRecordingService : Service() {
                 )
             }
 
+            val sidecarDir = File(filesDir, "recordings/$id")
             var mediaUri = ""
             var sizeBytes = part1.length()
             var sha256 = ""
             var storedPart1Path = part1.absolutePath
+            var finalWarnings: List<String> = warnings.toList()
+
+            var output: RecordingOutput? = null
             try {
-                val output = RecordingOutput.create(this, id, "$id.mp4")
-                try {
-                    output.copyIn(part1)
-                    if (!output.finish()) {
-                        warnings.add("The video was kept, but MediaStore publication did not finish cleanly.")
-                    }
-                    mediaUri = output.shareUriString()
-                    sizeBytes = output.sizeBytes().takeIf { it > 0L } ?: part1.length()
-                    sha256 = output.sha256Hex()
-                    // Android 8-9 writes the published video to app storage
-                    // (Movies/Clopsie) instead of MediaStore. Point the library
-                    // entry at that published file and remove the intermediate
-                    // part 1 copy so the take is not stored twice.
-                    val publishedFile = output.file
-                    if (publishedFile != null && publishedFile.isFile && publishedFile.length() > 0L) {
-                        storedPart1Path = publishedFile.absolutePath
-                    }
-                } catch (error: Exception) {
-                    warnings.add(
-                        "MediaStore publication failed: ${error.message ?: error.javaClass.simpleName}",
-                    )
-                    try {
-                        output.abort()
-                    } catch (_: Exception) {
-                        // ignore
-                    }
-                }
+                val created = RecordingOutput.create(this, id, "$id.mp4")
+                output = created
+                created.copyIn(part1)
             } catch (error: Exception) {
                 warnings.add(
                     "MediaStore publication failed: ${error.message ?: error.javaClass.simpleName}",
                 )
-            }
-            if (sha256.isBlank()) {
-                sha256 = sha256Hex(part1)
-            }
-            if (storedPart1Path != part1.absolutePath) {
                 try {
-                    part1.delete()
-                    part1.parentFile?.delete()
+                    output?.abort()
                 } catch (_: Exception) {
-                    // The library still points at the published copy.
+                    // ignore
                 }
+                output = null
             }
 
-            val sidecarDir = File(filesDir, "recordings/$id").apply { mkdirs() }
             val sidecarInput = RecordingSidecarInput(
                 recordingId = id,
                 createdAtMs = createdAtMs,
@@ -549,9 +523,54 @@ class PrivilegedRecordingService : Service() {
                 backendId = activeBackend.id,
                 segments = segmentInfos,
             )
-            File(sidecarDir, "recording.arec").writeText(ArecWriter.arec(sidecarInput))
-            File(sidecarDir, "interactions.json").writeText(ArecWriter.interactionsJson(sidecarInput))
-            File(sidecarDir, "capture.json").writeText(ArecWriter.captureJson(sidecarInput))
+
+            val destination = output
+            if (destination != null) {
+                val result = RecordingFinalization.finalize(destination, warnings) {
+                    writeSidecars(sidecarDir, sidecarInput)
+                }
+                finalWarnings = result.warnings
+                if (result.published) {
+                    mediaUri = result.mediaUri
+                    sizeBytes = result.sizeBytes.takeIf { it > 0L } ?: part1.length()
+                    sha256 = result.sha256.ifBlank { sha256Hex(part1) }
+                    // Android 8-9 writes the published video to app storage
+                    // (Movies/Clopsie) instead of MediaStore. Point the library
+                    // entry at that published file and remove the intermediate
+                    // part 1 copy so the take is not stored twice.
+                    val publishedFile = destination.file
+                    if (publishedFile != null && publishedFile.isFile && publishedFile.length() > 0L) {
+                        storedPart1Path = publishedFile.absolutePath
+                    }
+                } else {
+                    sizeBytes = part1.length()
+                    sha256 = sha256Hex(part1)
+                }
+            } else {
+                val localWarnings = ArrayList(warnings)
+                try {
+                    writeSidecars(sidecarDir, sidecarInput)
+                } catch (error: Exception) {
+                    localWarnings.add(
+                        "The video was kept, but its sidecars could not be written: " +
+                            (error.message ?: error.javaClass.simpleName),
+                    )
+                }
+                finalWarnings = localWarnings
+                sizeBytes = part1.length()
+                sha256 = sha256Hex(part1)
+            }
+            if (sha256.isBlank()) {
+                sha256 = sha256Hex(part1)
+            }
+            if (storedPart1Path != part1.absolutePath) {
+                try {
+                    part1.delete()
+                    part1.parentFile?.delete()
+                } catch (_: Exception) {
+                    // The library still points at the published copy.
+                }
+            }
 
             val entry = RecordingEntry(
                 id = id,
@@ -567,7 +586,7 @@ class PrivilegedRecordingService : Service() {
                 filePath = storedPart1Path,
                 sidecarDir = sidecarDir.absolutePath,
                 sha256 = sha256,
-                warnings = warnings.toList(),
+                warnings = finalWarnings,
                 backendId = activeBackend.id,
                 segmentFiles = segments.drop(1).map { it.absolutePath },
             )
@@ -624,6 +643,15 @@ class PrivilegedRecordingService : Service() {
         } else {
             File(filesDir, "external-recordings")
         }
+    }
+
+    private fun writeSidecars(sidecarDir: File, input: RecordingSidecarInput) {
+        if (!sidecarDir.exists() && !sidecarDir.mkdirs()) {
+            throw java.io.IOException("Could not create sidecar directory ${sidecarDir.path}")
+        }
+        File(sidecarDir, "recording.arec").writeText(ArecWriter.arec(input))
+        File(sidecarDir, "interactions.json").writeText(ArecWriter.interactionsJson(input))
+        File(sidecarDir, "capture.json").writeText(ArecWriter.captureJson(input))
     }
 
     private fun sha256Hex(file: File): String = try {

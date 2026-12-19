@@ -15,6 +15,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.io.IOException
+import java.nio.file.Files
 
 class RecordingTest {
     @Test
@@ -226,5 +229,120 @@ class RecordingTest {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
             Hashes.sha256Hex("abc".toByteArray()),
         )
+    }
+
+    private class FakePublishTarget(
+        private val order: MutableList<String>,
+        private val publishSucceeds: Boolean = true,
+        private val discardCallback: () -> Unit = {},
+    ) : RecordingPublishTarget {
+        val state = RecordingPublishState()
+
+        override val isPublished: Boolean
+            get() = state.published
+
+        override fun seal() {
+            order.add("seal")
+        }
+
+        override fun sizeBytes(): Long = 1_234L
+
+        override fun sha256Hex(): String {
+            order.add("hash")
+            return "a".repeat(64)
+        }
+
+        override fun shareUriString(): String = "content://media/external/video/media/1"
+
+        override fun filePath(): String? = null
+
+        override fun publish(): Boolean {
+            order.add("publish")
+            if (publishSucceeds) state.markPublished()
+            return publishSucceeds
+        }
+
+        override fun discardUnpublished(): Boolean {
+            if (!state.canDiscard()) return false
+            discardCallback()
+            return true
+        }
+    }
+
+    @Test
+    fun abortAfterPublishKeepsVideoAndRecordsSidecarWarning() {
+        val order = ArrayList<String>()
+        var discarded = false
+        val target = FakePublishTarget(order) { discarded = true }
+        val result = RecordingFinalization.finalize(target, listOf("existing warning")) {
+            order.add("sidecars")
+            throw IOException("no space for sidecars")
+        }
+        assertTrue(result.published)
+        assertFalse(discarded)
+        assertEquals("a".repeat(64), result.sha256)
+        assertEquals(1_234L, result.sizeBytes)
+        assertEquals("content://media/external/video/media/1", result.mediaUri)
+        assertTrue(result.warnings.contains("existing warning"))
+        assertTrue(result.warnings.any { it.contains("sidecars", ignoreCase = true) })
+        assertEquals(listOf("seal", "hash", "sidecars", "publish"), order)
+
+        // Late cleanup/abort paths must refuse to delete a published video.
+        assertFalse(target.discardUnpublished())
+        assertTrue(target.isPublished)
+        assertFalse(target.state.canDiscard())
+        assertFalse(discarded)
+    }
+
+    @Test
+    fun publicationFailureKeepsUnpublishedOutputAndAddsWarning() {
+        val order = ArrayList<String>()
+        val target = FakePublishTarget(order, publishSucceeds = false)
+        val result = RecordingFinalization.finalize(target, emptyList()) {}
+        assertFalse(result.published)
+        assertTrue(result.warnings.any { it.contains("kept", ignoreCase = true) })
+        assertTrue(target.state.canDiscard())
+    }
+
+    private fun storeEntry(id: String, createdAtMs: Long): RecordingEntry = RecordingEntry(
+        id = id,
+        displayName = "$id.mp4",
+        createdAtMs = createdAtMs,
+        durationMs = 1_000L,
+        sizeBytes = 10L,
+        width = 576,
+        height = 1280,
+        profile = RecordingProfile.BALANCED.id,
+        hasAudio = false,
+        mediaUri = "content://media/external/video/media/1",
+        filePath = null,
+        sidecarDir = "/tmp/$id",
+        sha256 = "a".repeat(64),
+    )
+
+    @Test
+    fun recordingStoreRecoversFromBackupAfterTornIndexWrite() {
+        val dir = Files.createTempDirectory("clopsie-library-test").toFile()
+        try {
+            val indexFile = File(dir, "recordings/library.json")
+            val store = RecordingStore(indexFile)
+            store.add(storeEntry("first", 1_000L))
+            store.add(storeEntry("second", 2_000L))
+            assertEquals(listOf("second", "first"), store.recordings.value.map { it.id })
+            val backup = File(indexFile.parentFile, "library.json.bak")
+            assertTrue(backup.isFile)
+
+            indexFile.writeText("{ torn")
+            val recovered = RecordingStore(indexFile)
+            recovered.ensureLoadedBlocking()
+            assertEquals(listOf("first"), recovered.recordings.value.map { it.id })
+
+            // The primary file was repaired from the backup and parses again.
+            val repaired = RecordingStore(indexFile)
+            repaired.ensureLoadedBlocking()
+            assertEquals(listOf("first"), repaired.recordings.value.map { it.id })
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

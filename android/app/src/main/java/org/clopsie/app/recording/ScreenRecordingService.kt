@@ -361,15 +361,8 @@ class ScreenRecordingService : Service() {
         warnings: List<String>,
     ) {
         try {
-            val published = recordingOutput.finish()
-            val allWarnings = ArrayList(warnings)
-            if (!published) {
-                allWarnings.add("The video was kept, but MediaStore publication did not finish cleanly.")
-            }
-            val uriString = recordingOutput.shareUriString()
-            val sizeBytes = recordingOutput.sizeBytes()
-            val sha256 = recordingOutput.sha256Hex()
-            val sidecarDir = File(filesDir, "recordings/$recordingId").apply { mkdirs() }
+            val sidecarDir = File(filesDir, "recordings/$recordingId")
+            val baseWarnings = ArrayList(warnings)
             val sidecarInput = RecordingSidecarInput(
                 recordingId = recordingId,
                 createdAtMs = createdAtMs,
@@ -383,35 +376,43 @@ class ScreenRecordingService : Service() {
                 videoWidth = videoWidth,
                 videoHeight = videoHeight,
                 events = events,
-                warnings = allWarnings,
+                warnings = baseWarnings,
             )
-            File(sidecarDir, "recording.arec").writeText(ArecWriter.arec(sidecarInput))
-            File(sidecarDir, "interactions.json").writeText(ArecWriter.interactionsJson(sidecarInput))
-            File(sidecarDir, "capture.json").writeText(ArecWriter.captureJson(sidecarInput))
-
+            val result = RecordingFinalization.finalize(recordingOutput, baseWarnings) {
+                if (!sidecarDir.exists() && !sidecarDir.mkdirs()) {
+                    throw java.io.IOException("Could not create sidecar directory ${sidecarDir.path}")
+                }
+                File(sidecarDir, "recording.arec").writeText(ArecWriter.arec(sidecarInput))
+                File(sidecarDir, "interactions.json").writeText(ArecWriter.interactionsJson(sidecarInput))
+                File(sidecarDir, "capture.json").writeText(ArecWriter.captureJson(sidecarInput))
+            }
             val entry = RecordingEntry(
                 id = recordingId,
                 displayName = "$recordingId.mp4",
                 createdAtMs = createdAtMs,
                 durationMs = durationMs,
-                sizeBytes = sizeBytes,
+                sizeBytes = result.sizeBytes,
                 width = videoWidth,
                 height = videoHeight,
                 profile = config.profile.id,
                 hasAudio = hasAudio,
-                mediaUri = uriString,
-                filePath = recordingOutput.file?.absolutePath,
+                mediaUri = result.mediaUri,
+                filePath = result.filePath,
                 sidecarDir = sidecarDir.absolutePath,
-                sha256 = sha256,
-                warnings = allWarnings,
+                sha256 = result.sha256,
+                warnings = result.warnings,
             )
             graph.recordingStore.add(entry)
             graph.recordingState.update(RecordingUiState.Saved(entry))
         } catch (error: Exception) {
-            try {
-                recordingOutput.abort()
-            } catch (_: Exception) {
-                // ignore
+            // Never delete a video that was already published; only discard an
+            // unpublished output if finalization failed before publication.
+            if (!recordingOutput.isPublished) {
+                try {
+                    recordingOutput.abort()
+                } catch (_: Exception) {
+                    // ignore
+                }
             }
             graph.recordingState.update(
                 RecordingUiState.Error("Could not save recording: ${error.message ?: error.javaClass.simpleName}"),

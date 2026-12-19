@@ -1,6 +1,7 @@
 package org.clopsie.app.link
 
-import org.clopsie.app.core.Hashes
+import org.clopsie.app.core.AtomicFiles
+import org.clopsie.app.core.Formats
 import org.clopsie.app.core.Json
 import org.clopsie.app.core.buildJson
 import org.clopsie.app.core.jsonLong
@@ -18,6 +19,8 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.ReentrantLock
 
 class TransferPathException(message: String) : Exception(message)
 class TransferVerificationException(message: String) : Exception(message)
@@ -169,11 +172,17 @@ object LinkTransferSender {
 }
 
 /**
- * Receiver state machine for resumable, checksummed transfers. Each session
- * owns a receiver; `.part` files and `.part.json` metadata stay on disk after a
- * dropped connection so a later offer with the same transferId resumes.
+ * Receiver state machine for resumable, checksummed transfers. `.part` and
+ * `.part.json` names include the transfer id so concurrent offers for the same
+ * file name never write to the same partial file. Begin/complete/cancel are
+ * serialized per destination root across receiver instances.
  */
-class LinkTransferReceiver(private val rootDirectory: File) {
+class LinkTransferReceiver(
+    private val rootDirectory: File,
+    private val maxTransferBytes: Long = LinkInboxLimits.DEFAULT_MAX_TRANSFER_BYTES,
+    private val freeSpaceProvider: (File) -> Long = { directory -> usableSpace(directory) },
+    private val freeSpaceMarginBytes: Long = LinkInboxLimits.FREE_SPACE_MARGIN_BYTES,
+) {
     private data class Active(
         val offer: OfferMessage,
         val directory: File,
@@ -183,13 +192,97 @@ class LinkTransferReceiver(private val rootDirectory: File) {
         val acceptedOffset: Long,
         var writtenOffset: Long,
         val handle: RandomAccessFile,
+        var handleOpen: Boolean = true,
+    )
+
+    private data class Plan(
+        val offer: OfferMessage,
+        val directory: File,
+        val relativeName: String,
+        val finalName: String,
+        val finalFile: File,
+        val partFile: File,
+        val metaFile: File,
+        val resumeOffset: Long,
+        val metaMatches: Boolean,
     )
 
     private val active = LinkedHashMap<String, Active>()
 
+    /** Validate path, size cap, and free space without creating files. */
+    @Synchronized
+    fun preflight(offer: OfferMessage) {
+        val root = destinationRoot()
+        val lock = lockFor(root)
+        lock.lock()
+        try {
+            checkNotActiveLocked(root, offer.transferId)
+            val plan = inspect(offer)
+            checkFreeSpace(plan)
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    @Synchronized
     fun begin(offer: OfferMessage): BeginTransferResult {
         if (active.containsKey(offer.transferId)) {
             throw LinkProtocolException("transfer ${offer.transferId} is already active")
+        }
+        val root = destinationRoot()
+        val lock = lockFor(root)
+        lock.lock()
+        try {
+            checkNotActiveLocked(root, offer.transferId)
+            val plan = inspect(offer)
+            checkFreeSpace(plan)
+            if (!plan.directory.exists() && !plan.directory.mkdirs() && !plan.directory.isDirectory) {
+                throw IOException("Could not create inbox directory ${plan.directory.path}")
+            }
+            if (!plan.metaMatches) {
+                plan.partFile.delete()
+                plan.metaFile.delete()
+            }
+            writeMeta(plan.metaFile, offer, plan.finalName)
+            val handle = RandomAccessFile(plan.partFile, "rw")
+            try {
+                handle.setLength(plan.resumeOffset)
+                handle.seek(plan.resumeOffset)
+            } catch (error: Exception) {
+                try {
+                    handle.close()
+                } catch (_: IOException) {
+                    // ignore
+                }
+                throw error
+            }
+            active[offer.transferId] = Active(
+                offer = offer,
+                directory = plan.directory,
+                finalName = plan.finalName,
+                partFile = plan.partFile,
+                metaFile = plan.metaFile,
+                acceptedOffset = plan.resumeOffset,
+                writtenOffset = plan.resumeOffset,
+                handle = handle,
+            )
+            registryForLocked(root)[offer.transferId] = this
+            return BeginTransferResult(
+                transferId = offer.transferId,
+                acceptedOffset = plan.resumeOffset,
+                finalRelativePath = relativePathFor(plan.directory, plan.finalFile),
+            )
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    private fun inspect(offer: OfferMessage): Plan {
+        LinkValidation.requireUuid(offer.transferId, "offer.transferId")
+        if (offer.size < 0 || offer.size > maxTransferBytes) {
+            throw TransferLimitException(
+                "Transfer size ${Formats.bytes(offer.size)} exceeds the ${Formats.bytes(maxTransferBytes)} limit",
+            )
         }
         val relativeName: String
         val directory: File
@@ -203,51 +296,59 @@ class LinkTransferReceiver(private val rootDirectory: File) {
             directory = rootDirectory
             relativeName = LinkPaths.sanitizeFileName(offer.name)
         }
-        directory.mkdirs()
 
         // Resolve conflict against completed files only so an existing .part
-        // for the same final name can resume.
+        // for the same transferId can resume; commit re-checks conflicts.
         val freeFinal = LinkPaths.conflictFreeFile(directory, relativeName)
         val finalName = relativePathBetween(directory, freeFinal)
-        val partFile = File(directory, "$finalName.part")
-        val metaFile = File(directory, "$finalName.part.json")
-        partFile.parentFile?.mkdirs()
+        val partFile = File(directory, "${offer.transferId}.part")
+        val metaFile = File(directory, "${offer.transferId}.part.json")
 
         var resumeOffset = 0L
-        val metaMatches = readMeta(metaFile)?.let { meta ->
+        val meta = readMeta(metaFile)
+        val metaMatches = meta != null &&
             meta.transferId == offer.transferId &&
-                meta.sha256 == offer.sha256 &&
-                meta.size == offer.size &&
-                meta.finalName == finalName
-        } ?: false
-        if (metaMatches && partFile.isFile && partFile.length() <= offer.size) {
-            resumeOffset = partFile.length()
-        } else {
-            partFile.delete()
-            metaFile.delete()
-        }
-
-        writeMeta(metaFile, offer, finalName)
-        val handle = RandomAccessFile(partFile, "rw")
-        handle.setLength(resumeOffset)
-        handle.seek(resumeOffset)
-        active[offer.transferId] = Active(
+            meta.sha256 == offer.sha256 &&
+            meta.size == offer.size &&
+            meta.kind == offer.kind &&
+            meta.bundleId == offer.bundleId &&
+            partFile.isFile &&
+            partFile.length() <= offer.size
+        if (metaMatches) resumeOffset = partFile.length()
+        return Plan(
             offer = offer,
             directory = directory,
+            relativeName = relativeName,
             finalName = finalName,
+            finalFile = freeFinal,
             partFile = partFile,
             metaFile = metaFile,
-            acceptedOffset = resumeOffset,
-            writtenOffset = resumeOffset,
-            handle = handle,
-        )
-        return BeginTransferResult(
-            transferId = offer.transferId,
-            acceptedOffset = resumeOffset,
-            finalRelativePath = relativePathFor(directory, freeFinal),
+            resumeOffset = resumeOffset,
+            metaMatches = metaMatches,
         )
     }
 
+    private fun checkFreeSpace(plan: Plan) {
+        val remaining = (plan.offer.size - plan.resumeOffset).coerceAtLeast(0L)
+        val required = if (remaining > Long.MAX_VALUE - freeSpaceMarginBytes) {
+            Long.MAX_VALUE
+        } else {
+            remaining + freeSpaceMarginBytes
+        }
+        val free = try {
+            freeSpaceProvider(plan.directory)
+        } catch (_: Exception) {
+            0L
+        }
+        if (free < required) {
+            throw TransferLimitException(
+                "Not enough free space for ${plan.offer.name}: need ${Formats.bytes(required)}, " +
+                    "only ${Formats.bytes(free.coerceAtLeast(0L))} available",
+            )
+        }
+    }
+
+    @Synchronized
     fun writeChunk(transferId: String, offset: Long, data: ByteArray) {
         val transfer = active[transferId]
             ?: throw LinkProtocolException("binary chunk for unknown transfer $transferId")
@@ -266,97 +367,149 @@ class LinkTransferReceiver(private val rootDirectory: File) {
         transfer.writtenOffset = end
     }
 
+    @Synchronized
     fun complete(transferId: String, sha256: String): CompletedTransfer {
         val transfer = active[transferId]
             ?: throw LinkProtocolException("complete for unknown transfer $transferId")
+        val root = destinationRoot()
+        val lock = lockFor(root)
+        lock.lock()
         try {
-            transfer.handle.fd.sync()
-        } catch (_: IOException) {
-            // sync is best effort; checksum verification below is authoritative.
-        }
-        transfer.handle.close()
-        val normalizedComplete = LinkValidation.normalizeSha256(sha256, "complete.sha256")
-        if (normalizedComplete != transfer.offer.sha256) {
-            discard(transfer)
-            throw TransferVerificationException("complete sha256 does not match the offer")
-        }
-        if (transfer.partFile.length() != transfer.offer.size) {
-            discard(transfer)
-            throw TransferVerificationException(
-                "received ${transfer.partFile.length()} bytes, expected ${transfer.offer.size}",
-            )
-        }
-        val actual = sha256File(transfer.partFile)
-        if (actual != transfer.offer.sha256) {
-            discard(transfer)
-            throw TransferVerificationException("SHA-256 verification failed")
-        }
-        // Re-check conflicts at commit time; never overwrite an existing file.
-        val finalFile = LinkPaths.conflictFreeFile(transfer.directory, transfer.finalName)
-        finalFile.parentFile?.mkdirs()
-        try {
-            Files.move(
-                transfer.partFile.toPath(),
-                finalFile.toPath(),
-                StandardCopyOption.ATOMIC_MOVE,
-            )
-        } catch (_: AtomicMoveNotSupportedException) {
-            if (!transfer.partFile.renameTo(finalFile)) {
-                throw IOException("Could not commit received file ${finalFile.name}")
+            try {
+                transfer.handle.fd.sync()
+            } catch (_: IOException) {
+                // sync is best effort; checksum verification below is authoritative.
             }
-        } catch (_: IOException) {
-            if (!transfer.partFile.renameTo(finalFile)) {
-                throw IOException("Could not commit received file ${finalFile.name}")
+            closeHandle(transfer)
+            val normalizedComplete = LinkValidation.normalizeSha256(sha256, "complete.sha256")
+            if (normalizedComplete != transfer.offer.sha256) {
+                discardLocked(transfer, root)
+                throw TransferVerificationException("complete sha256 does not match the offer")
             }
+            if (transfer.partFile.length() != transfer.offer.size) {
+                discardLocked(transfer, root)
+                throw TransferVerificationException(
+                    "received ${transfer.partFile.length()} bytes, expected ${transfer.offer.size}",
+                )
+            }
+            val actual = sha256File(transfer.partFile)
+            if (actual != transfer.offer.sha256) {
+                discardLocked(transfer, root)
+                throw TransferVerificationException("SHA-256 verification failed")
+            }
+            // Re-check conflicts at commit time; never overwrite an existing file.
+            val finalFile = LinkPaths.conflictFreeFile(transfer.directory, transfer.finalName)
+            finalFile.parentFile?.mkdirs()
+            try {
+                Files.move(
+                    transfer.partFile.toPath(),
+                    finalFile.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                if (!transfer.partFile.renameTo(finalFile)) {
+                    throw IOException("Could not commit received file ${finalFile.name}")
+                }
+            } catch (_: IOException) {
+                if (!transfer.partFile.renameTo(finalFile)) {
+                    throw IOException("Could not commit received file ${finalFile.name}")
+                }
+            }
+            transfer.metaFile.delete()
+            active.remove(transferId)
+            unregisterLocked(root, transferId)
+            return CompletedTransfer(
+                transferId = transferId,
+                file = finalFile,
+                relativePath = relativePathFor(transfer.directory, finalFile),
+                size = transfer.offer.size,
+                sha256 = actual,
+            )
+        } finally {
+            lock.unlock()
         }
-        transfer.metaFile.delete()
-        active.remove(transferId)
-        return CompletedTransfer(
-            transferId = transferId,
-            file = finalFile,
-            relativePath = relativePathFor(transfer.directory, finalFile),
-            size = transfer.offer.size,
-            sha256 = actual,
-        )
     }
 
+    @Synchronized
     fun cancel(transferId: String, deletePart: Boolean = true) {
         val transfer = active.remove(transferId) ?: return
+        val root = destinationRoot()
+        val lock = lockFor(root)
+        lock.lock()
+        try {
+            unregisterLocked(root, transferId)
+            closeHandle(transfer)
+            if (deletePart) {
+                transfer.partFile.delete()
+                transfer.metaFile.delete()
+            }
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    /** Close open handles after a dropped connection while keeping .part for resume. */
+    @Synchronized
+    fun suspendAll() {
+        val transfers = active.values.toList()
+        if (transfers.isEmpty()) return
+        active.clear()
+        val root = destinationRoot()
+        val lock = lockFor(root)
+        lock.lock()
+        try {
+            for (transfer in transfers) {
+                unregisterLocked(root, transfer.offer.transferId)
+                try {
+                    transfer.handle.fd.sync()
+                } catch (_: IOException) {
+                    // ignore
+                }
+                closeHandle(transfer)
+            }
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    @Synchronized
+    fun activeTransferIds(): Set<String> = active.keys.toSet()
+
+    @Synchronized
+    fun writtenBytes(transferId: String): Long? = active[transferId]?.writtenOffset
+
+    private fun destinationRoot(): File = rootDirectory.canonicalFile
+
+    private fun checkNotActiveLocked(root: File, transferId: String) {
+        val owner = activeByDestination[root.path]?.get(transferId)
+        if (owner != null && owner !== this) {
+            throw LinkProtocolException("transfer $transferId is already active on another session")
+        }
+    }
+
+    private fun registryForLocked(root: File): ConcurrentHashMap<String, LinkTransferReceiver> =
+        activeByDestination.computeIfAbsent(root.path) { ConcurrentHashMap<String, LinkTransferReceiver>() }
+
+    private fun unregisterLocked(root: File, transferId: String) {
+        val registry = activeByDestination[root.path] ?: return
+        registry.remove(transferId, this)
+        if (registry.isEmpty()) activeByDestination.remove(root.path, registry)
+    }
+
+    private fun closeHandle(transfer: Active) {
+        if (!transfer.handleOpen) return
+        transfer.handleOpen = false
         try {
             transfer.handle.close()
         } catch (_: IOException) {
             // ignore
         }
-        if (deletePart) {
-            transfer.partFile.delete()
-            transfer.metaFile.delete()
-        }
     }
 
-    /** Close open handles after a dropped connection while keeping .part for resume. */
-    fun suspendAll() {
-        val transfers = active.values.toList()
-        active.clear()
-        for (transfer in transfers) {
-            try {
-                transfer.handle.fd.sync()
-            } catch (_: IOException) {
-                // ignore
-            }
-            try {
-                transfer.handle.close()
-            } catch (_: IOException) {
-                // ignore
-            }
-        }
-    }
-
-    fun activeTransferIds(): Set<String> = active.keys.toSet()
-
-    fun writtenBytes(transferId: String): Long? = active[transferId]?.writtenOffset
-
-    private fun discard(transfer: Active) {
+    private fun discardLocked(transfer: Active, root: File) {
         active.remove(transfer.offer.transferId)
+        unregisterLocked(root, transfer.offer.transferId)
+        closeHandle(transfer)
         transfer.partFile.delete()
         transfer.metaFile.delete()
     }
@@ -386,6 +539,8 @@ class LinkTransferReceiver(private val rootDirectory: File) {
         val sha256: String,
         val size: Long,
         val finalName: String,
+        val kind: String,
+        val bundleId: String?,
     )
 
     private fun writeMeta(metaFile: File, offer: OfferMessage, finalName: String) {
@@ -398,7 +553,7 @@ class LinkTransferReceiver(private val rootDirectory: File) {
             put("offerName", offer.name)
             put("kind", offer.kind)
         }
-        metaFile.writeText(Json.stringify(document))
+        AtomicFiles.writeAtomic(metaFile, Json.stringify(document))
     }
 
     private fun readMeta(metaFile: File): PartMeta? = try {
@@ -410,7 +565,9 @@ class LinkTransferReceiver(private val rootDirectory: File) {
                 transferId = root.requireString("transferId"),
                 sha256 = root.requireString("sha256"),
                 size = root.requireLong("size"),
-                finalName = root.requireString("finalName"),
+                finalName = root.optString("finalName") ?: "",
+                kind = root.optString("kind") ?: "file",
+                bundleId = root.optString("bundleId"),
             )
         }
     } catch (_: Exception) {
@@ -428,5 +585,71 @@ class LinkTransferReceiver(private val rootDirectory: File) {
             }
         }
         return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    companion object {
+        private val destinationLocks = ConcurrentHashMap<String, ReentrantLock>()
+        private val activeByDestination = ConcurrentHashMap<String, ConcurrentHashMap<String, LinkTransferReceiver>>()
+
+        private fun lockFor(root: File): ReentrantLock =
+            destinationLocks.computeIfAbsent(root.canonicalFile.absolutePath) { ReentrantLock() }
+
+        private fun usableSpace(directory: File): Long {
+            var current: File? = directory.absoluteFile
+            while (current != null && !current.exists()) current = current.parentFile
+            return current?.usableSpace ?: 0L
+        }
+
+        /**
+         * Remove `.part` and `.part.json` files older than [olderThanMs] that do
+         * not belong to an active transfer. Returns the number of files removed.
+         */
+        fun cleanupStaleParts(
+            rootDirectory: File,
+            olderThanMs: Long = LinkInboxLimits.STALE_PART_AGE_MS,
+            nowMs: Long = System.currentTimeMillis(),
+        ): Int {
+            val root = rootDirectory.canonicalFile
+            if (!root.isDirectory) return 0
+            val lock = lockFor(root)
+            lock.lock()
+            try {
+                val activeIds = activeByDestination[root.path]?.keys?.toSet() ?: emptySet()
+                val cutoff = nowMs - olderThanMs
+                var removed = 0
+                fun visit(directory: File) {
+                    val children = directory.listFiles() ?: return
+                    for (child in children) {
+                        if (child.isDirectory) {
+                            visit(child)
+                            continue
+                        }
+                        val name = child.name
+                        val transferId = when {
+                            name.endsWith(".part.json") -> name.removeSuffix(".part.json")
+                            name.endsWith(".part") -> name.removeSuffix(".part")
+                            else -> continue
+                        }
+                        if (transferId in activeIds) continue
+                        if (child.lastModified() < cutoff && child.delete()) removed += 1
+                    }
+                }
+                visit(root)
+                if (removed > 0) pruneEmptyDirectories(root)
+                return removed
+            } finally {
+                lock.unlock()
+            }
+        }
+
+        private fun pruneEmptyDirectories(directory: File) {
+            val children = directory.listFiles() ?: return
+            for (child in children) {
+                if (child.isDirectory) {
+                    pruneEmptyDirectories(child)
+                    if (child.listFiles()?.isEmpty() == true) child.delete()
+                }
+            }
+        }
     }
 }

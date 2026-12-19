@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import org.clopsie.app.core.AtomicFiles
 import org.clopsie.app.core.Json
 import org.clopsie.app.core.arr
 import org.clopsie.app.core.buildJson
@@ -27,9 +28,17 @@ import org.clopsie.app.privilege.EffectiveBackend
 import java.io.File
 import java.io.IOException
 
-class RecordingStore(context: Context) {
-    private val appContext = context.applicationContext
-    private val indexFile = File(appContext.filesDir, "recordings/library.json")
+class RecordingStore private constructor(
+    private val appContext: Context?,
+    private val indexFile: File,
+) {
+    constructor(context: Context) : this(
+        context.applicationContext,
+        File(context.applicationContext.filesDir, "recordings/library.json"),
+    )
+
+    constructor(indexFile: File) : this(null, indexFile)
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val loadLock = Any()
 
@@ -47,7 +56,7 @@ class RecordingStore(context: Context) {
     }
 
     /** Load the persisted index once, off the main thread. */
-    private fun ensureLoadedBlocking() {
+    internal fun ensureLoadedBlocking() {
         if (loadedOnce) return
         synchronized(loadLock) {
             if (loadedOnce) return
@@ -81,7 +90,7 @@ class RecordingStore(context: Context) {
             // MediaProjection entries use a FileProvider URI, which is not a
             // MediaStore item and must not be sent to a resolver delete.
             if (entry.mediaUri.startsWith("content://media/")) {
-                appContext.contentResolver.delete(Uri.parse(entry.mediaUri), null, null)
+                appContext?.contentResolver?.delete(Uri.parse(entry.mediaUri), null, null)
             }
         } catch (_: Exception) {
             // The library entry still gets removed even if provider deletion fails.
@@ -138,7 +147,6 @@ class RecordingStore(context: Context) {
 
     private fun persist(entries: List<RecordingEntry>) {
         try {
-            indexFile.parentFile?.mkdirs()
             val array = jsonArr(entries.map { entry ->
                 buildJson {
                     put("id", entry.id)
@@ -159,46 +167,46 @@ class RecordingStore(context: Context) {
                     put("warnings", jsonArr(entry.warnings.map { jsonString(it) }))
                 }
             })
-            indexFile.writeText(Json.stringify(array, pretty = true))
+            AtomicFiles.writeAtomic(indexFile, Json.stringify(array, pretty = true))
         } catch (_: Exception) {
             // Keep the in-memory library usable.
         }
     }
 
     private fun readIndex(): List<RecordingEntry> = try {
-        if (!indexFile.isFile) {
-            emptyList()
-        } else {
-            Json.parse(indexFile.readText()).arr("recordings").items.map { item ->
-                val obj = item.obj("recording")
-                RecordingEntry(
-                    id = obj.requireString("id"),
-                    displayName = obj.requireString("display_name"),
-                    createdAtMs = obj.requireLong("created_at_ms"),
-                    durationMs = obj.requireLong("duration_ms"),
-                    sizeBytes = obj.requireLong("size_bytes"),
-                    width = (obj.optLong("width") ?: 0L).toInt(),
-                    height = (obj.optLong("height") ?: 0L).toInt(),
-                    profile = obj.optString("profile") ?: RecordingProfile.BALANCED.id,
-                    hasAudio = obj.optBoolean("has_audio") ?: false,
-                    mediaUri = obj.requireString("media_uri"),
-                    filePath = obj.optString("file_path"),
-                    sidecarDir = obj.requireString("sidecar_dir"),
-                    sha256 = obj.optString("sha256").orEmpty(),
-                    warnings = obj.fields["warnings"]?.let { value ->
-                        (value as? org.clopsie.app.core.JsonValue.Arr)?.strings("warnings") ?: emptyList()
-                    } ?: emptyList(),
-                    backendId = obj.optString("backend")
-                        ?: EffectiveBackend.MEDIA_PROJECTION.id,
-                    segmentFiles = obj.fields["segment_files"]?.let { value ->
-                        (value as? org.clopsie.app.core.JsonValue.Arr)?.strings("segment_files")
-                            ?: emptyList()
-                    } ?: emptyList(),
-                )
-            }.sortedByDescending { it.createdAtMs }
-        }
+        AtomicFiles.readWithBackup(indexFile) { text -> parseIndex(text) } ?: emptyList()
     } catch (_: Exception) {
         emptyList()
+    }
+
+    private fun parseIndex(text: String): List<RecordingEntry> {
+        return Json.parse(text).arr("recordings").items.map { item ->
+            val obj = item.obj("recording")
+            RecordingEntry(
+                id = obj.requireString("id"),
+                displayName = obj.requireString("display_name"),
+                createdAtMs = obj.requireLong("created_at_ms"),
+                durationMs = obj.requireLong("duration_ms"),
+                sizeBytes = obj.requireLong("size_bytes"),
+                width = (obj.optLong("width") ?: 0L).toInt(),
+                height = (obj.optLong("height") ?: 0L).toInt(),
+                profile = obj.optString("profile") ?: RecordingProfile.BALANCED.id,
+                hasAudio = obj.optBoolean("has_audio") ?: false,
+                mediaUri = obj.requireString("media_uri"),
+                filePath = obj.optString("file_path"),
+                sidecarDir = obj.requireString("sidecar_dir"),
+                sha256 = obj.optString("sha256").orEmpty(),
+                warnings = obj.fields["warnings"]?.let { value ->
+                    (value as? org.clopsie.app.core.JsonValue.Arr)?.strings("warnings") ?: emptyList()
+                } ?: emptyList(),
+                backendId = obj.optString("backend")
+                    ?: EffectiveBackend.MEDIA_PROJECTION.id,
+                segmentFiles = obj.fields["segment_files"]?.let { value ->
+                    (value as? org.clopsie.app.core.JsonValue.Arr)?.strings("segment_files")
+                        ?: emptyList()
+                } ?: emptyList(),
+            )
+        }.sortedByDescending { it.createdAtMs }
     }
 
     companion object {

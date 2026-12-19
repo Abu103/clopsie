@@ -11,9 +11,22 @@ import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
 import kotlin.concurrent.thread
 
+sealed interface PairingAttemptDecision {
+    data class Ready(val password: String) : PairingAttemptDecision
+    data class Rejected(val reason: String) : PairingAttemptDecision
+}
+
 interface LinkServerCallbacks {
-    fun verifyPairingCode(code: String): Boolean
+    /** Reserve one SPAKE2 attempt against the active one-time invite. */
+    fun beginPairingAttempt(passwordKind: String): PairingAttemptDecision
+    /** A SPAKE2 attempt failed; consume an attempt / expire the invite. */
+    fun failPairingAttempt()
+    /** Consume the invite after both SPAKE2 confirmation MACs verified. */
+    fun consumePairingInvite(): Boolean
     fun onPeerPaired(peer: PairedPeer)
+    fun onPairingSas(peer: PairedPeer, sas: String)
+    /** Blocking: true accepts the offer, false declines/times out. */
+    fun requestOfferDecision(peer: PairedPeer, offer: OfferMessage): Boolean
     fun onTextMessage(peer: PairedPeer, message: TextMessage)
     fun onTransferStarted(peer: PairedPeer, offer: OfferMessage)
     fun onTransferProgress(peer: PairedPeer, transferId: String, written: Long, total: Long)
@@ -25,8 +38,8 @@ interface LinkServerCallbacks {
 
 /**
  * Hosts the Clopsie Link TLS 1.3 server on port 47923 while the Link service
- * is active. Unpaired peers may only submit pair.request; every other message
- * is refused before data is accepted.
+ * is active. Unpaired peers may only submit SPAKE2 pairing; legacy pair.request
+ * and every other message are refused before data is accepted.
  */
 class LinkServer(
     private val localIdentity: LocalLinkIdentity,
@@ -70,7 +83,7 @@ class LinkServer(
         }
         serverSocket = socket
         running = true
-        callbacks.onServerListening(port)
+        callbacks.onServerListening(socket.localPort)
         thread(name = "clopsie-link-accept", isDaemon = true) {
             acceptLoop(socket)
         }
@@ -189,19 +202,47 @@ class LinkServer(
             )
 
             var pairedPeer = peerStore.findByFingerprint(remoteFingerprint)
+            if (pairedPeer != null && first.device.id != pairedPeer.id) {
+                conn.send(ErrorMessage("device_mismatch", "hello device does not match the paired certificate"))
+                return
+            }
             if (pairedPeer == null) {
                 conn.setReadTimeout(PAIRING_WINDOW_MS)
-                val frame = conn.read()
-                conn.setReadTimeout(0)
+                val frame = try {
+                    conn.read()
+                } catch (_: java.net.SocketTimeoutException) {
+                    null
+                } catch (_: IOException) {
+                    null
+                }
                 if (frame == null) return
-                val request = (frame as? LinkFrame.Json)?.message as? PairRequestMessage
-                if (request == null) {
+                if (frame !is LinkFrame.Json) {
+                    conn.send(ErrorMessage("protocol_error", "hello must be followed by SPAKE2 pairing"))
+                    return
+                }
+                val request = frame.message
+                if (request is PairRequestMessage) {
+                    // Legacy plaintext-code pairing is rejected: the code must never cross the wire.
+                    conn.send(
+                        PairRejectMessage(
+                            localDevice,
+                            localFingerprint,
+                            "SPAKE2 pairing required; pairing codes must not be sent on the wire",
+                        ),
+                    )
+                    return
+                }
+                if (request !is PairSpake2Message) {
                     conn.send(
                         ErrorMessage(
                             "not_paired",
-                            "Pair with Clopsie Link before sending text or files.",
+                            "Pair with Clopsie Link using SPAKE2 before sending text or files.",
                         ),
                     )
+                    return
+                }
+                if (request.device.id != first.device.id) {
+                    conn.send(PairRejectMessage(localDevice, localFingerprint, "pair.spake2 device does not match hello"))
                     return
                 }
                 if (LinkCrypto.normalizeFingerprint(request.fingerprint) !=
@@ -211,26 +252,68 @@ class LinkServer(
                         PairRejectMessage(
                             localDevice,
                             localFingerprint,
-                            "Request fingerprint does not match the TLS certificate",
+                            "Client certificate fingerprint does not match pair.spake2",
                         ),
                     )
                     return
                 }
-                if (!callbacks.verifyPairingCode(request.code)) {
+                val decision = callbacks.beginPairingAttempt(request.passwordKind ?: "code")
+                if (decision is PairingAttemptDecision.Rejected) {
+                    conn.send(PairRejectMessage(localDevice, localFingerprint, decision.reason))
+                    return
+                }
+                val attempt = decision as PairingAttemptDecision.Ready
+                val spake2 = try {
+                    Spake2Session(
+                        role = "B",
+                        password = attempt.password,
+                        identityA = first.device.id,
+                        identityB = localIdentity.deviceId,
+                        aad = LinkSpake2.pairingAad(remoteFingerprint, localFingerprint).toByteArray(Charsets.UTF_8),
+                    ).also { it.finish(request.message) }
+                } catch (error: Exception) {
+                    callbacks.failPairingAttempt()
                     conn.send(
                         PairRejectMessage(
                             localDevice,
                             localFingerprint,
-                            "Invalid or expired pairing code",
+                            error.message ?: "Invalid SPAKE2 message",
                         ),
                     )
                     return
                 }
+                conn.send(PairSpake2ReplyMessage(localDevice, localFingerprint, spake2.messageHex))
+                val confirmFrame = try {
+                    conn.read()
+                } catch (_: java.net.SocketTimeoutException) {
+                    null
+                } catch (_: IOException) {
+                    null
+                }
+                if (confirmFrame == null) {
+                    callbacks.failPairingAttempt()
+                    return
+                }
+                val confirm = (confirmFrame as? LinkFrame.Json)?.message as? PairConfirmMessage
+                if (confirm == null) {
+                    callbacks.failPairingAttempt()
+                    conn.send(PairRejectMessage(localDevice, localFingerprint, "SPAKE2 confirmation required"))
+                    return
+                }
+                if (!spake2.verifyConfirmation("A", confirm.mac)) {
+                    callbacks.failPairingAttempt()
+                    conn.send(PairRejectMessage(localDevice, localFingerprint, "pairing confirmation failed"))
+                    return
+                }
+                if (!callbacks.consumePairingInvite()) {
+                    conn.send(PairRejectMessage(localDevice, localFingerprint, "no active pairing code"))
+                    return
+                }
                 val newPeer = PairedPeer(
-                    id = request.device.id,
-                    name = request.device.name,
-                    platform = request.device.platform,
-                    version = request.device.version,
+                    id = first.device.id,
+                    name = first.device.name,
+                    platform = first.device.platform,
+                    version = first.device.version,
                     fingerprint = remoteFingerprint,
                     host = socket.inetAddress?.hostAddress,
                     // The pairing request carries no listen port; the standard
@@ -244,7 +327,15 @@ class LinkServer(
                 peerStore.upsert(newPeer)
                 pairedPeer = newPeer
                 callbacks.onPeerPaired(newPeer)
-                conn.send(PairAcceptMessage(localDevice, localFingerprint))
+                callbacks.onPairingSas(newPeer, spake2.sas)
+                conn.send(
+                    PairAcceptMessage(
+                        device = localDevice,
+                        fingerprint = localFingerprint,
+                        mac = spake2.ownConfirmationHex(),
+                    ),
+                )
+                return
             }
             val activePeer: PairedPeer = pairedPeer ?: return
             peer = activePeer
@@ -268,23 +359,48 @@ class LinkServer(
                         is PongMessage -> Unit
                         is TextMessage -> callbacks.onTextMessage(activePeer, message)
                         is OfferMessage -> {
-                            offers[message.transferId] = message
-                            try {
-                                val begin = transferReceiver.begin(message)
-                                callbacks.onTransferStarted(activePeer, message)
-                                conn.send(AcceptMessage(message.transferId, begin.acceptedOffset))
-                            } catch (error: TransferPathException) {
-                                offers.remove(message.transferId)
-                                val reason = error.message ?: "Invalid file path"
+                            if (offers.containsKey(message.transferId)) {
+                                val reason = "transfer ${message.transferId} is already active"
                                 callbacks.onTransferFailed(activePeer, message.transferId, reason)
                                 conn.send(RejectMessage(message.transferId, reason))
-                            } catch (error: LinkProtocolException) {
-                                throw error
-                            } catch (error: Exception) {
-                                offers.remove(message.transferId)
-                                val reason = error.message ?: error.javaClass.simpleName
-                                callbacks.onTransferFailed(activePeer, message.transferId, reason)
-                                conn.send(RejectMessage(message.transferId, reason))
+                            } else {
+                                var preflightFailure: String? = null
+                                try {
+                                    transferReceiver.preflight(message)
+                                } catch (error: LinkProtocolException) {
+                                    throw error
+                                } catch (error: Exception) {
+                                    preflightFailure = error.message ?: "Offer rejected"
+                                }
+                                if (preflightFailure != null) {
+                                    callbacks.onTransferFailed(activePeer, message.transferId, preflightFailure)
+                                    conn.send(RejectMessage(message.transferId, preflightFailure))
+                                } else {
+                                    val approved = try {
+                                        callbacks.requestOfferDecision(activePeer, message)
+                                    } catch (_: Exception) {
+                                        false
+                                    }
+                                    if (!approved) {
+                                        val reason = "Declined or timed out on this device"
+                                        callbacks.onTransferFailed(activePeer, message.transferId, reason)
+                                        conn.send(RejectMessage(message.transferId, reason))
+                                    } else {
+                                        try {
+                                            val begin = transferReceiver.begin(message)
+                                            offers[message.transferId] = message
+                                            callbacks.onTransferStarted(activePeer, message)
+                                            conn.send(AcceptMessage(message.transferId, begin.acceptedOffset))
+                                        } catch (error: LinkProtocolException) {
+                                            throw error
+                                        } catch (error: Exception) {
+                                            offers.remove(message.transferId)
+                                            val reason = error.message ?: error.javaClass.simpleName
+                                            callbacks.onTransferFailed(activePeer, message.transferId, reason)
+                                            conn.send(RejectMessage(message.transferId, reason))
+                                        }
+                                    }
+                                }
                             }
                         }
                         is CompleteMessage -> {
@@ -314,6 +430,9 @@ class LinkServer(
                         is HelloMessage -> throw LinkProtocolException("Duplicate hello on an open session")
                         is PairRequestMessage -> conn.send(
                             ErrorMessage("already_authorized", "This session is already authorized."),
+                        )
+                        is PairSpake2Message, is PairSpake2ReplyMessage, is PairConfirmMessage -> throw LinkProtocolException(
+                            "Pairing is already complete on this session",
                         )
                         is PairAcceptMessage, is PairRejectMessage -> Unit
                         is AcceptMessage, is DoneMessage -> Unit

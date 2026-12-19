@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -59,6 +60,8 @@ import kotlinx.coroutines.withContext
 import org.clopsie.app.AppGraph
 import org.clopsie.app.core.Formats
 import org.clopsie.app.link.DiscoveredPeer
+import org.clopsie.app.link.LinkInbox
+import org.clopsie.app.link.LinkInboxLimits
 import org.clopsie.app.link.LinkPreference
 import org.clopsie.app.link.LinkProtocol
 import org.clopsie.app.link.LinkRuntime
@@ -66,6 +69,7 @@ import org.clopsie.app.link.LinkService
 import org.clopsie.app.link.LinkTextItem
 import org.clopsie.app.link.LinkTransferItem
 import org.clopsie.app.link.PairedPeer
+import org.clopsie.app.link.PendingIncomingOffer
 import java.io.File
 
 /** Saveable pairing form; kept in a holder so typing only recomposes the pair card. */
@@ -75,11 +79,13 @@ private class PairingFormState(
     portText: String = LinkProtocol.DEFAULT_PORT.toString(),
     code: String = "",
     expectedFp: String = "",
+    qrPayload: String = "",
 ) {
     var host by mutableStateOf(host)
     var portText by mutableStateOf(portText)
     var code by mutableStateOf(code)
     var expectedFp by mutableStateOf(expectedFp)
+    var qrPayload by mutableStateOf(qrPayload)
 
     fun applyPeer(peer: DiscoveredPeer) {
         host = peer.host
@@ -91,12 +97,21 @@ private class PairingFormState(
         host = ""
         code = ""
         expectedFp = ""
+        qrPayload = ""
     }
 
     companion object {
         val Saver = listSaver<PairingFormState, String>(
-            save = { listOf(it.host, it.portText, it.code, it.expectedFp) },
-            restore = { values -> PairingFormState(values[0], values[1], values[2], values[3]) },
+            save = { listOf(it.host, it.portText, it.code, it.expectedFp, it.qrPayload) },
+            restore = { values ->
+                PairingFormState(
+                    values[0],
+                    values[1],
+                    values[2],
+                    values[3],
+                    values.getOrElse(4) { "" },
+                )
+            },
         )
     }
 }
@@ -111,6 +126,7 @@ fun LinkScreen(graph: AppGraph) {
     val pairedPeers by remember(snapshot) { derivedStateOf { snapshot.value.pairedPeers } }
     val discoveredPeers by remember(snapshot) { derivedStateOf { snapshot.value.discoveredPeers } }
     val messages by remember(snapshot) { derivedStateOf { snapshot.value.messages } }
+    val pendingOffers by remember(snapshot) { derivedStateOf { snapshot.value.pendingOffers } }
 
     var busyAction by remember { mutableStateOf<String?>(null) }
     var fileBusy by remember { mutableStateOf(false) }
@@ -249,7 +265,17 @@ fun LinkScreen(graph: AppGraph) {
                         }
                         pairingForm.clearAfterPair()
                         selectedPeerId = peer.id
-                        localMessage = "Paired with ${peer.name}. Certificate pin saved."
+                        localMessage = "Paired with ${peer.name}. Certificate pin verified; compare the SAS shown above with the other screen."
+                    }
+                },
+                onPairQr = { qr ->
+                    launchAction("pair-qr") {
+                        val peer = withContext(Dispatchers.IO) {
+                            link.pairPeerWithQr(qr)
+                        }
+                        pairingForm.clearAfterPair()
+                        selectedPeerId = peer.id
+                        localMessage = "Paired with ${peer.name}. QR fingerprint verified; compare the SAS shown above with the other screen."
                     }
                 },
                 onInvalid = fail,
@@ -313,6 +339,17 @@ fun LinkScreen(graph: AppGraph) {
                 onFail = fail,
                 onMessage = { localMessage = it; localError = null },
             )
+        }
+
+        if (pendingOffers.isNotEmpty()) {
+            item {
+                IncomingOffersSection(
+                    link = link,
+                    offers = pendingOffers,
+                    onMessage = { localMessage = it; localError = null },
+                    onError = { localError = it; localMessage = null },
+                )
+            }
         }
 
         item { TransfersSection(link) }
@@ -381,11 +418,29 @@ private fun NearbyServiceCard(
     val localDeviceId by remember(snapshot) { derivedStateOf { snapshot.value.localDeviceId } }
     val localFingerprint by remember(snapshot) { derivedStateOf { snapshot.value.localFingerprint } }
     val localAddresses by remember(snapshot) { derivedStateOf { snapshot.value.localAddresses } }
+    val serviceLimitReached by remember(snapshot) { derivedStateOf { snapshot.value.serviceLimitReached } }
+    val serviceLimitMessage by remember(snapshot) { derivedStateOf { snapshot.value.serviceLimitMessage } }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        try {
+            LinkService.start(context)
+            onMessage(
+                if (granted) {
+                    "Link service starting. It stops cleanly if Android's six-hour background limit is reached."
+                } else {
+                    "Link service starting. Notifications are off, so the persistent Stop action may stay hidden; use Stop here in Clopsie."
+                },
+            )
+        } catch (error: Exception) {
+            onError("Could not start the Link service: ${error.message ?: error.javaClass.simpleName}")
+        }
+    }
 
     SectionCard(
         title = "Nearby service",
         subtitle = "Optional foreground service keeps the listener on port $port and advertises " +
-            "${LinkProtocol.MDNS_SERVICE} via mDNS. Only pinned, paired devices can send data.",
+            "${LinkProtocol.MDNS_SERVICE} via mDNS. Only paired, pinned devices can send data.",
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -402,9 +457,10 @@ private fun NearbyServiceCard(
                                     Manifest.permission.POST_NOTIFICATIONS,
                                 ) != PackageManager.PERMISSION_GRANTED
                             ) {
-                                onMessage("Starting Link service. Allow notifications to see its persistent Stop action.")
+                                permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            } else {
+                                LinkService.start(context)
                             }
-                            LinkService.start(context)
                         }
                     } catch (error: Exception) {
                         onError("Could not change the Link service: ${error.message ?: error.javaClass.simpleName}")
@@ -424,11 +480,18 @@ private fun NearbyServiceCard(
                 modifier = Modifier.weight(1f),
             )
         }
+        if (serviceLimitReached) {
+            MessageText(
+                serviceLimitMessage ?: "Link stopped: Android's six-hour background limit was reached. Start Link again to listen.",
+                isError = true,
+            )
+        }
         Text(
             text = "Reachability is honest and best-effort: the phone answers while this foreground service runs. " +
-                "Android battery restrictions or Doze may pause discovery and transfers in the background; " +
-                "open Clopsie or disable battery optimization for dependable background reachability. " +
-                "Android 13+ needs notification permission to show the persistent notification.",
+                "Android battery restrictions or Doze may pause discovery and transfers, and Android 15+ limits " +
+                "dataSync services to about six hours at a time; when that limit is reached Clopsie stops cleanly " +
+                "and you can start it again. On Android 13+, Clopsie asks for notification permission before " +
+                "starting so the persistent Stop action is visible.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -501,12 +564,22 @@ private fun PairingCard(
     val pairingCode by remember(snapshot) { derivedStateOf { snapshot.value.pairingCode } }
     val pairingExpiresAtMs by remember(snapshot) { derivedStateOf { snapshot.value.pairingExpiresAtMs } }
     val serviceActive by remember(snapshot) { derivedStateOf { snapshot.value.serviceActive } }
+    val lastPairingSas by remember(snapshot) { derivedStateOf { snapshot.value.lastPairingSas } }
 
     SectionCard(
         title = "Pair a device",
-        subtitle = "The host shows a one-time code and fingerprint; TLS 1.3 certificates are exchanged and pinned. " +
-            "Unpaired peers are refused before any text or file is accepted.",
+        subtitle = "SPAKE2 pairing: the one-time code is never sent on the wire. TLS 1.3 certificates are " +
+            "verified and pinned only after both confirmation MACs succeed; unpaired peers are refused before data.",
     ) {
+        if (lastPairingSas != null) {
+            Text(
+                text = "Last pairing SAS ${lastPairingSas.orEmpty()} · compare with the other device before the first transfer.",
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
         if (pairingCode != null) {
             Text(
                 text = pairingCode.orEmpty(),
@@ -600,11 +673,13 @@ private fun PairManualCard(
     busy: Boolean,
     busyAction: String?,
     onPair: (String, Int, String, String) -> Unit,
+    onPairQr: (String) -> Unit,
     onInvalid: (String) -> Unit,
 ) {
     SectionCard(
         title = "Pair manually",
-        subtitle = "Enter the other device's host:port and its one-time code. Fingerprint is optional if mDNS supplied it.",
+        subtitle = "SPAKE2 pairing: the code never crosses the wire, and the TLS certificate is checked against " +
+            "the fingerprint you enter or the QR carries. Paste a clopsie://pair/v1 QR payload to pair with its secret.",
     ) {
         OutlinedTextField(
             value = form.host,
@@ -630,7 +705,8 @@ private fun PairManualCard(
                 value = form.expectedFp,
                 onValueChange = { form.expectedFp = it },
                 modifier = Modifier.weight(2f),
-                label = { Text("Fingerprint (optional)") },
+                label = { Text("Fingerprint") },
+                placeholder = { Text("64 hex chars (from mDNS/QR)") },
                 singleLine = true,
             )
         }
@@ -641,6 +717,14 @@ private fun PairManualCard(
             label = { Text("Pairing code") },
             singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        )
+        OutlinedTextField(
+            value = form.qrPayload,
+            onValueChange = { form.qrPayload = it },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Pairing QR payload (optional)") },
+            placeholder = { Text("clopsie://pair/v1?...") },
+            singleLine = true,
         )
         Button(
             onClick = {
@@ -655,6 +739,16 @@ private fun PairManualCard(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text(if (busyAction == "pair") "Pairing…" else "Pair with code")
+        }
+        OutlinedButton(
+            onClick = {
+                val payload = form.qrPayload.trim()
+                if (payload.isEmpty()) onInvalid("Paste a clopsie://pair/v1 QR payload first.") else onPairQr(payload)
+            },
+            enabled = !busy && form.qrPayload.isNotBlank(),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(if (busyAction == "pair-qr") "Pairing with QR…" else "Pair with QR")
         }
     }
 }
@@ -881,16 +975,83 @@ private fun SendSection(
 }
 
 @Composable
+private fun IncomingOffersSection(
+    link: LinkRuntime,
+    offers: List<PendingIncomingOffer>,
+    onMessage: (String) -> Unit,
+    onError: (String) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    SectionCard(
+        title = "Incoming offers",
+        subtitle = "Nothing is saved until you accept. Unanswered offers are declined after two minutes; " +
+            "transfers over ${Formats.bytes(LinkInboxLimits.DEFAULT_MAX_TRANSFER_BYTES)} or without free space are rejected.",
+    ) {
+        offers.forEach { offer ->
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = offer.name,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "${offer.peerName} · ${Formats.bytes(offer.sizeBytes)} · ${offer.kind}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FilledTonalButton(onClick = {
+                        scope.launch {
+                            val resolved = withContext(Dispatchers.IO) {
+                                link.resolveIncomingOffer(offer.transferId, true)
+                            }
+                            if (resolved) onMessage("Accepted ${offer.name}.") else onError("That offer is no longer waiting.")
+                        }
+                    }) {
+                        Text("Accept")
+                    }
+                    OutlinedButton(onClick = {
+                        scope.launch {
+                            val resolved = withContext(Dispatchers.IO) {
+                                link.resolveIncomingOffer(offer.transferId, false)
+                            }
+                            if (resolved) onMessage("Declined ${offer.name}.") else onError("That offer is no longer waiting.")
+                        }
+                    }) {
+                        Text("Reject")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun TransfersSection(link: LinkRuntime) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val snapshot = link.state.collectAsStateWithLifecycle()
     val transfers by remember(snapshot) { derivedStateOf { snapshot.value.transfers.take(10) } }
+    var deleteTarget by remember { mutableStateOf<LinkTransferItem?>(null) }
+    var localMessage by remember { mutableStateOf<String?>(null) }
+    var localError by remember { mutableStateOf<String?>(null) }
     SectionCard(
         title = "Transfers",
-        subtitle = "Incoming text and files from paired PCs arrive while the Link service is on. Received files are " +
-            "verified by SHA-256, renamed on conflict, and committed from .part files in app storage " +
-            "(link/inbox; bundles/<bundleId>/). PC-initiated pull is not a protocol v1 request type; PCs can push " +
-            "files here and Android can push recordings to a PC listener.",
+        subtitle = "Incoming offers wait for your approval before anything is written. Received files are " +
+            "verified by SHA-256, renamed on conflict, and committed atomically from <transferId>.part files in " +
+            "app storage (link/inbox; bundles/<bundleId>/). Open, share, or delete finished files below. " +
+            "PC-initiated pull is not a protocol v1 request type; PCs can push files here and Android can push " +
+            "recordings to a PC listener.",
     ) {
+        MessageText(localMessage)
+        MessageText(localError, isError = true)
         if (transfers.isEmpty()) {
             Text(
                 text = "No transfers yet.",
@@ -899,8 +1060,75 @@ private fun TransfersSection(link: LinkRuntime) {
             )
         }
         transfers.forEach { item ->
-            TransferRow(item)
+            val path = item.localPath
+            TransferRow(
+                item = item,
+                onOpen = if (path != null) {
+                    {
+                        if (LinkInbox.openReceived(context, File(path))) {
+                            localMessage = "Opened ${item.name}."
+                            localError = null
+                        } else {
+                            localError = "No app could open ${item.name}."
+                            localMessage = null
+                        }
+                    }
+                } else {
+                    null
+                },
+                onShare = if (path != null) {
+                    {
+                        if (LinkInbox.shareReceived(context, File(path))) {
+                            localMessage = "Shared ${item.name}."
+                            localError = null
+                        } else {
+                            localError = "Could not share ${item.name}."
+                            localMessage = null
+                        }
+                    }
+                } else {
+                    null
+                },
+                onDelete = if (path != null) {
+                    {
+                        deleteTarget = item
+                    }
+                } else {
+                    null
+                },
+            )
         }
+    }
+    deleteTarget?.let { item ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            title = { Text("Delete received file?") },
+            text = { Text("This removes ${item.name} from the Link inbox. This cannot be undone.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    deleteTarget = null
+                    scope.launch {
+                        val deleted = withContext(Dispatchers.IO) {
+                            link.deleteReceivedTransfer(item.id)
+                        }
+                        if (deleted) {
+                            localMessage = "Deleted ${item.name}."
+                            localError = null
+                        } else {
+                            localError = "Could not delete ${item.name}."
+                            localMessage = null
+                        }
+                    }
+                }) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTarget = null }) {
+                    Text("Cancel")
+                }
+            },
+        )
     }
 }
 
@@ -932,7 +1160,12 @@ private fun MessageCard(message: LinkTextItem) {
 }
 
 @Composable
-private fun TransferRow(item: LinkTransferItem) {
+private fun TransferRow(
+    item: LinkTransferItem,
+    onOpen: (() -> Unit)? = null,
+    onShare: (() -> Unit)? = null,
+    onDelete: (() -> Unit)? = null,
+) {
     val fraction = if (item.totalBytes > 0L) {
         (item.bytesDone.toFloat() / item.totalBytes.toFloat()).coerceIn(0f, 1f)
     } else {
@@ -975,6 +1208,23 @@ private fun TransferRow(item: LinkTransferItem) {
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        if (item.status == "completed" && item.direction == "incoming" && item.localPath != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (onOpen != null) {
+                    TextButton(onClick = onOpen) { Text("Open") }
+                }
+                if (onShare != null) {
+                    TextButton(onClick = onShare) { Text("Share") }
+                }
+                if (onDelete != null) {
+                    TextButton(onClick = onDelete) { Text("Delete") }
+                }
+            }
+        }
     }
 }
 

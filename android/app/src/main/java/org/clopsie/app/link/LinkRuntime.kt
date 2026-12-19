@@ -15,7 +15,6 @@ import org.clopsie.app.recording.recordingVideoPayload
 import java.io.File
 import java.net.Inet4Address
 import java.net.NetworkInterface
-import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Collections
 import java.util.UUID
@@ -32,6 +31,19 @@ data class LinkTransferItem(
     val transport: String? = null,
     val message: String? = null,
     val updatedAtMs: Long = 0L,
+    val localPath: String? = null,
+)
+
+@Immutable
+data class PendingIncomingOffer(
+    val peerId: String,
+    val peerName: String,
+    val transferId: String,
+    val name: String,
+    val sizeBytes: Long,
+    val kind: String,
+    val bundleId: String? = null,
+    val expiresAtMs: Long,
 )
 
 @Immutable
@@ -58,6 +70,7 @@ data class LinkUiState(
     val pairedPeers: List<PairedPeer> = emptyList(),
     val discoveredPeers: List<DiscoveredPeer> = emptyList(),
     val transfers: List<LinkTransferItem> = emptyList(),
+    val pendingOffers: List<PendingIncomingOffer> = emptyList(),
     val messages: List<LinkTextItem> = emptyList(),
     val nsdStatus: String? = null,
     val serverError: String? = null,
@@ -65,6 +78,9 @@ data class LinkUiState(
     val lastOperationError: String? = null,
     val measuredPeerId: String? = null,
     val measurements: List<CandidateMeasurement> = emptyList(),
+    val serviceLimitReached: Boolean = false,
+    val serviceLimitMessage: String? = null,
+    val lastPairingSas: String? = null,
 )
 
 /**
@@ -95,6 +111,7 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
 
     private val pairingLock = Any()
     private var pendingPairing: PendingPairing? = null
+    private val offerBroker = IncomingOfferBroker()
 
     private val discovered = ConcurrentHashMap<String, DiscoveredPeer>()
 
@@ -170,7 +187,14 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
             return false
         }
         return try {
+            updateState { it.copy(serviceLimitReached = false, serviceLimitMessage = null) }
             val incomingRoot = File(appContext.filesDir, "link/inbox")
+            incomingRoot.mkdirs()
+            try {
+                LinkTransferReceiver.cleanupStaleParts(incomingRoot)
+            } catch (_: Exception) {
+                // Maintenance is best effort.
+            }
             val newServer = LinkServer(identity, peerStore, incomingRoot, this)
             newServer.start(LinkProtocol.DEFAULT_PORT)
             server = newServer
@@ -186,6 +210,8 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
                     serverError = null,
                     nsdStatus = null,
                     discoveredPeers = emptyList(),
+                    serviceLimitReached = false,
+                    serviceLimitMessage = null,
                 )
             }
             val discovery = LinkNsdDiscovery(appContext, this)
@@ -233,15 +259,36 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
         server = null
         serverActive = false
         discovered.clear()
+        offerBroker.cancelAll()
         synchronized(pairingLock) { pendingPairing = null }
         updateState {
             it.copy(
                 serviceActive = false,
                 serverRunning = false,
                 discoveredPeers = emptyList(),
+                pendingOffers = emptyList(),
                 pairingCode = null,
                 pairingExpiresAtMs = 0L,
                 nsdStatus = null,
+            )
+        }
+    }
+
+    /** Called by LinkService on Android's six-hour dataSync foreground limit. */
+    fun onServiceTimeout(message: String) {
+        offerBroker.cancelAll()
+        synchronized(pairingLock) { pendingPairing = null }
+        updateState {
+            it.copy(
+                serviceActive = false,
+                serverRunning = false,
+                discoveredPeers = emptyList(),
+                pendingOffers = emptyList(),
+                pairingCode = null,
+                pairingExpiresAtMs = 0L,
+                serviceLimitReached = true,
+                serviceLimitMessage = message,
+                lastOperationError = message,
             )
         }
     }
@@ -275,30 +322,52 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
         return code
     }
 
-    private fun consumePairingCode(input: String): Boolean {
+    private fun clearPairingCodeLocked() {
+        pendingPairing = null
+        updateState { it.copy(pairingCode = null, pairingExpiresAtMs = 0L) }
+    }
+
+    override fun beginPairingAttempt(passwordKind: String): PairingAttemptDecision {
+        val now = System.currentTimeMillis()
+        synchronized(pairingLock) {
+            val pending = pendingPairing
+                ?: return PairingAttemptDecision.Rejected("No active pairing code")
+            if (now > pending.expiresAtMs) {
+                clearPairingCodeLocked()
+                return PairingAttemptDecision.Rejected("Pairing code expired")
+            }
+            if (pending.attempts >= MAX_PAIRING_ATTEMPTS) {
+                clearPairingCodeLocked()
+                return PairingAttemptDecision.Rejected("Too many pairing attempts")
+            }
+            if (passwordKind != "code") {
+                return PairingAttemptDecision.Rejected("No active pairing secret")
+            }
+            pending.attempts += 1
+            return PairingAttemptDecision.Ready(pending.code)
+        }
+    }
+
+    override fun failPairingAttempt() {
+        val now = System.currentTimeMillis()
+        synchronized(pairingLock) {
+            val pending = pendingPairing ?: return
+            if (now > pending.expiresAtMs || pending.attempts >= MAX_PAIRING_ATTEMPTS) {
+                clearPairingCodeLocked()
+            }
+        }
+    }
+
+    override fun consumePairingInvite(): Boolean {
         val now = System.currentTimeMillis()
         synchronized(pairingLock) {
             val pending = pendingPairing ?: return false
             if (now > pending.expiresAtMs) {
-                pendingPairing = null
-                updateState { it.copy(pairingCode = null, pairingExpiresAtMs = 0L) }
+                clearPairingCodeLocked()
                 return false
             }
-            val match = MessageDigest.isEqual(
-                pending.code.toByteArray(Charsets.UTF_8),
-                input.trim().toByteArray(Charsets.UTF_8),
-            )
-            if (match) {
-                pendingPairing = null
-                updateState { it.copy(pairingCode = null, pairingExpiresAtMs = 0L) }
-                return true
-            }
-            pending.attempts += 1
-            if (pending.attempts >= MAX_PAIRING_ATTEMPTS) {
-                pendingPairing = null
-                updateState { it.copy(pairingCode = null, pairingExpiresAtMs = 0L) }
-            }
-            return false
+            clearPairingCodeLocked()
+            return true
         }
     }
 
@@ -332,12 +401,33 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
         expectedFingerprint: String? = null,
     ): PairedPeer {
         return try {
-            val peer = requireClient().pair(host, port, code, expectedFingerprint)
+            var sas: String? = null
+            val peer = requireClient().pair(host, port, code, expectedFingerprint, onSas = { sas = it })
             refreshPeers()
             updateState {
                 it.copy(
-                    lastOperation = "Paired with ${peer.name}",
+                    lastOperation = "Paired with ${peer.name}" + (sas?.let { value -> " · SAS $value" } ?: ""),
                     lastOperationError = null,
+                    lastPairingSas = sas,
+                )
+            }
+            peer
+        } catch (error: Exception) {
+            updateState { it.copy(lastOperationError = error.message ?: error.javaClass.simpleName) }
+            throw error
+        }
+    }
+
+    fun pairPeerWithQr(qrPayload: String, expectedSas: String? = null): PairedPeer {
+        return try {
+            var sas: String? = null
+            val peer = requireClient().pairWithQr(qrPayload, expectedSas) { sas = it }
+            refreshPeers()
+            updateState {
+                it.copy(
+                    lastOperation = "Paired with ${peer.name}" + (sas?.let { value -> " · SAS $value" } ?: ""),
+                    lastOperationError = null,
+                    lastPairingSas = sas,
                 )
             }
             peer
@@ -538,8 +628,6 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
     // Server callbacks
     // ---------------------------------------------------------------------
 
-    override fun verifyPairingCode(code: String): Boolean = consumePairingCode(code)
-
     override fun onPeerPaired(peer: PairedPeer) {
         refreshPeers()
         updateState {
@@ -548,6 +636,64 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
                 lastOperationError = null,
             )
         }
+    }
+
+    override fun onPairingSas(peer: PairedPeer, sas: String) {
+        updateState {
+            it.copy(
+                lastOperation = "Paired with ${peer.name} · SAS $sas",
+                lastOperationError = null,
+                lastPairingSas = sas,
+            )
+        }
+    }
+
+    override fun requestOfferDecision(peer: PairedPeer, offer: OfferMessage): Boolean {
+        val pending = PendingIncomingOffer(
+            peerId = peer.id,
+            peerName = peer.name,
+            transferId = offer.transferId,
+            name = offer.name,
+            sizeBytes = offer.size,
+            kind = offer.kind,
+            bundleId = offer.bundleId,
+            expiresAtMs = System.currentTimeMillis() + LinkInboxLimits.OFFER_DECISION_TIMEOUT_MS,
+        )
+        updateState { state ->
+            state.copy(
+                pendingOffers = state.pendingOffers.filterNot { it.transferId == offer.transferId } + pending,
+                lastOperationError = null,
+            )
+        }
+        return try {
+            offerBroker.request(offer.transferId, LinkInboxLimits.OFFER_DECISION_TIMEOUT_MS)
+        } finally {
+            removePendingOffer(offer.transferId)
+        }
+    }
+
+    fun resolveIncomingOffer(transferId: String, accept: Boolean): Boolean {
+        val resolved = offerBroker.resolve(transferId, accept)
+        if (resolved) removePendingOffer(transferId)
+        return resolved
+    }
+
+    private fun removePendingOffer(transferId: String) {
+        updateState { state ->
+            state.copy(pendingOffers = state.pendingOffers.filterNot { it.transferId == transferId })
+        }
+    }
+
+    fun deleteReceivedTransfer(transferId: String): Boolean {
+        val item = _state.value.transfers.firstOrNull { it.id == transferId } ?: return false
+        val path = item.localPath ?: return false
+        val deleted = LinkInbox.deleteReceived(appContext, File(path))
+        if (deleted) {
+            updateState { state ->
+                state.copy(transfers = state.transfers.filterNot { it.id == transferId })
+            }
+        }
+        return deleted
     }
 
     override fun onTextMessage(peer: PairedPeer, message: TextMessage) {
@@ -590,6 +736,7 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
             total = completed.size,
             transport = "incoming",
             message = "Saved to ${completed.relativePath}",
+            localPath = completed.file.absolutePath,
         )
         updateState {
             it.copy(
@@ -684,7 +831,13 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
         }
     }
 
-    private fun completeTransfer(id: String, total: Long, transport: String, message: String) {
+    private fun completeTransfer(
+        id: String,
+        total: Long,
+        transport: String,
+        message: String,
+        localPath: String? = null,
+    ) {
         val now = System.currentTimeMillis()
         updateState { state ->
             val existing = state.transfers.firstOrNull { it.id == id }
@@ -702,6 +855,7 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
                 transport = transport,
                 message = message,
                 updatedAtMs = now,
+                localPath = localPath ?: existing?.localPath,
             )
             state.copy(transfers = listOf(updated) + state.transfers.filterNot { it.id == id })
         }

@@ -24,8 +24,12 @@ class RecordingOutput private constructor(
     val mediaStoreUri: Uri?,
     val file: File?,
     private val descriptor: ParcelFileDescriptor?,
-) {
+) : RecordingPublishTarget {
     private var descriptorClosed = false
+    private val publishState = RecordingPublishState()
+
+    override val isPublished: Boolean
+        get() = publishState.published
 
     fun configureRecorder(recorder: MediaRecorder) {
         val pfd = descriptor
@@ -63,15 +67,21 @@ class RecordingOutput private constructor(
         }
     }
 
-    /** Close the writer and publish the MediaStore item. Returns true if published. */
-    fun finish(): Boolean {
+    /** Close the writer without publishing; safe to call repeatedly. */
+    override fun seal() {
         try {
             if (!descriptorClosed) descriptor?.close()
         } catch (_: Exception) {
-            // ignore close failure; publishing still attempted
+            // ignore close failure; hashing/publishing can still be attempted
         } finally {
             descriptorClosed = true
         }
+    }
+
+    /** Close the writer and publish the MediaStore item. Returns true if published. */
+    override fun publish(): Boolean {
+        if (publishState.published) return true
+        seal()
         val uri = mediaStoreUri
         if (uri != null) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
@@ -79,7 +89,9 @@ class RecordingOutput private constructor(
                 put(MediaStore.Video.Media.IS_PENDING, 0)
             }
             return try {
-                context.contentResolver.update(uri, values, null, null) > 0
+                val published = context.contentResolver.update(uri, values, null, null) > 0
+                if (published) publishState.markPublished()
+                published
             } catch (_: Exception) {
                 false
             }
@@ -96,19 +108,24 @@ class RecordingOutput private constructor(
             } catch (_: Exception) {
                 // Media scan is best effort on Android 8-9.
             }
+            publishState.markPublished()
             return true
         }
         return false
     }
 
-    fun abort() {
-        try {
-            if (!descriptorClosed) descriptor?.close()
-        } catch (_: Exception) {
-            // ignore
-        } finally {
-            descriptorClosed = true
-        }
+    /** Close writer and publish; kept for callers that do not use RecordingFinalization. */
+    fun finish(): Boolean = publish()
+
+    /**
+     * Delete only an unpublished output. A published MP4 is never deleted: a
+     * late sidecar or library failure must keep the user's video.
+     */
+    fun abort(): Boolean = discardUnpublished()
+
+    override fun discardUnpublished(): Boolean {
+        if (!publishState.canDiscard()) return false
+        seal()
         val uri = mediaStoreUri
         if (uri != null) {
             try {
@@ -122,9 +139,10 @@ class RecordingOutput private constructor(
         } catch (_: Exception) {
             // ignore
         }
+        return true
     }
 
-    fun shareUriString(): String {
+    override fun shareUriString(): String {
         val uri = mediaStoreUri
         if (uri != null) return uri.toString()
         val target = file ?: return ""
@@ -135,7 +153,9 @@ class RecordingOutput private constructor(
         }
     }
 
-    fun sizeBytes(): Long {
+    override fun filePath(): String? = file?.absolutePath
+
+    override fun sizeBytes(): Long {
         val target = file
         if (target != null) return target.length()
         val uri = mediaStoreUri ?: return 0L
@@ -162,7 +182,7 @@ class RecordingOutput private constructor(
         return total
     }
 
-    fun sha256Hex(): String {
+    override fun sha256Hex(): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
         val target = file
         if (target != null) {

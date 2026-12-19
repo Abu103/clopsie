@@ -279,86 +279,190 @@ class LinkClient(
         port: Int,
         code: String,
         expectedFingerprint: String? = null,
+        expectedSas: String? = null,
+        onSas: (String) -> Unit = {},
     ): PairedPeer {
         val cleanHost = host.trim()
         if (cleanHost.isBlank()) throw LinkOperationException("Enter the host address to pair with.")
         if (port !in 1..65535) throw LinkOperationException("Port must be between 1 and 65535.")
         val cleanCode = code.trim()
         if (cleanCode.isBlank()) throw LinkOperationException("Enter the pairing code shown on the other device.")
-        val pins = expectedFingerprint?.let { LinkCrypto.normalizeFingerprint(it) }
-            ?.takeIf { it.isNotEmpty() }
-            ?.let { setOf(it) }
-            ?: emptySet()
-        val allowUnknown = pins.isEmpty()
-        val session = LinkSession.openClient(
+        return pairInternal(
             host = cleanHost,
             port = port,
-            localDevice = localIdentity.toDevice(),
-            identity = localIdentity.identity,
-            expectedServerFingerprints = pins,
-            allowUnknownServer = allowUnknown,
-            handshakeTimeoutMs = 10_000,
+            password = cleanCode,
+            passwordKind = "code",
+            expectedFingerprint = expectedFingerprint,
+            expectedSas = expectedSas,
+            onSas = onSas,
         )
+    }
+
+    /** Pair using a clopsie://pair/v1 QR payload carrying host, port, fingerprint and secret. */
+    fun pairWithQr(
+        qrPayload: String,
+        expectedSas: String? = null,
+        onSas: (String) -> Unit = {},
+    ): PairedPeer {
+        val parsed = try {
+            PairingQr.parse(qrPayload)
+        } catch (error: PairingQrException) {
+            throw LinkOperationException(error.message ?: "Invalid pairing QR payload.")
+        }
+        return pairInternal(
+            host = parsed.host,
+            port = parsed.port,
+            password = parsed.secret,
+            passwordKind = "secret",
+            expectedFingerprint = parsed.fingerprint,
+            expectedSas = expectedSas,
+            onSas = onSas,
+        )
+    }
+
+    private fun pairInternal(
+        host: String,
+        port: Int,
+        password: String,
+        passwordKind: String,
+        expectedFingerprint: String?,
+        expectedSas: String?,
+        onSas: (String) -> Unit,
+    ): PairedPeer {
+        val rawPin = expectedFingerprint?.trim().orEmpty()
+        val pins = if (rawPin.isEmpty()) {
+            emptySet()
+        } else {
+            val normalized = LinkCrypto.normalizeFingerprint(rawPin)
+            if (!Regex("^[0-9a-f]{64}$").matches(normalized)) {
+                throw LinkOperationException("Expected fingerprint must be a 64-character hex SHA-256.")
+            }
+            setOf(normalized)
+        }
+        val session = try {
+            LinkSession.openClient(
+                host = host,
+                port = port,
+                localDevice = localIdentity.toDevice(),
+                identity = localIdentity.identity,
+                expectedServerFingerprints = pins,
+                allowUnknownServer = pins.isEmpty(),
+                handshakeTimeoutMs = 10_000,
+            )
+        } catch (error: Exception) {
+            throw LinkOperationException(
+                "Could not connect to host: ${error.message ?: error.javaClass.simpleName}",
+            )
+        }
         try {
-            session.setReadTimeout(12_000)
+            session.setReadTimeout(PAIRING_TIMEOUT_MS)
+            val localFingerprint = localIdentity.identity.fingerprint
+            val remoteFingerprint = session.remoteFingerprint
+            if (pins.isNotEmpty() && LinkCrypto.normalizeFingerprint(remoteFingerprint) !in pins) {
+                throw LinkOperationException("Server certificate fingerprint does not match the expected pin.")
+            }
+            val spake2 = Spake2Session(
+                role = "A",
+                password = password,
+                identityA = localIdentity.deviceId,
+                identityB = session.remoteDevice.id,
+                aad = LinkSpake2.pairingAad(localFingerprint, remoteFingerprint).toByteArray(Charsets.UTF_8),
+            )
             session.send(
-                PairRequestMessage(
-                    code = cleanCode,
+                PairSpake2Message(
                     device = localIdentity.toDevice(),
-                    fingerprint = localIdentity.identity.fingerprint,
+                    fingerprint = localFingerprint,
+                    message = spake2.messageHex,
+                    passwordKind = passwordKind,
                 ),
             )
-            val response = awaitPairResponse(session)
-            return when (response) {
-                is PairAcceptMessage -> {
-                    if (LinkCrypto.normalizeFingerprint(response.fingerprint) !=
-                        LinkCrypto.normalizeFingerprint(session.remoteFingerprint)
-                    ) {
-                        throw LinkOperationException("The server fingerprint did not match its TLS certificate.")
-                    }
-                    val peer = PairedPeer(
-                        id = response.device.id,
-                        name = response.device.name,
-                        platform = response.device.platform,
-                        version = response.device.version,
-                        fingerprint = session.remoteFingerprint,
-                        host = cleanHost,
-                        port = port,
-                        pairedAtMs = clock(),
-                        lastTransport = LinkTransportKind.LAN.id,
-                    )
-                    peerStore.upsert(peer)
-                    peer
-                }
+            val reply = when (val message = awaitPairingMessage(session)) {
+                is PairSpake2ReplyMessage -> message
                 is PairRejectMessage -> throw LinkOperationException(
-                    "Pairing rejected: ${response.reason ?: "invalid or expired code"}",
+                    "Pairing rejected: ${message.reason ?: "invalid or expired code"}",
                 )
+                is ErrorMessage -> throw LinkOperationException("${message.code}: ${message.message}")
                 else -> throw LinkOperationException("Unexpected pairing response from host.")
             }
+            if (LinkCrypto.normalizeFingerprint(reply.fingerprint) !=
+                LinkCrypto.normalizeFingerprint(remoteFingerprint)
+            ) {
+                throw LinkOperationException("The SPAKE2 reply fingerprint did not match the TLS certificate.")
+            }
+            if (reply.device.id != session.remoteDevice.id) {
+                throw LinkOperationException("The host device identity changed during pairing.")
+            }
+            val keyResult = try {
+                spake2.finish(reply.message)
+            } catch (error: Exception) {
+                throw LinkOperationException("Invalid SPAKE2 reply: ${error.message ?: error.javaClass.simpleName}")
+            }
+            onSas(keyResult.sas)
+            if (expectedSas != null) {
+                if (!spake2.verifySas(expectedSas.trim())) {
+                    throw LinkOperationException("SAS mismatch: check the code on both devices and try again.")
+                }
+            }
+            session.send(PairConfirmMessage(keyResult.confirmAHex))
+            val response = when (val message = awaitPairingMessage(session)) {
+                is PairAcceptMessage -> message
+                is PairRejectMessage -> throw LinkOperationException(
+                    "Pairing rejected: ${message.reason ?: "pairing confirmation failed"}",
+                )
+                is ErrorMessage -> throw LinkOperationException("${message.code}: ${message.message}")
+                else -> throw LinkOperationException("Unexpected pairing response from host.")
+            }
+            if (LinkCrypto.normalizeFingerprint(response.fingerprint) !=
+                LinkCrypto.normalizeFingerprint(remoteFingerprint)
+            ) {
+                throw LinkOperationException("The pairing response fingerprint did not match the TLS certificate.")
+            }
+            if (response.device.id != session.remoteDevice.id) {
+                throw LinkOperationException("The host device identity changed during pairing.")
+            }
+            val hostMac = response.mac
+                ?: throw LinkOperationException("pair.accept is missing the SPAKE2 confirmation MAC.")
+            if (!spake2.verifyConfirmation("B", hostMac)) {
+                throw LinkOperationException("Host SPAKE2 confirmation MAC mismatch.")
+            }
+            val peer = PairedPeer(
+                id = response.device.id,
+                name = response.device.name,
+                platform = response.device.platform,
+                version = response.device.version,
+                fingerprint = LinkCrypto.normalizeFingerprint(remoteFingerprint),
+                host = host,
+                port = port,
+                pairedAtMs = clock(),
+                lastTransport = LinkTransportKind.LAN.id,
+            )
+            // Only persist the peer after both confirmation MACs verified.
+            peerStore.upsert(peer)
+            return peer
         } finally {
             session.close()
         }
     }
 
-    private fun awaitPairResponse(session: LinkSession): LinkMessage {
+    private fun awaitPairingMessage(session: LinkSession): LinkMessage {
         while (true) {
             val frame = try {
                 session.read()
             } catch (error: SocketTimeoutException) {
                 throw LinkOperationException("Timed out waiting for the pairing response.")
             } catch (error: IOException) {
-                throw LinkOperationException("Connection failed while pairing: ${error.message ?: error.javaClass.simpleName}")
+                throw LinkOperationException(
+                    "Connection failed while pairing: ${error.message ?: error.javaClass.simpleName}",
+                )
             } ?: throw LinkOperationException("Host closed the connection while pairing.")
-            if (frame !is LinkFrame.Json) throw LinkProtocolException("Unexpected binary frame while pairing")
+            if (frame !is LinkFrame.Json) throw LinkOperationException("Unexpected binary frame while pairing.")
             when (val message = frame.message) {
-                is PairAcceptMessage -> return message
-                is PairRejectMessage -> return message
-                is ErrorMessage -> throw LinkOperationException("${message.code}: ${message.message}")
+                is PairSpake2ReplyMessage, is PairAcceptMessage, is PairRejectMessage, is ErrorMessage -> return message
                 is PingMessage -> session.send(PongMessage(message.nonce, clock()))
-                else -> Unit
+                is PongMessage -> Unit
+                else -> throw LinkOperationException("Unexpected pairing response from host.")
             }
         }
-        throw IllegalStateException("unreachable")
     }
 
     fun sendText(
@@ -541,7 +645,7 @@ class LinkClient(
     }
 
     private fun awaitTransferResponse(session: LinkSession): LinkMessage {
-        session.setReadTimeout(OPERATION_TIMEOUT_MS)
+        session.setReadTimeout(OFFER_RESPONSE_TIMEOUT_MS)
         try {
             while (true) {
                 val frame = session.read() ?: throw IOException("Connection closed while waiting for transfer response")
@@ -630,6 +734,8 @@ class LinkClient(
     companion object {
         private const val FAILURE_WINDOW_MS = 5 * 60 * 1000L
         private const val PROBE_TIMEOUT_MS = 4_000
-        private const val OPERATION_TIMEOUT_MS = 60_000
+        private const val PAIRING_TIMEOUT_MS = 15_000
+        private const val OPERATION_TIMEOUT_MS = 120_000
+        private const val OFFER_RESPONSE_TIMEOUT_MS = LinkInboxLimits.OFFER_DECISION_TIMEOUT_MS.toInt() + 15_000
     }
 }
