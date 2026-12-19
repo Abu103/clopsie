@@ -77,7 +77,7 @@ Trust rules:
 Handshake sequence on every connection (including reconnect):
 
 1. TLS 1.3 mutual-certificate handshake with pinning.
-2. Both sides send `hello` as their first frame (`protocol: 1`, `device`, `capabilities`).
+2. Both sides send `hello` as their first frame (`protocol: 1`, `device`, `capabilities`). The PC advertises base v1 plus the v1.1 receive capabilities (`capture-id`, `node-package`, `snapshot-truncated`, `action-error-code`); the phone advertises `scroll`/`focus` when it accepts those actions and the v1.1 fields it can emit. Unknown capabilities are ignored.
 3. PC sends `ping` and expects matching `pong`; RTT is used for transport scoring.
 4. After endpoint selection the PC sends `subscribe { includeScreenshots, maxFps, maxEvents }`.
 5. The phone immediately sends a full `snapshot` (`seq` restarts at 1 per connection; no `diff`). `bridge_connect` waits for this first full snapshot before returning.
@@ -187,7 +187,8 @@ The frozen contract leaves the diff and swipe field shapes open. This implementa
 - `swipe` action: `x: [x1, x2]`, `y: [y1, y2]`, optional `durationMs`.
 - `type` action: `text`, optional `ref`.
 - `back` / `home` / `recents`: no coordinates or text.
-- `screenshot` has no correlation id in v1; the PC resolves pending `capture` requests FIFO as screenshots arrive, and keeps only the latest JPEG per peer.
+- `screenshot` has no correlation id in v1; the PC resolves pending `capture` requests FIFO as screenshots arrive, and keeps only the latest JPEG per peer. With the v1.1 `capture-id` capability, a capture response echoes `captureId`; the PC prefers the matching in-flight request, rejects a mismatched id as `protocol_error` (`capture_id_mismatch`), and falls back to FIFO when the field is absent.
+- v1.1 additions are capability gated on both hello messages: `scroll`/`focus` actions, `screenshot.captureId`, `snapshot.truncated`, node `package`, and `action.result.code`/`elapsedMs`. Unknown capabilities are ignored, absence means unsupported, and non-advertised fields remain unknown keys (strict `protocol_error`). `action.result.code` is normalized to one of `stale_ref`, `password_refused`, `secure_window`, `own_app_refused`, `locked`, `busy`, or `failed`; unknown codes degrade to `failed` without throwing.
 - Sequence numbers are monotonic non-decreasing per connection across snapshots, events, and screenshots. `wait_for_change` triggers only on snapshot/event changes with `seq > sinceSeq`. Reconnect resets sequence tracking, clears cached snapshot/events/screenshots, and requires a fresh full snapshot.
 - Repeat `subscribe` (Eye v1): updates `includeScreenshots`, `maxFps`, and `maxEvents` on the live connection and makes the phone send a fresh full snapshot using the next sequence number.
 - `event.detail` is any JSON value up to 8 KiB serialized. `node.label`, `node.text`, `flags`, and `parent` are optional on input; `flags` defaults to `[]` and `parent: null` is treated as root.

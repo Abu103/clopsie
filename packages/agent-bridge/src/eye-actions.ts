@@ -14,10 +14,22 @@ import {
   BRIDGE_MAX_DURATION_MS,
   BRIDGE_REF_PATTERN,
   type BridgeActionMessage,
+  type BridgeScrollDirection,
 } from "./protocol.js";
 import type { BridgeActionInput } from "./session.js";
 
-const ACTION_NAMES = new Set<EyeActAction>(["tap", "longPress", "swipe", "type", "back", "home", "recents"]);
+const ACTION_NAMES = new Set<EyeActAction>([
+  "tap",
+  "longPress",
+  "swipe",
+  "type",
+  "scroll",
+  "focus",
+  "back",
+  "home",
+  "recents",
+]);
+const SCROLL_DIRECTIONS = new Set<BridgeScrollDirection>(["forward", "backward", "left", "right"]);
 const INPUT_KEYS = new Set([
   "action",
   "ref",
@@ -29,6 +41,7 @@ const INPUT_KEYS = new Set([
   "y2",
   "text",
   "durationMs",
+  "direction",
   "settleTimeoutMs",
 ]);
 
@@ -74,7 +87,7 @@ export function parseEyeActInput(
   if (typeof raw.action !== "string" || !ACTION_NAMES.has(raw.action as EyeActAction)) {
     throw new BridgeError(
       "invalid_argument",
-      'action must be "tap", "longPress", "swipe", "type", "back", "home", or "recents"',
+      'action must be "tap", "longPress", "swipe", "type", "scroll", "focus", "back", "home", or "recents"',
     );
   }
   const action = raw.action as EyeActAction;
@@ -100,11 +113,15 @@ export function parseEyeActInput(
   const hasY = raw.y !== undefined;
   const hasText = raw.text !== undefined;
   const hasDuration = raw.durationMs !== undefined;
+  const hasDirection = raw.direction !== undefined;
   const swipeKeys = raw.x1 !== undefined || raw.y1 !== undefined || raw.x2 !== undefined || raw.y2 !== undefined;
 
   if (action === "tap" || action === "longPress") {
-    if (raw.text !== undefined || swipeKeys) {
-      throw new BridgeError("invalid_argument", `${action} accepts ref or x and y, not text or swipe coordinates`);
+    if (hasText || swipeKeys || hasDirection) {
+      throw new BridgeError(
+        "invalid_argument",
+        `${action} accepts ref or x and y, not text, direction, or swipe coordinates`,
+      );
     }
     if (hasRef && (hasX || hasY)) {
       throw new BridgeError("invalid_argument", `${action} accepts ref or x and y, not both`);
@@ -130,7 +147,7 @@ export function parseEyeActInput(
   }
 
   if (action === "swipe") {
-    if (hasRef || hasX || hasY || hasText) {
+    if (hasRef || hasX || hasY || hasText || hasDirection) {
       throw new BridgeError("invalid_argument", "swipe accepts x1, y1, x2, y2 and optional durationMs only");
     }
     if (!(raw.x1 !== undefined && raw.y1 !== undefined && raw.x2 !== undefined && raw.y2 !== undefined)) {
@@ -145,7 +162,7 @@ export function parseEyeActInput(
   }
 
   if (action === "type") {
-    if (hasX || hasY || swipeKeys || hasDuration) {
+    if (hasX || hasY || swipeKeys || hasDuration || hasDirection) {
       throw new BridgeError("invalid_argument", "type accepts text and optional ref only");
     }
     if (typeof raw.text !== "string") {
@@ -167,9 +184,58 @@ export function parseEyeActInput(
     return input;
   }
 
+  if (action === "scroll") {
+    if (hasText || hasDuration || swipeKeys) {
+      throw new BridgeError(
+        "invalid_argument",
+        "scroll accepts direction and optional ref or x,y anchor only",
+      );
+    }
+    if (typeof raw.direction !== "string" || !SCROLL_DIRECTIONS.has(raw.direction as BridgeScrollDirection)) {
+      throw new BridgeError(
+        "invalid_argument",
+        "scroll requires direction: forward, backward, left, or right",
+      );
+    }
+    if (hasRef && (hasX || hasY)) {
+      throw new BridgeError("invalid_argument", "scroll accepts ref or x and y anchor, not both");
+    }
+    if (hasX !== hasY) {
+      throw new BridgeError("invalid_argument", "scroll requires both x and y for an anchor");
+    }
+    input.direction = raw.direction as BridgeScrollDirection;
+    if (hasRef) {
+      if (typeof raw.ref !== "string" || raw.ref.length > 64 || !BRIDGE_REF_PATTERN.test(raw.ref)) {
+        throw new BridgeError("invalid_argument", `ref must match ${BRIDGE_REF_PATTERN}`);
+      }
+      input.ref = raw.ref;
+    } else if (hasX && hasY) {
+      input.x = coordinate(raw.x, "x");
+      input.y = coordinate(raw.y, "y");
+    }
+    return input;
+  }
+
+  if (action === "focus") {
+    if (hasX || hasY || swipeKeys || hasText || hasDuration || hasDirection) {
+      throw new BridgeError("invalid_argument", "focus accepts ref only");
+    }
+    if (!hasRef) {
+      throw new BridgeError("invalid_argument", "focus requires ref");
+    }
+    if (typeof raw.ref !== "string" || raw.ref.length > 64 || !BRIDGE_REF_PATTERN.test(raw.ref)) {
+      throw new BridgeError("invalid_argument", `ref must match ${BRIDGE_REF_PATTERN}`);
+    }
+    input.ref = raw.ref;
+    return input;
+  }
+
   // back, home, recents
-  if (hasRef || hasX || hasY || hasText || hasDuration || swipeKeys) {
-    throw new BridgeError("invalid_argument", `${action} does not accept ref, coordinates, text, or durationMs`);
+  if (hasRef || hasX || hasY || hasText || hasDuration || hasDirection || swipeKeys) {
+    throw new BridgeError(
+      "invalid_argument",
+      `${action} does not accept ref, coordinates, text, direction, or durationMs`,
+    );
   }
   return input;
 }
@@ -209,6 +275,17 @@ export function buildBridgeActionInput(
       ...(input.ref !== undefined ? { ref: resolveRef(input.ref) } : {}),
     };
   }
+  if (input.action === "scroll") {
+    return {
+      action: "scroll",
+      direction: input.direction as BridgeScrollDirection,
+      ...(input.ref !== undefined ? { ref: resolveRef(input.ref) } : {}),
+      ...(input.x !== undefined && input.y !== undefined ? { x: input.x, y: input.y } : {}),
+    };
+  }
+  if (input.action === "focus") {
+    return { action: "focus", ref: resolveRef(input.ref as string) };
+  }
   return { action: input.action };
 }
 
@@ -225,6 +302,7 @@ function describeTarget(input: EyeActInput, resolved?: { stableRef?: string; pho
   if (input.action === "swipe") {
     return `(${input.x1},${input.y1})->(${input.x2},${input.y2})`;
   }
+  if (input.action === "scroll" && input.x === undefined) return "focused node";
   return `at ${input.x ?? 0},${input.y ?? 0}`;
 }
 
@@ -244,6 +322,12 @@ export function summarizeEyeActInput(
     const chars = Buffer.byteLength(input.text ?? "", "utf8");
     const target = input.ref !== undefined ? ` into ${describeTarget(input, resolved)}` : "";
     return `type ${chars} byte(s)${target} (text redacted)`;
+  }
+  if (input.action === "scroll") {
+    return `scroll ${input.direction ?? "forward"} ${describeTarget(input, resolved)}`;
+  }
+  if (input.action === "focus") {
+    return `focus ${describeTarget(input, resolved)}`;
   }
   return input.action;
 }
@@ -270,6 +354,18 @@ export function summarizeBridgeActionInput(input: BridgeActionInput): string {
     const target = input.ref !== undefined ? ` into ${input.ref}` : "";
     return `type ${chars} byte(s)${target} (text redacted)`;
   }
+  if (input.action === "scroll") {
+    const target =
+      input.ref !== undefined
+        ? input.ref
+        : typeof input.x === "number" && typeof input.y === "number"
+          ? `at ${input.x},${input.y}`
+          : "focused node";
+    return `scroll ${input.direction ?? "forward"} ${target}`;
+  }
+  if (input.action === "focus") {
+    return `focus ${input.ref ?? "node"}`;
+  }
   return input.action;
 }
 
@@ -280,6 +376,7 @@ export function actionMessageToInput(message: BridgeActionMessage): BridgeAction
   if (message.y !== undefined) input.y = message.y;
   if (message.text !== undefined) input.text = message.text;
   if (message.durationMs !== undefined) input.durationMs = message.durationMs;
+  if (message.direction !== undefined) input.direction = message.direction;
   return input;
 }
 

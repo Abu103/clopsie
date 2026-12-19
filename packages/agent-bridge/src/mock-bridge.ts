@@ -17,8 +17,10 @@ import {
 import { BridgeError, toBridgeError } from "./errors.js";
 import { BridgeFrameStream } from "./frame-stream.js";
 import {
+  BRIDGE_ALL_CAPABILITIES,
   BRIDGE_DEFAULT_CAPABILITIES,
   BRIDGE_PROTOCOL_VERSION,
+  normalizeBridgeActionErrorCode,
   type BridgeActionMessage,
   type BridgeActionResultMessage,
   type BridgeErrorMessage,
@@ -76,6 +78,7 @@ export interface MockBridgeInitialSnapshot {
   package?: string;
   screen?: BridgeScreen;
   nodes?: BridgeNode[];
+  truncated?: boolean;
 }
 
 export interface MockBridgeOptions {
@@ -88,6 +91,10 @@ export interface MockBridgeOptions {
   initialSnapshot?: MockBridgeInitialSnapshot;
   screenshot?: { data?: Buffer; width?: number; height?: number };
   actionHandler?: MockActionHandler;
+  /** When false, capture requests are recorded but not auto-answered (tests drive responses). */
+  autoCapture?: boolean;
+  /** Test-only: send v1.1 fields even when not negotiated, to test strict peer rejection. */
+  forceV11Fields?: boolean;
   helloTimeoutMs?: number;
   capabilities?: readonly string[];
 }
@@ -100,6 +107,10 @@ export interface MockActionContext {
 export interface MockActionResult {
   ok: boolean;
   error?: string;
+  /** v1.1 action.result code (sent only when both peers advertise action-error-code). */
+  code?: string;
+  /** v1.1 phone-reported elapsed time (sent only when both peers advertise action-error-code). */
+  elapsedMs?: number;
 }
 
 export type MockActionHandler = (
@@ -124,6 +135,7 @@ interface MockConnection {
   lastSnapshotSeq: number;
   closed: boolean;
   fingerprint: string;
+  clientCapabilities: string[];
 }
 
 function cloneNode(node: BridgeNode): BridgeNode {
@@ -136,6 +148,7 @@ function cloneNode(node: BridgeNode): BridgeNode {
   if (node.label !== undefined) copy.label = node.label;
   if (node.parent !== undefined) copy.parent = node.parent;
   if (node.text !== undefined) copy.text = node.text;
+  if (node.package !== undefined) copy.package = node.package;
   return copy;
 }
 
@@ -146,6 +159,7 @@ function cloneAction(action: BridgeActionMessage): BridgeActionMessage {
   if (action.y !== undefined) copy.y = Array.isArray(action.y) ? [action.y[0], action.y[1]] : action.y;
   if (action.text !== undefined) copy.text = action.text;
   if (action.durationMs !== undefined) copy.durationMs = action.durationMs;
+  if (action.direction !== undefined) copy.direction = action.direction;
   return copy;
 }
 
@@ -185,6 +199,7 @@ export class MockBridge {
   readonly receivedActions: BridgeActionMessage[] = [];
   readonly capturesReceived: string[] = [];
   readonly lastClientErrors: Array<{ code: string; message: string }> = [];
+  readonly clientHelloCapabilities: string[][] = [];
 
   maxConcurrentActions = 0;
 
@@ -192,9 +207,16 @@ export class MockBridge {
   private readonly requestedPort: number;
   private readonly pairedClientFingerprints: string[];
   private readonly actionHandler?: MockActionHandler;
+  private readonly autoCapture: boolean;
+  private readonly forceV11Fields: boolean;
   private readonly helloTimeoutMs: number;
   private readonly capabilities: string[];
-  private readonly currentSnapshot: { package: string; screen: BridgeScreen; nodes: BridgeNode[] };
+  private readonly currentSnapshot: {
+    package: string;
+    screen: BridgeScreen;
+    nodes: BridgeNode[];
+    truncated?: boolean;
+  };
   private readonly screenshotData: Buffer;
   private readonly screenshotWidth: number;
   private readonly screenshotHeight: number;
@@ -213,18 +235,22 @@ export class MockBridge {
     this.requestedPort = options.port ?? 0;
     this.pairedClientFingerprints = (options.pairedClientFingerprints ?? []).map((value) => value.trim());
     this.actionHandler = options.actionHandler;
+    this.autoCapture = options.autoCapture !== false;
+    this.forceV11Fields = options.forceV11Fields === true;
     this.helloTimeoutMs = options.helloTimeoutMs ?? 5000;
     this.capabilities = [...(options.capabilities ?? BRIDGE_DEFAULT_CAPABILITIES)];
 
     const initial = options.initialSnapshot ?? {};
-    const checked = validateBridgeMessage({
+    const template: Record<string, unknown> = {
       type: "snapshot",
       seq: 1,
       timestamp: 0,
       package: initial.package ?? "com.clopsie.mock",
       screen: initial.screen ?? { width: 1080, height: 2400 },
       nodes: initial.nodes ?? MOCK_SNAPSHOT_NODES,
-    });
+    };
+    if (initial.truncated !== undefined) template.truncated = initial.truncated;
+    const checked = validateBridgeMessage(template, { capabilities: this.validationCapabilities() });
     if (checked.type !== "snapshot") {
       throw new BridgeError("internal_error", "mock initial snapshot failed validation");
     }
@@ -232,6 +258,7 @@ export class MockBridge {
       package: checked.package,
       screen: { ...checked.screen },
       nodes: checked.nodes.map(cloneNode),
+      ...(checked.truncated !== undefined ? { truncated: checked.truncated } : {}),
     };
     this.screenshotData = Buffer.from(options.screenshot?.data ?? MOCK_JPEG_BYTES);
     this.screenshotWidth = options.screenshot?.width ?? 1080;
@@ -314,6 +341,7 @@ export class MockBridge {
       lastSnapshotSeq: 0,
       closed: false,
       fingerprint: peerFingerprint,
+      clientCapabilities: [],
     };
     this.nextConnectionId += 1;
     this.connections.add(connection);
@@ -347,6 +375,8 @@ export class MockBridge {
       await this.waitForPeerClose(connection);
       return;
     }
+    connection.clientCapabilities = [...first.capabilities];
+    this.clientHelloCapabilities.push([...first.capabilities]);
     const paired =
       this.pairedClientFingerprints.length === 0 ||
       this.pairedClientFingerprints.some((allowed) => fingerprintMatches(connection.fingerprint, allowed));
@@ -395,6 +425,17 @@ export class MockBridge {
         await this.sendFullSnapshot(connection);
         return;
       case "action": {
+        if (
+          (message.action === "scroll" || message.action === "focus") &&
+          !this.capabilities.includes(message.action)
+        ) {
+          await this.trySendError(
+            connection,
+            "protocol_error",
+            `action ${message.action} requires phone capability "${message.action}"`,
+          );
+          return;
+        }
         const copy = cloneAction(message);
         this.receivedActions.push(copy);
         void this.dispatchAction(connection, copy);
@@ -402,7 +443,15 @@ export class MockBridge {
       }
       case "capture":
         this.capturesReceived.push(message.id);
-        await this.sendScreenshot(connection, this.screenshotData, this.screenshotWidth, this.screenshotHeight);
+        if (this.autoCapture) {
+          await this.sendScreenshot(
+            connection,
+            this.screenshotData,
+            this.screenshotWidth,
+            this.screenshotHeight,
+            message.id,
+          );
+        }
         return;
       default:
         await this.trySendError(connection, "protocol_error", `unexpected ${message.type} message from PC`);
@@ -429,11 +478,33 @@ export class MockBridge {
     if (connection.closed) return;
     const response: BridgeActionResultMessage = { type: "action.result", id: action.id, ok: result.ok === true };
     if (result.error !== undefined) response.error = result.error.slice(0, 1024);
+    if (this.canSendV11(connection, "action-error-code")) {
+      if (result.code !== undefined) response.code = normalizeBridgeActionErrorCode(result.code);
+      if (result.elapsedMs !== undefined) response.elapsedMs = result.elapsedMs;
+    }
     try {
       await connection.stream.send(response);
     } catch {
       // Connection closed while action was in flight.
     }
+  }
+
+  private validationCapabilities(): readonly string[] {
+    return this.forceV11Fields ? BRIDGE_ALL_CAPABILITIES : this.capabilities;
+  }
+
+  private canSendV11(connection: MockConnection, capability: string): boolean {
+    if (this.forceV11Fields) return true;
+    return this.capabilities.includes(capability) && connection.clientCapabilities.includes(capability);
+  }
+
+  private wireNodes(connection: MockConnection, nodes: BridgeNode[]): BridgeNode[] {
+    const includePackage = this.canSendV11(connection, "node-package");
+    return nodes.map((node) => {
+      const copy = cloneNode(node);
+      if (!includePackage) delete copy.package;
+      return copy;
+    });
   }
 
   private nextSequence(connection: MockConnection): number {
@@ -449,8 +520,11 @@ export class MockBridge {
       timestamp: Date.now(),
       package: this.currentSnapshot.package,
       screen: { ...this.currentSnapshot.screen },
-      nodes: this.currentSnapshot.nodes.map(cloneNode),
+      nodes: this.wireNodes(connection, this.currentSnapshot.nodes),
     };
+    if (this.currentSnapshot.truncated === true && this.canSendV11(connection, "snapshot-truncated")) {
+      message.truncated = true;
+    }
     connection.lastSnapshotSeq = seq;
     await connection.stream.send(message);
   }
@@ -460,6 +534,7 @@ export class MockBridge {
     data: Buffer,
     width: number,
     height: number,
+    captureId?: string,
   ): Promise<void> {
     const seq = this.nextSequence(connection);
     const message: BridgeScreenshotMessage = {
@@ -471,6 +546,9 @@ export class MockBridge {
       height,
       data: data.toString("base64"),
     };
+    if (captureId !== undefined && this.canSendV11(connection, "capture-id")) {
+      message.captureId = captureId;
+    }
     await connection.stream.send(message);
   }
 
@@ -480,20 +558,25 @@ export class MockBridge {
 
   /** Replace the tree and broadcast a full snapshot to subscribed connections. */
   async updateSnapshot(input: MockBridgeInitialSnapshot = {}): Promise<void> {
-    const checked = validateBridgeMessage({
+    const template: Record<string, unknown> = {
       type: "snapshot",
       seq: 1,
       timestamp: 0,
       package: input.package ?? this.currentSnapshot.package,
       screen: input.screen ?? this.currentSnapshot.screen,
       nodes: input.nodes ?? this.currentSnapshot.nodes,
-    });
+    };
+    const truncated = input.truncated ?? this.currentSnapshot.truncated;
+    if (truncated !== undefined) template.truncated = truncated;
+    const checked = validateBridgeMessage(template, { capabilities: this.validationCapabilities() });
     if (checked.type !== "snapshot") {
       throw new BridgeError("internal_error", "mock snapshot update failed validation");
     }
     this.currentSnapshot.package = checked.package;
     this.currentSnapshot.screen = { ...checked.screen };
     this.currentSnapshot.nodes = checked.nodes.map(cloneNode);
+    if (checked.truncated !== undefined) this.currentSnapshot.truncated = checked.truncated;
+    else delete this.currentSnapshot.truncated;
     for (const connection of this.subscribedConnections()) {
       try {
         await this.sendFullSnapshot(connection);
@@ -505,15 +588,18 @@ export class MockBridge {
 
   /** Apply a tree diff to mock state and broadcast a diff snapshot. */
   async pushDiff(upserts: BridgeNode[], removed: string[]): Promise<void> {
-    const checked = validateBridgeMessage({
-      type: "snapshot",
-      seq: 1,
-      timestamp: 0,
-      package: this.currentSnapshot.package,
-      screen: this.currentSnapshot.screen,
-      nodes: upserts,
-      diff: { baseSeq: 0, removed },
-    });
+    const checked = validateBridgeMessage(
+      {
+        type: "snapshot",
+        seq: 1,
+        timestamp: 0,
+        package: this.currentSnapshot.package,
+        screen: this.currentSnapshot.screen,
+        nodes: upserts,
+        diff: { baseSeq: 0, removed },
+      },
+      { capabilities: this.validationCapabilities() },
+    );
     if (checked.type !== "snapshot" || checked.diff === undefined) {
       throw new BridgeError("internal_error", "mock diff failed validation");
     }
@@ -534,9 +620,12 @@ export class MockBridge {
         timestamp: Date.now(),
         package: this.currentSnapshot.package,
         screen: { ...this.currentSnapshot.screen },
-        nodes: checked.nodes.map(cloneNode),
+        nodes: this.wireNodes(connection, checked.nodes),
         diff: { baseSeq: connection.lastSnapshotSeq, removed: [...checked.diff.removed] },
       };
+      if (this.currentSnapshot.truncated === true && this.canSendV11(connection, "snapshot-truncated")) {
+        message.truncated = true;
+      }
       connection.lastSnapshotSeq = seq;
       try {
         await connection.stream.send(message);
@@ -578,11 +667,13 @@ export class MockBridge {
   }
 
   /** Broadcast a screenshot to subscribed connections. */
-  async pushScreenshot(input: { data?: Buffer; width?: number; height?: number } = {}): Promise<void> {
+  async pushScreenshot(
+    input: { data?: Buffer; width?: number; height?: number; captureId?: string } = {},
+  ): Promise<void> {
     const data = input.data !== undefined ? Buffer.from(input.data) : this.screenshotData;
     const width = input.width ?? this.screenshotWidth;
     const height = input.height ?? this.screenshotHeight;
-    const checked = validateBridgeMessage({
+    const template: Record<string, unknown> = {
       type: "screenshot",
       seq: 0,
       timestamp: 0,
@@ -590,13 +681,15 @@ export class MockBridge {
       width,
       height,
       data: data.toString("base64"),
-    });
+    };
+    if (input.captureId !== undefined) template.captureId = input.captureId;
+    const checked = validateBridgeMessage(template, { capabilities: this.validationCapabilities() });
     if (checked.type !== "screenshot") {
       throw new BridgeError("internal_error", "mock screenshot failed validation");
     }
     for (const connection of this.subscribedConnections()) {
       try {
-        await this.sendScreenshot(connection, data, width, height);
+        await this.sendScreenshot(connection, data, width, height, input.captureId);
       } catch {
         // Connection ended during broadcast.
       }

@@ -17,7 +17,7 @@ import type { BridgeEndpoint } from "./endpoint.js";
 import { BridgeError, toBridgeError, type BridgeErrorCode } from "./errors.js";
 import { BridgeFrameStream } from "./frame-stream.js";
 import {
-  BRIDGE_DEFAULT_CAPABILITIES,
+  BRIDGE_PC_DEFAULT_CAPABILITIES,
   BRIDGE_PROTOCOL_VERSION,
   type BridgeActionMessage,
   type BridgeActionName,
@@ -28,6 +28,7 @@ import {
   type BridgeHelloMessage,
   type BridgeMessage,
   type BridgeResolvedSnapshot,
+  type BridgeScrollDirection,
   type BridgeWaitResult,
 } from "./protocol.js";
 import type {
@@ -46,6 +47,7 @@ export interface BridgeActionInput {
   y?: number | [number, number];
   text?: string;
   durationMs?: number;
+  direction?: BridgeScrollDirection;
 }
 
 export interface PreparedBridgeConnection {
@@ -53,6 +55,8 @@ export interface PreparedBridgeConnection {
   endpoint: BridgeEndpoint;
   phoneHello: BridgeHelloMessage;
   latencyMs: number;
+  /** Capabilities this PC advertised in its hello. */
+  localCapabilities: string[];
 }
 
 export interface OpenBridgeConnectionOptions {
@@ -165,7 +169,7 @@ export function mapRemoteError(message: Pick<BridgeErrorMessage, "code" | "messa
 export async function exchangeBridgeHello(
   stream: BridgeFrameStream,
   device: LinkDevice,
-  capabilities: readonly string[] = BRIDGE_DEFAULT_CAPABILITIES,
+  capabilities: readonly string[] = BRIDGE_PC_DEFAULT_CAPABILITIES,
   timeoutMs = 8000,
 ): Promise<{ phoneHello: BridgeHelloMessage; latencyMs: number }> {
   const hello: BridgeHelloMessage = {
@@ -218,13 +222,14 @@ export async function openBridgeConnection(options: OpenBridgeConnectionOptions)
       timeoutMs: options.timeoutMs,
     });
     stream = new BridgeFrameStream(duplex);
+    const localCapabilities = [...(options.capabilities ?? BRIDGE_PC_DEFAULT_CAPABILITIES)];
     const { phoneHello, latencyMs } = await exchangeBridgeHello(
       stream,
       options.device,
-      options.capabilities ?? BRIDGE_DEFAULT_CAPABILITIES,
+      localCapabilities,
       options.timeoutMs,
     );
-    return { stream, endpoint: options.endpoint, phoneHello, latencyMs };
+    return { stream, endpoint: options.endpoint, phoneHello, latencyMs, localCapabilities };
   } catch (error) {
     if (stream !== null) {
       stream.close();
@@ -286,6 +291,9 @@ export class BridgeSession {
   readonly tunnel?: AdbTunnel;
   readonly phoneHello: BridgeHelloMessage;
   readonly latencyMs: number;
+  readonly localCapabilities: string[];
+  /** Capabilities both peers advertise for phone-to-PC v1.1 fields. */
+  readonly receiveCapabilities: string[];
 
   private readonly stream: BridgeFrameStream;
   private includeScreenshots: boolean;
@@ -314,6 +322,9 @@ export class BridgeSession {
     this.endpoint = options.prepared.endpoint;
     this.phoneHello = options.prepared.phoneHello;
     this.latencyMs = options.prepared.latencyMs;
+    this.localCapabilities = [...options.prepared.localCapabilities];
+    const localSet = new Set(this.localCapabilities);
+    this.receiveCapabilities = this.phoneHello.capabilities.filter((capability) => localSet.has(capability));
     if (options.tunnel !== undefined) this.tunnel = options.tunnel;
     this.stream = options.prepared.stream;
     this.includeScreenshots = options.includeScreenshots;
@@ -452,6 +463,8 @@ export class BridgeSession {
   }
 
   private async handleMessage(message: BridgeMessage, strictRemoteError: boolean): Promise<void> {
+    // Frames are decoded structurally; enforce negotiated capabilities here.
+    message = validateBridgeMessage(message, { capabilities: this.receiveCapabilities });
     switch (message.type) {
       case "snapshot": {
         const snapshot = this.cache.applySnapshot(message);
@@ -466,10 +479,21 @@ export class BridgeSession {
         return;
       }
       case "screenshot": {
+        let matchedIndex = -1;
+        if (message.captureId !== undefined) {
+          matchedIndex = this.pendingCaptures.findIndex((waiter) => waiter.id === message.captureId);
+          if (matchedIndex < 0) {
+            throw protocolError(
+              `screenshot captureId "${message.captureId}" does not match an in-flight capture request`,
+              "capture_id_mismatch",
+            );
+          }
+        }
         this.cache.addScreenshot(message, this.now());
         const entry = this.cache.getScreenshot();
         if (entry !== null) this.emitUpdate({ type: "screenshot", screenshot: entry });
-        const waiter = this.pendingCaptures.shift();
+        const waiter =
+          matchedIndex >= 0 ? this.pendingCaptures.splice(matchedIndex, 1)[0] : this.pendingCaptures.shift();
         if (waiter !== undefined) {
           clearTimeout(waiter.timer);
           if (entry !== null) waiter.resolve(entry);
@@ -591,9 +615,10 @@ export class BridgeSession {
     if (input.y !== undefined) candidate.y = input.y;
     if (input.text !== undefined) candidate.text = input.text;
     if (input.durationMs !== undefined) candidate.durationMs = input.durationMs;
+    if (input.direction !== undefined) candidate.direction = input.direction;
     let message: BridgeMessage;
     try {
-      message = validateBridgeMessage(candidate);
+      message = validateBridgeMessage(candidate, { capabilities: this.phoneHello.capabilities });
     } catch (error) {
       const mapped = toBridgeError(error, "invalid_argument");
       if (mapped.code === "protocol_error" && mapped.reason === "invalid_message") {
@@ -614,6 +639,23 @@ export class BridgeSession {
   }
 
   private validateActionGeometry(message: BridgeActionMessage): void {
+    if (message.action === "scroll") {
+      if (typeof message.x === "number" && typeof message.y === "number") {
+        const snapshot = this.cache.getSnapshot();
+        if (snapshot === null) {
+          throw new BridgeError("no_snapshot", "no snapshot is cached for this device yet");
+        }
+        const { width, height } = snapshot.screen;
+        if (message.x >= width || message.y >= height) {
+          throw new BridgeError(
+            "invalid_argument",
+            `scroll anchor (${message.x}, ${message.y}) is outside screen ${width}x${height}`,
+            { details: { width, height } },
+          );
+        }
+      }
+      return;
+    }
     if (message.action !== "tap" && message.action !== "longPress" && message.action !== "swipe") return;
     const snapshot = this.cache.getSnapshot();
     if (snapshot === null) {
@@ -692,17 +734,24 @@ export class BridgeSession {
     }
     this.pendingActions.delete(message.id);
     clearTimeout(pending.timer);
-    const elapsedMs = Math.max(0, this.now() - pending.sentAt);
+    const elapsedMs = message.elapsedMs ?? Math.max(0, this.now() - pending.sentAt);
     if (message.ok) {
       pending.resolve({ ok: true, id: message.id, action: pending.actionName, elapsedMs });
       return;
     }
     const remote = message.error?.trim();
+    const details: Record<string, unknown> = {
+      id: message.id,
+      action: pending.actionName,
+      remoteError: message.error ?? null,
+      elapsedMs,
+    };
+    if (message.code !== undefined) details.code = message.code;
     pending.reject(
       new BridgeError(
         "action_failed",
         remote ? `phone rejected ${pending.actionName}: ${remote}` : `phone rejected ${pending.actionName}`,
-        { details: { id: message.id, action: pending.actionName, remoteError: message.error ?? null } },
+        { details },
       ),
     );
   }

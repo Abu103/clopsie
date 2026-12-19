@@ -2,6 +2,7 @@
 
 import { BridgeError } from "./errors.js";
 import {
+  BRIDGE_DEFAULT_CAPABILITIES,
   BRIDGE_MAX_ACTION_COORDINATE,
   BRIDGE_MAX_ACTION_TEXT_BYTES,
   BRIDGE_MAX_BOUNDS_VALUE,
@@ -26,6 +27,7 @@ import {
   BRIDGE_MAX_TEXT_CHARS,
   BRIDGE_PROTOCOL_VERSION,
   BRIDGE_REF_PATTERN,
+  normalizeBridgeActionErrorCode,
   type BridgeActionMessage,
   type BridgeActionName,
   type BridgeDevice,
@@ -33,9 +35,18 @@ import {
   type BridgeMessage,
   type BridgeNode,
   type BridgeScreen,
+  type BridgeScrollDirection,
   type BridgeSnapshotDiff,
   type BridgeSnapshotMessage,
 } from "./protocol.js";
+
+export interface BridgeValidationOptions {
+  /**
+   * Negotiated capability strings the sender may use. Omitted means base v1
+   * only: v1.1 fields and scroll/focus actions are rejected as unknown.
+   */
+  capabilities?: readonly string[];
+}
 
 const PLATFORMS = new Set(["android", "windows", "linux", "macos", "unknown"]);
 const ACTION_NAMES = new Set<BridgeActionName>([
@@ -43,13 +54,20 @@ const ACTION_NAMES = new Set<BridgeActionName>([
   "longPress",
   "swipe",
   "type",
+  "scroll",
+  "focus",
   "back",
   "home",
   "recents",
 ]);
+const SCROLL_DIRECTIONS = new Set<BridgeScrollDirection>(["forward", "backward", "left", "right"]);
 const ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
 const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const MAX_SCREENSHOT_BASE64_CHARS = Math.ceil(BRIDGE_MAX_SCREENSHOT_BYTES / 3) * 4;
+
+function capabilitySet(options?: BridgeValidationOptions): ReadonlySet<string> {
+  return new Set(options?.capabilities ?? BRIDGE_DEFAULT_CAPABILITIES);
+}
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -131,9 +149,15 @@ export function validateBridgeDevice(value: unknown, field = "device"): BridgeDe
   return { id, name, platform: platform as BridgeDevice["platform"], version };
 }
 
-export function validateBridgeNode(value: unknown, context = "node"): BridgeNode {
+function validateNodeWithCapabilities(
+  value: unknown,
+  context: string,
+  capabilities: ReadonlySet<string>,
+): BridgeNode {
   if (!isRecord(value)) fail(`${context} must be an object`);
-  rejectUnknownKeys(value, ["ref", "role", "label", "flags", "bounds", "parent", "text"], context);
+  const allowed = ["ref", "role", "label", "flags", "bounds", "parent", "text"];
+  if (capabilities.has("node-package")) allowed.push("package");
+  rejectUnknownKeys(value, allowed, context);
   const ref = requireRefValue(value.ref, `${context}.ref`);
   const role = requireStringField(value, "role", { maxChars: BRIDGE_MAX_ROLE_CHARS });
   const node: BridgeNode = { ref, role, flags: [], bounds: [0, 0, 0, 0] };
@@ -187,7 +211,23 @@ export function validateBridgeNode(value: unknown, context = "node"): BridgeNode
     if (parent === ref) fail(`${context}.parent must not reference itself`);
     node.parent = parent;
   }
+
+  if (capabilities.has("node-package") && value.package !== undefined) {
+    if (typeof value.package !== "string") fail(`${context}.package must be a string`);
+    if (value.package.length === 0 || value.package.length > BRIDGE_MAX_PACKAGE_CHARS) {
+      fail(`${context}.package must be 1-${BRIDGE_MAX_PACKAGE_CHARS} chars`);
+    }
+    node.package = value.package;
+  }
   return node;
+}
+
+export function validateBridgeNode(
+  value: unknown,
+  context = "node",
+  options?: BridgeValidationOptions,
+): BridgeNode {
+  return validateNodeWithCapabilities(value, context, capabilitySet(options));
 }
 
 /** Validate that a set of nodes forms a single acyclic tree by parent refs. */
@@ -228,8 +268,13 @@ function validateScreen(value: unknown): BridgeScreen {
   };
 }
 
-export function validateBridgeSnapshotMessage(obj: Record<string, unknown>): BridgeSnapshotMessage {
-  rejectUnknownKeys(obj, ["type", "seq", "timestamp", "package", "screen", "nodes", "diff"], "snapshot");
+function validateSnapshotWithCapabilities(
+  obj: Record<string, unknown>,
+  capabilities: ReadonlySet<string>,
+): BridgeSnapshotMessage {
+  const allowed = ["type", "seq", "timestamp", "package", "screen", "nodes", "diff"];
+  if (capabilities.has("snapshot-truncated")) allowed.push("truncated");
+  rejectUnknownKeys(obj, allowed, "snapshot");
   const seq = requireNonNegativeSafeInteger(obj, "seq");
   const timestamp = requireTimestamp(obj);
   const packageName = requireStringField(obj, "package", { maxChars: BRIDGE_MAX_PACKAGE_CHARS });
@@ -239,7 +284,7 @@ export function validateBridgeSnapshotMessage(obj: Record<string, unknown>): Bri
   const nodes: BridgeNode[] = [];
   const seenRefs = new Set<string>();
   for (let index = 0; index < obj.nodes.length; index += 1) {
-    const node = validateBridgeNode(obj.nodes[index], `nodes[${index}]`);
+    const node = validateNodeWithCapabilities(obj.nodes[index], `nodes[${index}]`, capabilities);
     if (seenRefs.has(node.ref)) fail(`duplicate node ref "${node.ref}"`);
     seenRefs.add(node.ref);
     nodes.push(node);
@@ -275,7 +320,18 @@ export function validateBridgeSnapshotMessage(obj: Record<string, unknown>): Bri
     nodes,
   };
   if (diff !== undefined) message.diff = diff;
+  if (capabilities.has("snapshot-truncated") && obj.truncated !== undefined) {
+    if (typeof obj.truncated !== "boolean") fail("truncated must be a boolean");
+    message.truncated = obj.truncated;
+  }
   return message;
+}
+
+export function validateBridgeSnapshotMessage(
+  obj: Record<string, unknown>,
+  options?: BridgeValidationOptions,
+): BridgeSnapshotMessage {
+  return validateSnapshotWithCapabilities(obj, capabilitySet(options));
 }
 
 function validateJsonValue(value: unknown, depth: number, field: string): BridgeJsonValue {
@@ -351,12 +407,19 @@ function validateDuration(value: unknown, field = "durationMs"): number {
   return value;
 }
 
-export function validateBridgeActionMessage(value: unknown): BridgeActionMessage {
+function validateActionWithCapabilities(
+  value: unknown,
+  capabilities: ReadonlySet<string>,
+): BridgeActionMessage {
   if (!isRecord(value)) fail("action must be an object");
   if (value.type !== "action") fail("type must be action");
   const actionValue = value.action;
-  if (typeof actionValue !== "string" || !ACTION_NAMES.has(actionValue as BridgeActionName)) {
-    fail("action must be tap, longPress, swipe, type, back, home, or recents");
+  if (typeof actionValue !== "string") fail("action must be a string");
+  if ((actionValue === "scroll" || actionValue === "focus") && !capabilities.has(actionValue)) {
+    fail(`action ${actionValue} requires peer capability "${actionValue}"`);
+  }
+  if (!ACTION_NAMES.has(actionValue as BridgeActionName)) {
+    fail("action must be tap, longPress, swipe, type, scroll, focus, back, home, or recents");
   }
   const action = actionValue as BridgeActionName;
   const id = requireId(value.id);
@@ -410,18 +473,57 @@ export function validateBridgeActionMessage(value: unknown): BridgeActionMessage
     return message;
   }
 
+  if (action === "scroll") {
+    rejectUnknownKeys(value, ["type", "id", "action", "direction", "ref", "x", "y"], "scroll");
+    if (typeof value.direction !== "string" || !SCROLL_DIRECTIONS.has(value.direction as BridgeScrollDirection)) {
+      fail("scroll direction must be forward, backward, left, or right");
+    }
+    const hasRef = value.ref !== undefined;
+    const hasX = value.x !== undefined;
+    const hasY = value.y !== undefined;
+    if (hasRef && (hasX || hasY)) fail("scroll must use ref or x/y anchor, not both");
+    if (hasX !== hasY) fail("scroll requires both x and y for an anchor");
+    const message: BridgeActionMessage = {
+      type: "action",
+      id,
+      action,
+      direction: value.direction as BridgeScrollDirection,
+    };
+    if (hasRef) {
+      message.ref = requireRefValue(value.ref);
+    } else if (hasX && hasY) {
+      message.x = validateCoordinate(value.x, "x");
+      message.y = validateCoordinate(value.y, "y");
+    }
+    return message;
+  }
+
+  if (action === "focus") {
+    rejectUnknownKeys(value, ["type", "id", "action", "ref"], "focus");
+    if (value.ref === undefined) fail("focus action requires ref");
+    return { type: "action", id, action, ref: requireRefValue(value.ref) };
+  }
+
   rejectUnknownKeys(value, ["type", "id", "action"], action);
   return { type: "action", id, action };
+}
+
+export function validateBridgeActionMessage(
+  value: unknown,
+  options?: BridgeValidationOptions,
+): BridgeActionMessage {
+  return validateActionWithCapabilities(value, capabilitySet(options));
 }
 
 /**
  * Validate and narrow an unknown value to an Agent Bridge v1 message.
  * Throws BridgeError with code "protocol_error" on any mismatch.
  */
-export function validateBridgeMessage(value: unknown): BridgeMessage {
+export function validateBridgeMessage(value: unknown, options?: BridgeValidationOptions): BridgeMessage {
   if (!isRecord(value)) fail("message must be an object");
   const type = value.type;
   if (typeof type !== "string") fail("type must be a string");
+  const capabilities = capabilitySet(options);
 
   switch (type) {
     case "hello": {
@@ -433,14 +535,19 @@ export function validateBridgeMessage(value: unknown): BridgeMessage {
       if (!Array.isArray(value.capabilities) || value.capabilities.length > 64) {
         fail("capabilities must be an array of up to 64 strings");
       }
-      const capabilities: string[] = [];
+      const advertisedCapabilities: string[] = [];
       for (const capability of value.capabilities) {
         if (typeof capability !== "string" || capability.length === 0 || capability.length > 128) {
           fail("capabilities must contain non-empty strings up to 128 chars");
         }
-        capabilities.push(capability);
+        advertisedCapabilities.push(capability);
       }
-      return { type: "hello", protocol: BRIDGE_PROTOCOL_VERSION, device, capabilities };
+      return {
+        type: "hello",
+        protocol: BRIDGE_PROTOCOL_VERSION,
+        device,
+        capabilities: advertisedCapabilities,
+      };
     }
     case "subscribe": {
       rejectUnknownKeys(value, ["type", "includeScreenshots", "maxFps", "maxEvents"], "subscribe");
@@ -471,7 +578,7 @@ export function validateBridgeMessage(value: unknown): BridgeMessage {
       };
     }
     case "snapshot":
-      return validateBridgeSnapshotMessage(value);
+      return validateSnapshotWithCapabilities(value, capabilities);
     case "event": {
       rejectUnknownKeys(value, ["type", "seq", "timestamp", "event", "package", "detail"], "event");
       const seq = requireNonNegativeSafeInteger(value, "seq");
@@ -496,23 +603,39 @@ export function validateBridgeMessage(value: unknown): BridgeMessage {
       return message;
     }
     case "screenshot": {
-      rejectUnknownKeys(value, ["type", "seq", "timestamp", "format", "width", "height", "data"], "screenshot");
+      const allowed = ["type", "seq", "timestamp", "format", "width", "height", "data"];
+      if (capabilities.has("capture-id")) allowed.push("captureId");
+      rejectUnknownKeys(value, allowed, "screenshot");
       const seq = requireNonNegativeSafeInteger(value, "seq");
       const timestamp = requireTimestamp(value);
       if (value.format !== "jpeg") fail('format must be "jpeg"');
       const width = requireDimension(value.width, "width");
       const height = requireDimension(value.height, "height");
       const data = validateScreenshotData(value.data);
-      return { type: "screenshot", seq, timestamp, format: "jpeg", width, height, data };
+      const message: Extract<BridgeMessage, { type: "screenshot" }> = {
+        type: "screenshot",
+        seq,
+        timestamp,
+        format: "jpeg",
+        width,
+        height,
+        data,
+      };
+      if (capabilities.has("capture-id") && value.captureId !== undefined) {
+        message.captureId = requireId(value.captureId, "captureId");
+      }
+      return message;
     }
     case "capture": {
       rejectUnknownKeys(value, ["type", "id"], "capture");
       return { type: "capture", id: requireId(value.id) };
     }
     case "action":
-      return validateBridgeActionMessage(value);
+      return validateActionWithCapabilities(value, capabilities);
     case "action.result": {
-      rejectUnknownKeys(value, ["type", "id", "ok", "error"], "action.result");
+      const allowed = ["type", "id", "ok", "error"];
+      if (capabilities.has("action-error-code")) allowed.push("code", "elapsedMs");
+      rejectUnknownKeys(value, allowed, "action.result");
       const id = requireId(value.id);
       if (typeof value.ok !== "boolean") fail("ok must be a boolean");
       let error: string | undefined;
@@ -524,6 +647,21 @@ export function validateBridgeMessage(value: unknown): BridgeMessage {
       }
       const message: Extract<BridgeMessage, { type: "action.result" }> = { type: "action.result", id, ok: value.ok };
       if (error !== undefined) message.error = error;
+      if (capabilities.has("action-error-code")) {
+        if (value.code !== undefined) {
+          if (
+            typeof value.code !== "string" ||
+            value.code.length === 0 ||
+            value.code.length > BRIDGE_MAX_ERROR_CODE_CHARS
+          ) {
+            fail(`code must be a non-empty string up to ${BRIDGE_MAX_ERROR_CODE_CHARS} chars`);
+          }
+          message.code = normalizeBridgeActionErrorCode(value.code);
+        }
+        if (value.elapsedMs !== undefined) {
+          message.elapsedMs = requireNonNegativeSafeInteger(value, "elapsedMs");
+        }
+      }
       return message;
     }
     case "ping":

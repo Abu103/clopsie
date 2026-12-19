@@ -57,6 +57,8 @@ export interface EyeMaterializedTree {
   nodes: Map<string, EyeInternalNode>;
   wireToStable: Map<string, string>;
   order: string[];
+  /** Phone-reported snapshot truncation (v1.1 snapshot-truncated). */
+  truncated: boolean;
 }
 
 export interface EyeTreeDescription {
@@ -456,6 +458,7 @@ export class EyeMaterializer {
       nodes,
       wireToStable,
       order,
+      truncated: snapshot.truncated === true,
     };
     return this.describe();
   }
@@ -509,7 +512,7 @@ export class EyeMaterializer {
     if (tree === null) {
       throw new BridgeError("no_snapshot", "no snapshot has been materialized yet");
     }
-    let truncated = false;
+    let truncated = tree.truncated;
     let title: string | null =
       this.titleEvent !== null && this.titleEvent.package === tree.package ? this.titleEvent.title : null;
     if (title === null) {
