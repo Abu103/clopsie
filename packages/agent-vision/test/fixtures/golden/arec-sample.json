@@ -1,0 +1,46 @@
+{
+  "specVersion": "1.4",
+  "profile": "recording",
+  "status": "Complete",
+  "durationMs": 30000,
+  "recordingId": "2026-11-29-145827",
+  "title": "Screen recording",
+  "captureWidth": 1920,
+  "captureHeight": 1080,
+  "captureGapCount": 3,
+  "frameCount": 2,
+  "frameTimesMs": [12961, 20460],
+  "frameDimensions": [
+    { "width": 1280, "height": 720 },
+    { "width": 1280, "height": 720 }
+  ],
+  "clickCount": 5,
+  "clickTimesMs": [3123, 12961, 17306, 20460, 27869],
+  "keyframeTimesMs": [12961, 20460],
+  "keyframeCaptions": [
+    "Clicks here (no narration at this moment)",
+    "Clicks here (no narration at this moment)"
+  ],
+  "eventCount": 5,
+  "eventKinds": ["action", "visual", "action", "visual", "action"],
+  "eventCaptions": [
+    "Click at (1737, 449)",
+    "Clicks here (no narration at this moment)",
+    "Click at (29, 82)",
+    "Clicks here (no narration at this moment)",
+    "Click at (27, 71)"
+  ],
+  "sameTextEdges": [["ev_002", "ev_004"]],
+  "selection": "mmr",
+  "thumbnailTimesMs": [12961, 20460],
+  "thumbnailDimensions": [
+    { "width": 768, "height": 432 },
+    { "width": 768, "height": 432 }
+  ],
+  "detailBudget": {
+    "totalUnits": 8000,
+    "reservedUnits": 2000,
+    "spendableUnits": 6000,
+    "thumbnailUnits": 500
+  }
+}

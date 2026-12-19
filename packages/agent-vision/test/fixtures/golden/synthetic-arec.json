@@ -1,0 +1,47 @@
+{
+  "keyframeTimesMs": [0, 4600, 5600, 8000, 12000],
+  "droppedFrameTimesMs": [800],
+  "eventIds": ["ev_001", "ev_002", "ev_003", "ev_004", "ev_005", "ev_006", "ev_007", "ev_008", "ev_009"],
+  "eventKinds": ["visual", "action", "speech", "action", "visual", "visual", "speech", "visual", "visual"],
+  "eventCaptions": [
+    "Home",
+    "Click at (100, 100)",
+    "this button is broken",
+    "Click at (200, 200)",
+    "Settings",
+    "Wi-Fi",
+    "this button is broken",
+    "Wi-Fi list",
+    "Notifications"
+  ],
+  "edges": [
+    { "kind": "next", "from": "ev_001", "to": "ev_002" },
+    { "kind": "next", "from": "ev_002", "to": "ev_003" },
+    { "kind": "next", "from": "ev_003", "to": "ev_004" },
+    { "kind": "next", "from": "ev_004", "to": "ev_005" },
+    { "kind": "next", "from": "ev_005", "to": "ev_006" },
+    { "kind": "next", "from": "ev_006", "to": "ev_007" },
+    { "kind": "next", "from": "ev_007", "to": "ev_008" },
+    { "kind": "next", "from": "ev_008", "to": "ev_009" },
+    { "kind": "sameText", "from": "ev_003", "to": "ev_007" },
+    { "kind": "refersTo", "from": "ev_003", "to": "ev_005" },
+    { "kind": "refersTo", "from": "ev_007", "to": "ev_008" },
+    { "kind": "causedBy", "from": "ev_005", "to": "ev_004" }
+  ],
+  "selection": "mmr",
+  "thumbnailKeyframes": ["kf_0001", "kf_0002", "kf_0003", "kf_0004", "kf_0005"],
+  "thumbnailTimesMs": [0, 4600, 5600, 8000, 12000],
+  "thumbnailDimensions": [
+    { "width": 320, "height": 180 },
+    { "width": 320, "height": 180 },
+    { "width": 320, "height": 180 },
+    { "width": 320, "height": 180 },
+    { "width": 320, "height": 180 }
+  ],
+  "detailBudget": {
+    "totalUnits": 8000,
+    "reservedUnits": 2000,
+    "spendableUnits": 6000,
+    "thumbnailUnits": 1250
+  }
+}

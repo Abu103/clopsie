@@ -28,6 +28,22 @@ importers:
         specifier: ^4.1.4
         version: 4.1.12(@types/node@22.20.5)(vite@8.3.8(@types/node@22.20.5))
 
+  packages/agent-vision:
+    dependencies:
+      jpeg-js:
+        specifier: ^0.4.4
+        version: 0.4.4
+    devDependencies:
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.20.5
+      typescript:
+        specifier: ^5.6.0
+        version: 5.9.3
+      vitest:
+        specifier: ^4.1.4
+        version: 4.1.12(@types/node@22.20.5)(vite@8.3.8(@types/node@22.20.5))
+
   packages/ai-catalog:
     devDependencies:
       '@types/node':
@@ -366,6 +382,9 @@ packages:
     resolution: {integrity: sha512-5xoDfX+fL7faATnagmWPpbFtwh/R77WmMMqqHGS65C3vvB0YHrgF+B1YmZ3441tMj5n63k0212XNoJwzlhffQw==}
     engines: {node: ^8.16.0 || ^10.6.0 || >=11.0.0}
     os: [darwin]
+
+  jpeg-js@0.4.4:
+    resolution: {integrity: sha512-WZzeDOEtTOBK4Mdsar0IqEU5sMr3vSV2RqkAIzUEV2BHnUfKGyswWFPFwK5EeDo93K3FohSHbLAjj0s1Wzd+dg==}
 
   lightningcss-android-arm64@1.33.0:
     resolution: {integrity: sha512-gEpRTalKdosp4Bb8qWtc2iOgE5SeIHlpS1up9bFq2wAyYhl1UdTObYiHe98zEM9SQvSoqQZ1IQD0JNpg3Ml5pg==}
@@ -815,6 +834,8 @@ snapshots:
 
   fsevents@2.3.3:
     optional: true
+
+  jpeg-js@0.4.4: {}
 
   lightningcss-android-arm64@1.33.0:
     optional: true
