@@ -332,6 +332,9 @@ class FakeWindowSource(
     /** Runs before a press is recorded; a test can hold the action worker at a known point. */
     var beforePress: (() -> Unit)? = null
 
+    /** Runs before each window read; a test can hold the snapshot worker at a known point. */
+    var beforeRead: (() -> Unit)? = null
+
     /** Non-null overrides every performByPath outcome. */
     var performOverride: BridgeNodeOpResult? = null
     val performCalls = mutableListOf<Triple<String, BridgeNodeOp, String?>>()
@@ -358,6 +361,7 @@ class FakeWindowSource(
 
     override fun readWindows(budgetMs: Long): BridgeWindowRead {
         readCount++
+        beforeRead?.invoke()
         val failAfter = readFailAfter
         if (failAfter != null && readCount > failAfter) return BridgeWindowRead.TimedOut
         return readOverride ?: BridgeWindowRead.Ok(windows)

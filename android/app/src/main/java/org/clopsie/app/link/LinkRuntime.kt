@@ -184,6 +184,7 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
             }
             return false
         }
+        var newServer: LinkServer? = null
         return try {
             updateState { it.copy(serviceLimitReached = false, serviceLimitMessage = null) }
             val incomingRoot = File(appContext.filesDir, "link/inbox")
@@ -193,9 +194,10 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
             } catch (_: Exception) {
                 // Maintenance is best effort.
             }
-            val newServer = LinkServer(identity, peerStore, incomingRoot, this)
-            newServer.start(LinkProtocol.DEFAULT_PORT)
-            server = newServer
+            val created = LinkServer(identity, peerStore, incomingRoot, this)
+            newServer = created
+            created.start(LinkProtocol.DEFAULT_PORT)
+            server = created
             serverActive = true
             val addresses = localIpv4Addresses()
             discovered.clear()
@@ -222,8 +224,11 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
             )
             true
         } catch (error: Exception) {
+            // The partially started server is the one to stop: `server` is still
+            // the previous value (null when the listener was not running), so
+            // stopping it leaked the new socket and threads (issue #53, finding 4).
             try {
-                server?.stop()
+                newServer?.stop()
             } catch (_: Exception) {
                 // ignore
             }

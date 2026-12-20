@@ -3,8 +3,11 @@ package org.clopsie.app.agentbridge
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -64,6 +67,13 @@ class BridgeRuntime(
     private val jpegEncoder: BridgeJpegEncoder? = null,
     private val clock: () -> Long = System::currentTimeMillis,
     private val onLog: (String) -> Unit = {},
+    /**
+     * Runs teardown that joins session threads (session close, listener stop).
+     * Never on the caller's thread: the Settings toggle, Stop, and the
+     * accessibility service callbacks are all main-thread callers. Tests pass
+     * an inline executor to keep a synchronous path.
+     */
+    private val teardownExecutor: Executor = TEARDOWN_EXECUTOR,
 ) : BridgeSessionHost {
     private val stateLock = Any()
     private val _state = MutableStateFlow(BridgeUiState())
@@ -77,6 +87,13 @@ class BridgeRuntime(
 
     @Volatile
     private var workersRunning = false
+
+    /**
+     * Invalidates workers across stop/start: a worker blocked in a slow
+     * accessibility read or gesture resumes with the old generation and must
+     * exit instead of pumping beside the new one (duplicate threads).
+     */
+    private val workerGeneration = AtomicInteger(0)
 
     @Volatile
     private var sensor: BridgeSensor? = null
@@ -197,10 +214,11 @@ class BridgeRuntime(
     // ------------------------------------------------------------------
 
     /**
-     * The Settings toggle. Turning it off revokes immediately: live sessions
-     * receive `error permission_denied` and are closed, and nothing keeps
-     * listening. Turning it on only arms the gate; the foreground service owns
-     * starting the listener (design section 3.1).
+     * The Settings toggle. Turning it off revokes immediately: the gate closes
+     * and the UI state flips on the caller thread, while the session close and
+     * listener stop (which join threads) run on the teardown worker so the main
+     * thread never blocks. Turning it on only arms the gate; the foreground
+     * service owns starting the listener (design section 3.1).
      */
     fun setSettingEnabled(value: Boolean) {
         if (value) {
@@ -211,9 +229,14 @@ class BridgeRuntime(
         }
         enabled = false
         refreshGateFlag()
-        closeAllSessions(BridgeErrorCodes.PERMISSION_DENIED, "the Agent Bridge setting was turned off")
-        stopListening()
         updateState { it.copy(enabled = false, listening = false, connectedPeerName = null) }
+        // Closing sessions joins each sender (up to 3 s per session) and stopping
+        // the listener closes sockets and joins workers: hand both to the
+        // teardown worker so the main thread never blocks (issue #53, finding 1).
+        teardownExecutor.execute {
+            closeAllSessions(BridgeErrorCodes.PERMISSION_DENIED, "the Agent Bridge setting was turned off")
+            stopListeningIfDisabled()
+        }
     }
 
     @Synchronized
@@ -263,6 +286,21 @@ class BridgeRuntime(
 
     @Synchronized
     fun stopListening() {
+        stopListeningLocked()
+    }
+
+    /**
+     * The queued revocation's listener stop: a quick re-enable supersedes it,
+     * so a toggle off/on never kills the listener the user just turned back on.
+     * The check and the stop share the runtime monitor with [startListening].
+     */
+    @Synchronized
+    private fun stopListeningIfDisabled() {
+        if (enabled) return
+        stopListeningLocked()
+    }
+
+    private fun stopListeningLocked() {
         running = false
         try {
             server?.stop()
@@ -377,8 +415,12 @@ class BridgeRuntime(
             updateState { it.copy(sensorConnected = false, sensorDegraded = false) }
         }
         // Losing the accessibility service stops streaming and actions immediately;
-        // an active session receives error permission_denied and is closed.
-        closeAllSessions(BridgeErrorCodes.PERMISSION_DENIED, "the Clopsie accessibility service is no longer enabled")
+        // an active session receives error permission_denied and is closed. This
+        // runs on the accessibility service's main thread, so the close that joins
+        // senders goes to the teardown worker (issue #53, finding 1).
+        teardownExecutor.execute {
+            closeAllSessions(BridgeErrorCodes.PERMISSION_DENIED, "the Clopsie accessibility service is no longer enabled")
+        }
     }
 
     /** onInterrupt: mark degraded (no builds, actions fail) until onServiceConnected runs again. */
@@ -487,21 +529,26 @@ class BridgeRuntime(
     private fun startWorkers() {
         if (workersRunning) return
         workersRunning = true
+        val generation = workerGeneration.incrementAndGet()
         // kotlin.concurrent.thread returns an already-started thread.
         snapshotThread = thread(name = "clopsie-bridge-snapshot", isDaemon = true) {
-            runWorkerLoop { pumpSnapshot() }
+            runWorkerLoop(generation) { pumpSnapshot() }
         }
         actionThread = thread(name = "clopsie-bridge-action", isDaemon = true) {
-            runActionWorker()
+            runActionWorker(generation)
         }
         screenshotThread = thread(name = "clopsie-bridge-shot", isDaemon = true) {
-            runWorkerLoop { pumpScreenshots() }
+            runWorkerLoop(generation) { pumpScreenshots() }
         }
     }
 
     private fun stopWorkers() {
         if (!workersRunning) return
         workersRunning = false
+        // Invalidate the running workers before the next start can set
+        // workersRunning true again: a worker that resumes from a blocked read
+        // sees the stale generation and exits instead of pumping twice.
+        workerGeneration.incrementAndGet()
         for (worker in listOf(snapshotThread, actionThread, screenshotThread)) {
             try {
                 worker?.interrupt()
@@ -515,8 +562,8 @@ class BridgeRuntime(
         actionQueue.clear()
     }
 
-    private fun runWorkerLoop(body: () -> Unit) {
-        while (workersRunning) {
+    private fun runWorkerLoop(generation: Int, body: () -> Unit) {
+        while (isCurrentWorker(generation)) {
             try {
                 Thread.sleep(WORKER_TICK_MS)
                 body()
@@ -528,8 +575,8 @@ class BridgeRuntime(
         }
     }
 
-    private fun runActionWorker() {
-        while (workersRunning) {
+    private fun runActionWorker(generation: Int) {
+        while (isCurrentWorker(generation)) {
             try {
                 val pending = actionQueue.poll(1L, TimeUnit.SECONDS) ?: continue
                 executeAction(pending)
@@ -540,6 +587,9 @@ class BridgeRuntime(
             }
         }
     }
+
+    private fun isCurrentWorker(generation: Int): Boolean =
+        workersRunning && workerGeneration.get() == generation
 
     /**
      * One snapshot pass: coalesced dirtiness, build-time backpressure, the
@@ -810,5 +860,10 @@ class BridgeRuntime(
         private const val MIN_REBUILD_NODE_CAP = 64
         private const val MAX_WINDOW_TITLE_CHARS = 256
         private const val MAX_PENDING_ACTIONS = 8
+
+        /** One daemon worker serializes teardown so revocations never overlap. */
+        private val TEARDOWN_EXECUTOR: Executor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "clopsie-bridge-teardown").apply { isDaemon = true }
+        }
     }
 }

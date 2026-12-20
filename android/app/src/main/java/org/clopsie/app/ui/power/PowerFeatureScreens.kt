@@ -1716,7 +1716,9 @@ fun AuditLogScreen(graph: AppGraph, onBack: () -> Unit) {
     var clearConfirm by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var verification by remember { mutableStateOf<String>("") }
-    LaunchedEffect(entries.size) {
+    // Verify once per composition: re-hashing the whole chain on every new entry
+    // made each audit write re-verify the log (issue #53, finding 5).
+    LaunchedEffect(Unit) {
         val result = withContext(Dispatchers.IO) { graph.bridge.auditStore.verify() }
         verification = if (result.ok) {
             "Hash chain verified (${result.entries} entries). Root can still alter on-device files."
