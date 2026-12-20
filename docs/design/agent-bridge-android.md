@@ -360,8 +360,10 @@ read timeout are dropped.
 - Action thread (one, app-wide): the serial executor of section 2.4, gesture callbacks
   awaited here with timeouts.
 - Screenshot worker (one): sequential `takeScreenshot` (API 30+) + JPEG encode.
-  Requests arriving while one is in flight are coalesced to the latest; streamed
-  frames that miss their fps slot are dropped, never queued.
+  Capture requests queue in arrival order (bounded 8) and are answered before stream
+  frames; streamed frames that miss their fps slot are dropped, never queued. A capture
+  whose platform grab stays throttled (error 3) past a 2 s deadline is answered `busy`
+  with its capture id and the queue advances.
 
 All workers are daemon threads with `clopsie-bridge-*` names, matching repo style.
 `takeScreenshot` and `dispatchGesture` thread requirements are a device-proof item
@@ -386,11 +388,14 @@ the connection PC-side), so backpressure is applied at **build** time, not queue
   PC materializer prefers. Control messages (`action.result`, `pong`, `error`) are
   never dropped at the producer; the read thread blocks briefly instead, bounded by
   the write-stall close below.
-- Screenshots: latest-wins single slot outside the FIFO; the sender takes a slotted
-  frame only when the FIFO is empty (its `seq` is allocated at that moment, keeping
-  wire order monotonic). A slow PC drops frames (counted). One screenshot frame is at
-  most ~900 KiB of JSON, so one blocked write is bounded. Write stall over 10 s closes
-  the connection.
+- Screenshots: correlated capture answers use a bounded ordered queue (max 8) and are
+  taken before stream frames; uncorrelated stream frames use a latest-wins single slot
+  outside the FIFO. The sender takes either only when the FIFO is empty (its `seq` is
+  allocated at that moment, keeping wire order monotonic). Captures and the stream share
+  one 400 ms monotonic-clock grab spacing (platform floor 333 ms, stamped after the
+  platform call); a capture arriving during a stream grab wins the next allowed grab.
+  A slow PC drops stream frames (counted). One screenshot frame is at most ~900 KiB of
+  JSON, so one blocked write is bounded. Write stall over 10 s closes the connection.
 - Actions: bounded queue 8 pending. Beyond that, fail fast with `code busy` instead of
   queueing unboundedly. `ping`/`pong` and `action.result` share the FIFO; the 64-deep
   queue is ample because action results are produced at most at the action rate limit
@@ -412,13 +417,13 @@ Reference device: Samsung Galaxy A03 class (Unisoc T606-class octa-core, 3 to 4 
 | Snapshot emission rate | coalesce 100 ms, sustained max 5 builds/s after bursts of 10/s | Identical-tree skip (section 2.2) makes idle screens free. |
 | `action.result` for tap via `ACTION_CLICK` | 20 ms / 150 ms incl. LAN RTT | Gesture taps add the stroke duration (~100 ms) before the result. |
 | `eye_act` total (dispatch + phone snapshot + PC 100 ms quiet) | 250 ms / 600 ms | **Miss vs the 100 to 300 ms loopback target on real hardware is expected and must be reported, not hidden.** ADB loopback transport removes Wi-Fi RTT but not traversal/gesture time. |
-| Screenshot (capture or stream) | 150 ms / 400 ms | `takeScreenshot` hardware bitmap + JPEG encode on A03. Stream clamped to `min(subscribe.maxFps, 5)` fps phone-side regardless of the wire max 60; PC Eye ring/clips/video work at 5 fps. On-demand `capture` rate-limited to 2/s. |
+| Screenshot (capture or stream) | 150 ms / 400 ms | `takeScreenshot` hardware bitmap + JPEG encode on A03. Stream is capped at `min(subscribe.maxFps, 5)` fps, but the platform `takeScreenshot` interval floor (333 ms) and the shared 400 ms grab spacing cap sustained phone output near 2.5 fps (measured ~1.5 fps on A03); 5 fps is a PC-side pipeline ceiling, not an achievable phone output rate. On-demand `capture` takes priority over stream frames and is rate-limited to 2/s. |
 | JPEG size | JSON frame at most 900 KiB | Encode ladder: quality 80, 65, 50, 35, then downscale width (native, 540, 360) until the base64 JSON fits. `width`/`height` report encoded dims; node bounds stay native-screen coords. |
 | Memory retained | under 4 MiB | Two tree copies (last emitted + ref index) at the 2000 cap, one screenshot slot, bounded queues. No frame ring on the phone; the 60 s ring is PC-side. |
 
 Battery/heat guardrails are part of the budget, not afterthoughts: no snapshot builds
 while no session is subscribed, no screenshot streaming below `maxFps` agreement, and
-the 5 fps stream clamp above. The device proof (section 7) measures against this table
+the stream fps cap above (which the platform throttle keeps below 5 fps in practice). The device proof (section 7) measures against this table
 and reports misses verbatim.
 
 ## 5. Security pass
