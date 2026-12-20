@@ -112,9 +112,11 @@ Strict validation is preserved: when a capability was not advertised by the send
 
 ## MCP tools (PC server)
 
-`bridge_devices`, `bridge_connect`, `screen_snapshot`, `wait_for_change`, `tap`, `long_press`, `swipe`, `type_text`, `press_key`, `screenshot`, `events_since`, `bridge_status`, `bridge_disconnect`.
+`bridge_devices`, `bridge_connect`, `screen_snapshot`, `wait_for_change`, `tap`, `long_press`, `swipe`, `type_text`, `press_key`, `screenshot`, `events_since`, `bridge_status`, `bridge_disconnect`, `bridge_kill_switch`.
 
 Each tool returns compact text plus structured content. Errors are actionable: not paired, unreachable, permission denied, stale ref, timeout.
+
+PC-local safety controls add no wire messages or fields. `bridge_kill_switch` (`action`: `engage` by default or `release`, optional `reason`) engages an in-memory kill switch that blocks actions and new control connections and disconnects active sessions until released. Every PC-sent action (`tap`, `long_press`, `swipe`, `type_text`, `press_key`, and `eye_act`) passes one choke point before queuing: kill switch, sensitive-package guard (default package manager, permission controller, and Settings; `back`, `home`, and `recents` stay allowed), per-device token-bucket rate limit (default 10/s, burst 20), then a local append-only JSONL audit log with `sent` and `result` entries. The audit never records typed text, passwords, or screenshot bytes; `type` actions record only `textBytes`. PC-local error codes are `kill_switch`, `rate_limited`, and `package_denied`; `bridge_status` reports `killSwitch`, `rateLimit`, `sensitivePackages`, and `audit`.
 
 ## Testing
 
@@ -124,7 +126,7 @@ The PC server must be testable without a phone: a mock bridge over loopback spea
 
 Eye v1 adds an "Eye for an LLM" layer on the PC bridge so an agent can observe and act on a phone in one or two model turns. Eye is built entirely on the existing v1 frames (`snapshot`, `event`, `screenshot`, `capture`, `action`, `action.result`): there are no new wire message types, and the existing framing, TLS 1.3 mutual-certificate pinning, validation, and mock bridge are unchanged. `eye_start` sends a fresh `subscribe { includeScreenshots: true, maxFps, maxEvents }` on the live connection; the phone must accept repeat `subscribe` and answer it with a full snapshot using the next sequence number.
 
-### MCP tools (9 new; 22 total)
+### MCP tools (9 new; 23 total)
 
 All Eye tools return compact text plus `structuredContent`; failures use `isError: true` with `{ error: { code, message, hint, reason?, details? } }`.
 
