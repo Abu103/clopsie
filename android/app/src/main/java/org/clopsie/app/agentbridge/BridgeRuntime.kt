@@ -8,7 +8,6 @@ import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -41,6 +40,8 @@ data class BridgeCounters(
     val actionsFailed: Int = 0,
     val screenshotsSent: Int = 0,
     val screenshotsDropped: Int = 0,
+    /** Time-based stream grabs skipped because the frame was unchanged. */
+    val streamUnchangedSkips: Int = 0,
     val secureWindowSkips: Int = 0,
 )
 
@@ -128,13 +129,27 @@ class BridgeRuntime(
     private var lastSnapshotPackage: String? = null
 
     @Volatile
-    private var lastStreamAt = 0L
+    private var lastStreamAttemptAt = 0L
+
+    /** Fingerprint of the last streamed frame; unchanged frames are not resent. */
+    @Volatile
+    private var lastStreamFingerprint = 0L
 
     @Volatile
-    private var lastDirtyAt = 0L
+    private var lastStreamFingerprintValid = false
+
+    /** Last platform grab start; captures and the stream share the throttled frame source. */
+    @Volatile
+    private var lastGrabAt = 0L
 
     private val actionQueue = LinkedBlockingQueue<PendingAction>(MAX_PENDING_ACTIONS)
-    private val pendingCapture = AtomicReference<PendingCapture?>()
+
+    /**
+     * On-demand captures in arrival order. A single latest-wins slot would
+     * silently drop an earlier capture id when a second arrives while the
+     * first is still being grabbed, leaving the PC waiting on it until timeout.
+     */
+    private val captureQueue = LinkedBlockingQueue<PendingCapture>(MAX_PENDING_CAPTURES)
 
     private var snapshotThread: Thread? = null
     private var actionThread: Thread? = null
@@ -171,6 +186,9 @@ class BridgeRuntime(
     private var screenshotsDropped = 0
 
     @Volatile
+    private var streamUnchangedSkips = 0
+
+    @Volatile
     private var secureWindowSkips = 0
 
     private class PendingAction(val session: BridgeSession, val action: ActionMessage)
@@ -187,6 +205,7 @@ class BridgeRuntime(
         actionsFailed = actionsFailed,
         screenshotsSent = screenshotsSent,
         screenshotsDropped = screenshotsDropped,
+        streamUnchangedSkips = streamUnchangedSkips,
         secureWindowSkips = secureWindowSkips,
     )
 
@@ -347,11 +366,10 @@ class BridgeRuntime(
         server?.closePeerConnections(fingerprint)
     }
 
-    /** Drops queued actions and a pending capture whose session is no longer active. */
+    /** Drops queued actions and captures whose session is no longer active. */
     private fun dropInactiveQueuedWork() {
         actionQueue.removeIf { !it.session.isActive }
-        val capture = pendingCapture.get() ?: return
-        if (!capture.session.isActive) pendingCapture.compareAndSet(capture, null)
+        captureQueue.removeIf { !it.session.isActive }
     }
 
     private fun newSession(
@@ -451,7 +469,6 @@ class BridgeRuntime(
     private fun markDirty(immediate: Boolean) {
         val now = clock()
         synchronized(coalescer) { coalescer.markDirty(now) }
-        lastDirtyAt = now
         if (immediate) immediateRebuild = true
     }
 
@@ -471,7 +488,9 @@ class BridgeRuntime(
     override fun onSessionSubscribed(session: BridgeSession, subscribe: SubscribeMessage) {
         lastSnapshotPackage = null
         lastWindowTitle = null
-        lastStreamAt = 0L
+        lastStreamAttemptAt = 0L
+        lastStreamFingerprint = 0L
+        lastStreamFingerprintValid = false
         updateState { it.copy(connectedPeerName = session.peer.name) }
         markDirty(immediate = true)
     }
@@ -487,8 +506,12 @@ class BridgeRuntime(
             }
         }
         if (wasSubscribed) {
+            lastStreamAttemptAt = 0L
+            lastStreamFingerprint = 0L
+            lastStreamFingerprintValid = false
             updateState { it.copy(connectedPeerName = null) }
         }
+        dropInactiveQueuedWork()
     }
 
     override fun onSessionAction(session: BridgeSession, action: ActionMessage): Boolean {
@@ -498,8 +521,11 @@ class BridgeRuntime(
 
     override fun onSessionCapture(session: BridgeSession, captureId: String?) {
         if (!session.isActive) return
-        // Requests arriving while one is in flight coalesce to the latest.
-        pendingCapture.set(PendingCapture(session, captureId))
+        // Captures queue in arrival order: a second request never overwrites an
+        // earlier one, so every id gets its own answer (screenshot or error).
+        if (!captureQueue.offer(PendingCapture(session, captureId))) {
+            session.answerCaptureFailure(captureId, BridgeErrorCodes.BUSY, "the capture queue is full")
+        }
     }
 
     override fun onSessionError(session: BridgeSession, code: String, message: String) {
@@ -762,52 +788,90 @@ class BridgeRuntime(
         }
     }
 
-    /** One screenshot pass: pending captures first, then fps-clamped change streaming. */
+    /** One screenshot pass: queued captures first, then fps-clamped change streaming. */
     fun pumpScreenshots() {
         if (!enabled || sensorDegraded) return
         val currentSensor = sensor ?: return
         val frameSource = currentSensor.frameSource
-        if (!frameSource.supported) return
-        val capture = pendingCapture.getAndSet(null)
+        // The capture stays queued until it is answered: a platform throttle
+        // (RetryLater) must never turn into a failed capture.
+        val capture = captureQueue.peek()
         if (capture != null) {
-            fulfilCapture(capture, frameSource)
+            if (!capture.session.isActive) {
+                captureQueue.remove(capture)
+                return
+            }
+            if (!frameSource.supported) {
+                captureQueue.remove(capture)
+                capture.session.answerCaptureFailure(
+                    capture.captureId,
+                    BridgeErrorCodes.UNAVAILABLE,
+                    "screenshots require Android 11 or newer",
+                )
+                return
+            }
+            val grab = grabFrame(frameSource)
+            if (grab == BridgeGrabResult.RetryLater) return
+            captureQueue.remove(capture)
+            fulfilCapture(capture, frameSource, grab)
             return
         }
+        if (!frameSource.supported) return
         val session = subscribedSession ?: return
         val subscribe = session.subscribeMessageOrNull ?: return
         if (!subscribe.includeScreenshots) return
         val now = clock()
         val fps = BridgeScreenshotLadder.effectiveStreamFps(subscribe.maxFps)
         val minIntervalMs = 1000L / fps.coerceAtLeast(1)
-        if (lastStreamAt != 0L && now - lastStreamAt < minIntervalMs) return
-        if (lastDirtyAt <= lastStreamAt) return // no change since the last streamed frame
-        val grab = try {
-            frameSource.grab()
-        } catch (_: Exception) {
-            BridgeGrabResult.Unavailable("the frame source failed")
-        }
+        if (lastStreamAttemptAt != 0L && now - lastStreamAttemptAt < minIntervalMs) return
+        // The fps slot is time-based, not event-gated: video, games, canvas and
+        // WebView animation change pixels without any accessibility event.
+        lastStreamAttemptAt = now
+        val grab = grabFrame(frameSource)
         when (grab) {
             is BridgeGrabResult.Success -> {
                 val encoded = encodeGrab(grab, frameSource)
-                if (encoded != null) {
-                    lastStreamAt = clock()
-                    session.offerScreenshot(encoded.bytes, encoded.width, encoded.height, null)
-                    screenshotsSent++
-                } else {
+                if (encoded == null) {
                     screenshotsDropped++
+                    return
                 }
+                // Change detection on the encoded frame: unchanged frames are
+                // grabbed at the fps slot but never resent, so a static screen
+                // does not spam duplicates while animation still flows.
+                val fingerprint = FrameFingerprint.of(encoded.bytes)
+                if (lastStreamFingerprintValid && fingerprint == lastStreamFingerprint) {
+                    streamUnchangedSkips++
+                    return
+                }
+                lastStreamFingerprint = fingerprint
+                lastStreamFingerprintValid = true
+                session.offerScreenshot(encoded.bytes, encoded.width, encoded.height, null)
+                screenshotsSent++
             }
             is BridgeGrabResult.SecureWindow -> secureWindowSkips++
             is BridgeGrabResult.Unavailable -> screenshotsDropped++
+            BridgeGrabResult.RetryLater -> Unit
         }
     }
 
-    private fun fulfilCapture(capture: PendingCapture, frameSource: BridgeFrameSource) {
-        val grab = try {
+    /**
+     * The one place the platform frame source is grabbed, shared by captures and
+     * the stream. `takeScreenshot` allows one request at a time, so grabs are
+     * spaced by [MIN_GRAB_INTERVAL_MS]; a request inside the window is retried on
+     * a later pass instead of failing.
+     */
+    private fun grabFrame(frameSource: BridgeFrameSource): BridgeGrabResult {
+        val now = clock()
+        if (lastGrabAt != 0L && now - lastGrabAt < MIN_GRAB_INTERVAL_MS) return BridgeGrabResult.RetryLater
+        lastGrabAt = now
+        return try {
             frameSource.grab()
         } catch (_: Exception) {
             BridgeGrabResult.Unavailable("the frame source failed")
         }
+    }
+
+    private fun fulfilCapture(capture: PendingCapture, frameSource: BridgeFrameSource, grab: BridgeGrabResult) {
         when (grab) {
             is BridgeGrabResult.Success -> {
                 val encoded = encodeGrab(grab, frameSource)
@@ -817,6 +881,7 @@ class BridgeRuntime(
                 } else {
                     screenshotsDropped++
                     capture.session.answerCaptureFailure(
+                        capture.captureId,
                         BridgeErrorCodes.UNAVAILABLE,
                         "the screenshot could not be encoded within the frame limit",
                     )
@@ -824,11 +889,16 @@ class BridgeRuntime(
             }
             is BridgeGrabResult.SecureWindow -> {
                 secureWindowSkips++
-                capture.session.answerCaptureFailure(BridgeErrorCodes.SECURE_WINDOW, "the current window blocks screenshots")
+                capture.session.answerCaptureFailure(
+                    capture.captureId,
+                    BridgeErrorCodes.SECURE_WINDOW,
+                    "the current window blocks screenshots",
+                )
             }
             is BridgeGrabResult.Unavailable -> {
-                capture.session.answerCaptureFailure(BridgeErrorCodes.UNAVAILABLE, grab.message)
+                capture.session.answerCaptureFailure(capture.captureId, BridgeErrorCodes.UNAVAILABLE, grab.message)
             }
+            BridgeGrabResult.RetryLater -> Unit
         }
     }
 
@@ -860,6 +930,15 @@ class BridgeRuntime(
         private const val MIN_REBUILD_NODE_CAP = 64
         private const val MAX_WINDOW_TITLE_CHARS = 256
         private const val MAX_PENDING_ACTIONS = 8
+        private const val MAX_PENDING_CAPTURES = 8
+
+        /**
+         * Minimum spacing between platform screenshot grabs. Android's
+         * takeScreenshot refuses a request that comes too soon after the last
+         * one (ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT); 350 ms stays above
+         * the documented interval and is shared by captures and the stream.
+         */
+        private const val MIN_GRAB_INTERVAL_MS = 350L
 
         /** One daemon worker serializes teardown so revocations never overlap. */
         private val TEARDOWN_EXECUTOR: Executor = Executors.newSingleThreadExecutor { runnable ->

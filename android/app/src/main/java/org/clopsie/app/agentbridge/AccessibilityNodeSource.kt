@@ -700,10 +700,12 @@ class AccessibilityBridgeSensor(
 
                 override fun onFailure(errorCode: Int) {
                     outcome.set(
-                        if (errorCode == ERROR_TAKE_SCREENSHOT_SECURE) {
-                            BridgeGrabResult.SecureWindow("the current window blocks screenshots")
-                        } else {
-                            BridgeGrabResult.Unavailable("screenshot failed with code $errorCode")
+                        when (errorCode) {
+                            ERROR_TAKE_SCREENSHOT_SECURE -> BridgeGrabResult.SecureWindow("the current window blocks screenshots")
+                            // The platform allows one takeScreenshot at a time: a request
+                            // inside its interval is retried by the runtime, not failed.
+                            ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> BridgeGrabResult.RetryLater
+                            else -> BridgeGrabResult.Unavailable("screenshot failed with code $errorCode")
                         },
                     )
                     completed.countDown()
@@ -774,6 +776,9 @@ class AccessibilityBridgeSensor(
          * documented value is compared directly to stay valid at every level.
          */
         private const val ERROR_TAKE_SCREENSHOT_SECURE = 6
+
+        /** `AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT` is 3. */
+        private const val ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT = 3
         private const val NODE_CAP = BridgeProtocol.PHONE_MAX_NODES
         private const val TRAVERSAL_BUDGET_MS = 500L
         private const val GESTURE_TIMEOUT_MARGIN_MS = 2_000L
