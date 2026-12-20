@@ -372,9 +372,10 @@ export async function runBridgeSetup(
           : `phone tcp:${command.reversePort} -> PC tcp:${command.linkPort} (existing)`
         : "reverse tunnel disabled with --no-reverse";
       const changedAny = forward.changed || reverse.changed;
+      const plannedAny = forward.planned || reverse.planned;
       const detail = `${forwardText}; ${reverseText}`;
       steps.push(
-        forward.planned
+        plannedAny
           ? planned("tunnel", detail)
           : changedAny
             ? changed("tunnel", detail)

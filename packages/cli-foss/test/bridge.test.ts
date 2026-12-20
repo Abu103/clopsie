@@ -320,6 +320,14 @@ describe("clopsie bridge setup", () => {
     expect(code).toBe(0);
     expect(fake.mutatingCalls).toEqual([]);
     expect(json.dryRun).toBe(true);
+    const dryStatuses = Object.fromEntries(json.steps.map((step: any) => [step.id, step.status]));
+    expect(dryStatuses).toMatchObject({
+      install: "planned",
+      grant: "planned",
+      accessibility: "planned",
+      tunnel: "planned",
+      pair: "planned",
+    });
     expect(json.plan.join("\n")).toContain("install -r");
     expect(json.plan.join("\n")).toContain(`settings put secure ${ACCESSIBILITY_SERVICES_KEY}`);
     expect(json.plan.join("\n")).toContain("forward tcp:0 tcp:47924");

@@ -10,10 +10,6 @@ import { resolveBridgeStateDir, runBridgeSetup } from "./setup.js";
 import type { BridgeContext, HealthReport, SetupReport, StepResult } from "./types.js";
 import { BridgeSetupError } from "./types.js";
 
-function resolveStateDir(explicit: string | undefined, context: BridgeContext): string {
-  return resolveBridgeStateDir(explicit, context);
-}
-
 function write(context: BridgeContext, text: string): void {
   if (context.write) context.write(text);
   else process.stdout.write(text);
@@ -94,7 +90,7 @@ async function runStatus(
   const adb = new BridgeAdb(context.adb ?? new NodeAdbRunner(), {
     ...(command.timeoutMs === undefined ? {} : { timeoutMs: command.timeoutMs }),
   });
-  const stateDir = resolveStateDir(command.stateDir, context);
+  const stateDir = resolveBridgeStateDir(command.stateDir, context);
   const device = await probeDevice(adb, command.serial);
   const health = await checkBridgeHealth({
     adb,
