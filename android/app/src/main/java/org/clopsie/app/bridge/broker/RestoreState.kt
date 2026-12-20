@@ -33,6 +33,8 @@ data class RestoreState(
     val rootContext: String,
     val preserved: List<PreservedState>,
     val startedAtMs: Long,
+    /** Root of the uploaded archive's staging tree; [staged] lives under it. */
+    val stagingRoot: String? = null,
 ) {
     fun toJson(): JsonValue.Obj = buildJson {
         put("v", 1)
@@ -41,6 +43,7 @@ data class RestoreState(
         put("target", target)
         put("staged", staged)
         put("oldBackup", oldBackup)
+        put("stagingRoot", stagingRoot ?: File(oldBackup).parentFile?.absolutePath ?: staged)
         rollbackArchive?.let { put("rollbackArchive", it) }
         put("phase", phase)
         put("appId", appId)
@@ -87,6 +90,7 @@ data class RestoreState(
                     }
                 },
                 startedAtMs = obj.optLong("startedAtMs") ?: 0L,
+                stagingRoot = obj.optString("stagingRoot"),
             )
         }
     }
@@ -131,11 +135,11 @@ object RestoreStateStore {
         stateFile: File,
         moveNoClobber: (File, File) -> Boolean,
         verifyTarget: (RestoreState) -> Boolean = { true },
-        deleteTree: (File) -> Unit = { dir ->
+        deleteTree: (File) -> Boolean = { dir ->
             try {
                 dir.deleteRecursively()
             } catch (_: Exception) {
-                // best effort
+                false
             }
         },
     ): RecoveryResult {
@@ -175,7 +179,11 @@ object RestoreStateStore {
                 }
             }
             PHASE_NEW_MOVED -> {
-                if (rollbackOld()) {
+                if (target.exists() && !old.exists()) {
+                    // A previous recovery or rollback already resolved the swap
+                    // but its artifact cleanup did not finish.
+                    RecoveryResult(true, "swap_resolved", "Restore swap was already resolved; cleaning up.")
+                } else if (rollbackOld()) {
                     RecoveryResult(true, "restored_old", "Rolled back an uncommitted restore swap.")
                 } else {
                     RecoveryResult(false, "rollback_failed", "Could not roll back the uncommitted swap.")
@@ -184,7 +192,6 @@ object RestoreStateStore {
             PHASE_COMMITTED -> {
                 if (target.exists() && verifyTarget(state)) {
                     if (old.exists()) deleteTree(old)
-                    if (staged.parentFile?.exists() == true) deleteTree(staged.parentFile!!)
                     RecoveryResult(true, "committed", "Restore had committed before the crash; cleaned up.")
                 } else {
                     RecoveryResult(false, "verify_failed", "Committed restore target failed verification.")
@@ -193,18 +200,58 @@ object RestoreStateStore {
             else -> RecoveryResult(false, "unknown_phase", "Unknown restore state phase.")
         }
         if (result.ok) {
-            // The rollback archive is only useful while the swap is unresolved.
-            // Once recovery restored or committed the data, delete it.
-            state.rollbackArchive?.let { archivePath ->
-                val dir = File(archivePath).parentFile
-                if (dir != null && dir.exists() && dir.absolutePath != "/") deleteTree(dir)
+            // Staging and rollback artifacts are deleted before the STATE marker
+            // is cleared. If a deletion does not finish, keep the marker so the
+            // next start retries instead of orphaning the files forever.
+            val cleaned = cleanupArtifactsThenClearState(
+                stateFile = stateFile,
+                stagingRoot = state.stagingRoot?.let { File(it) } ?: File(state.oldBackup).parentFile,
+                rollbackArchive = state.rollbackArchive?.let { File(it) },
+                deleteTree = deleteTree,
+            )
+            if (!cleaned) {
+                return RecoveryResult(
+                    false,
+                    "cleanup_failed",
+                    "Restore artifacts could not be deleted; the STATE marker was kept for a retry.",
+                )
             }
-            val stagingRoot = staged.parentFile
-            if (stagingRoot != null && stagingRoot.exists() && stagingRoot.absolutePath != "/") {
-                deleteTree(stagingRoot)
-            }
-            clear(stateFile)
         }
         return result
+    }
+
+    /**
+     * Deletes the restore staging tree and the rollback archive, then clears the
+     * STATE marker. The marker is only cleared when both artifacts are gone, so
+     * a failed deletion is retried at the next startup instead of leaking the
+     * uploaded archive forever.
+     */
+    fun cleanupArtifactsThenClearState(
+        stateFile: File,
+        stagingRoot: File?,
+        rollbackArchive: File?,
+        deleteTree: (File) -> Boolean,
+    ): Boolean {
+        var ok = true
+        if (stagingRoot != null && stagingRoot.exists() && stagingRoot.absolutePath != "/") {
+            try {
+                deleteTree(stagingRoot)
+            } catch (_: Exception) {
+                // verified below
+            }
+            if (stagingRoot.exists()) ok = false
+        }
+        val rollbackDir = rollbackArchive?.parentFile
+        if (rollbackDir != null && rollbackDir.exists() && rollbackDir.absolutePath != "/") {
+            try {
+                deleteTree(rollbackDir)
+            } catch (_: Exception) {
+                // verified below
+            }
+            if (rollbackDir.exists()) ok = false
+        }
+        if (!ok) return false
+        clear(stateFile)
+        return true
     }
 }

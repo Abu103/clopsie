@@ -37,6 +37,7 @@ class RestoreStateTest {
             rootContext = "u:object_r:app_data_file:s0",
             preserved = listOf(PreservedState("cache", 10123, 10123, 0x1C0, "u:object_r:cache_file:s0", null)),
             startedAtMs = 1L,
+            stagingRoot = stagingRoot.absolutePath,
         )
         val stateFile = File(dir, "STATE")
         RestoreStateStore.write(stateFile, state)
@@ -113,5 +114,42 @@ class RestoreStateTest {
         assertTrue(result.ok)
         assertEquals("committed", result.action)
         assertFalse(rollbackDir.exists())
+    }
+
+    @Test
+    fun stagingCleanupFailureKeepsTheStateMarkerForRetry() {
+        val dir = tempDir("recover-cleanup")
+        val (state, stateFile) = stateFor(dir, RestoreStateStore.PHASE_COMMITTED)
+        File(state.target).mkdirs()
+        val staging = File(state.staged).parentFile!!
+        assertTrue(staging.exists())
+
+        val blocked = RestoreStateStore.recover(
+            stateFile,
+            ::moveNoClobber,
+            verifyTarget = { true },
+            deleteTree = { _ -> false },
+        )
+        assertFalse(blocked.ok)
+        assertEquals("cleanup_failed", blocked.action)
+        assertTrue(staging.exists())
+        assertTrue(stateFile.exists())
+
+        val retry = RestoreStateStore.recover(stateFile, ::moveNoClobber, verifyTarget = { true })
+        assertTrue(retry.ok)
+        assertFalse(staging.exists())
+        assertFalse(stateFile.exists())
+    }
+
+    @Test
+    fun resolvedSwapWithUnfinishedCleanupRetriesInsteadOfSticking() {
+        val dir = tempDir("recover-resolved")
+        val (state, stateFile) = stateFor(dir, RestoreStateStore.PHASE_NEW_MOVED)
+        // A previous rollback already moved the old data back and left no old backup.
+        File(state.target).mkdirs()
+        val result = RestoreStateStore.recover(stateFile, ::moveNoClobber)
+        assertTrue(result.ok)
+        assertEquals("swap_resolved", result.action)
+        assertFalse(stateFile.exists())
     }
 }

@@ -801,6 +801,36 @@ class BrokerServerTest {
     }
 
     @Test
+    fun failedAccessibilityProbeBlocksMutationInsteadOfAllowingIt() {
+        val harness = Harness()
+        try {
+            harness.executor.failToken = "enabled_accessibility_services"
+            val error = assertThrows(BridgeException::class.java) {
+                harness.plan(listOf(disableOp("com.example.app")))
+            }
+            assertEquals("GUARDS_UNAVAILABLE", error.code)
+            assertFalse(harness.executor.executed.any { it.contains("disable-user") })
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun failedVpnProbeBlocksMutationInsteadOfAllowingIt() {
+        val harness = Harness()
+        try {
+            harness.executor.failToken = "always_on_vpn_app"
+            val error = assertThrows(BridgeException::class.java) {
+                harness.plan(listOf(disableOp("com.example.app")))
+            }
+            assertEquals("GUARDS_UNAVAILABLE", error.code)
+            assertFalse(harness.executor.executed.any { it.contains("disable-user") })
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
     fun inputScriptAbortsAtTheWallTimeLimit() {
         val harness = Harness()
         try {

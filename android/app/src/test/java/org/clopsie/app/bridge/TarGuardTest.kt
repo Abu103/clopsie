@@ -60,6 +60,42 @@ class TarGuardTest {
         return out.toByteArray()
     }
 
+    private fun paxRecord(key: String, value: String): ByteArray {
+        val body = " $key=$value\n"
+        var length = body.length + 1
+        while (length != body.length + length.toString().length) {
+            length = body.length + length.toString().length
+        }
+        return "$length$body".toByteArray(Charsets.US_ASCII)
+    }
+
+    @Test
+    fun paxSizeRecordAppliesToTheNextEntryAndPadsFromTheHeaderSize() {
+        val pax = paxRecord("size", "600")
+        val tar = ByteArrayOutputStream()
+        tar.write(tarHeader("com.example.app/x", pax.size.toLong(), 'x'))
+        tar.write(pax)
+        tar.write(ByteArray((512 - pax.size % 512) % 512))
+        // Header claims 100 bytes but the PAX size record says 600.
+        tar.write(tarHeader("com.example.app/big", 100, '0'))
+        tar.write(ByteArray(600) { 1 })
+        tar.write(ByteArray((512 - 600 % 512) % 512))
+        tar.write(ByteArray(1024))
+
+        val result = TarGuard.scanGzip(
+            ByteArrayInputStream(gzip(tar.toByteArray())),
+            TarPolicy("com.example.app"),
+        )
+        assertEquals(1, result.entries.size)
+        assertEquals(600L, result.entries[0].size)
+        assertEquals(600L, result.fileBytes)
+    }
+
+    @Test
+    fun paxSizeRecordMustBeNonNegative() {
+        assertCode("BAD_SIZE", archive(Entry("com.example.app/x", 'x', paxRecord("size", "-1"))))
+    }
+
     private fun archive(vararg entries: Entry): ByteArray = gzip(buildTar(entries.toList()))
 
     private fun assertCode(expected: String, bytes: ByteArray, policy: TarPolicy = TarPolicy("com.example.app")) {

@@ -146,12 +146,21 @@ class BridgeClient(
         val transferId = BridgeAuth.newTransferId()
         val out = ByteArrayOutputStream()
         var expectedOffset = 0L
+        var streamError: String? = null
         val streamLock = Any()
         registerSink(transferId) { offset, data ->
             synchronized(streamLock) {
-                if (offset != expectedOffset) throw BridgeProtocolException("stream offset mismatch")
-                out.write(data)
-                expectedOffset += data.size
+                if (streamError == null) {
+                    if (offset != expectedOffset) throw BridgeProtocolException("stream offset mismatch")
+                    if (out.size().toLong() + data.size > MAX_STREAM_BYTES) {
+                        // Keep consuming frames so the operation's own response
+                        // can still resolve the request, but never grow past the cap.
+                        streamError = "stream exceeded $MAX_STREAM_BYTES bytes"
+                    } else {
+                        out.write(data)
+                        expectedOffset += data.size
+                    }
+                }
             }
         }
         try {
@@ -167,6 +176,9 @@ class BridgeClient(
                 },
                 timeoutMs = timeoutMs,
             )
+            synchronized(streamLock) {
+                streamError?.let { throw BridgeException("STREAM_TOO_LARGE", it) }
+            }
             return data to out.toByteArray()
         } finally {
             unregisterSink(transferId)
@@ -471,5 +483,14 @@ class BridgeClient(
         } catch (_: Exception) {
             // ignore
         }
+    }
+
+    companion object {
+        /**
+         * Per-operation cap for in-memory stream reassembly. The broker caps a
+         * single streamed read at 4 MiB (logcat), so 8 MiB leaves headroom while
+         * keeping a hostile broker from growing the buffer without limit.
+         */
+        const val MAX_STREAM_BYTES = 8L * 1024 * 1024
     }
 }

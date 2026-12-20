@@ -128,8 +128,9 @@ class JournalFile(private val file: File) {
         val entries = load().toMutableList()
         val index = entries.indexOfFirst { it.id == entry.id }
         if (index >= 0) entries[index] = entry else entries.add(entry)
-        save(entries)
-        entries
+        val bounded = bound(entries)
+        save(bounded)
+        bounded
     }
 
     fun find(id: String): JournalEntry? = load().firstOrNull { it.id == id }
@@ -205,38 +206,70 @@ class JournalFile(private val file: File) {
     /**
      * Bound the journal so a mutation's full-file rewrite stays far inside the
      * broker's 5 s intent-ack timeout. Keeps the newest [maxRestored] restored
-     * entries and, above [maxEntries], drops the oldest finished entries
-     * (restored, failed, unknown, conflict). Pending and applied entries stay.
+     * entries and the newest [maxApplied] applied entries. Above [maxEntries],
+     * drops the oldest finished entries (restored, failed, unknown, conflict)
+     * first, then the oldest applied entries. Pending entries are never
+     * dropped: they are in flight or waiting for reconciliation.
      */
-    fun prune(maxRestored: Int = 500, maxEntries: Int = 1500): List<JournalEntry> = synchronized(lock) {
+    fun prune(
+        maxRestored: Int = DEFAULT_MAX_RESTORED,
+        maxEntries: Int = DEFAULT_MAX_ENTRIES,
+        maxApplied: Int = DEFAULT_MAX_APPLIED,
+    ): List<JournalEntry> = synchronized(lock) {
         val entries = load()
+        val kept = bound(entries, maxRestored, maxEntries, maxApplied)
+        if (kept.size != entries.size) save(kept)
+        kept
+    }
+
+    private fun bound(
+        entries: List<JournalEntry>,
+        maxRestored: Int = DEFAULT_MAX_RESTORED,
+        maxEntries: Int = DEFAULT_MAX_ENTRIES,
+        maxApplied: Int = DEFAULT_MAX_APPLIED,
+    ): List<JournalEntry> {
         var kept = entries
         val restored = kept.filter { it.state == JournalState.RESTORED }
         if (restored.size > maxRestored) {
-            val drop = restored
-                .sortedBy { it.restoredAtMs ?: 0L }
-                .take(restored.size - maxRestored)
-                .map { it.id }
-                .toSet()
-            kept = kept.filterNot { it.id in drop }
+            kept = kept.dropOldest(restored, restored.size - maxRestored) { it.restoredAtMs ?: 0L }
+        }
+        val applied = kept.filter { it.state == JournalState.APPLIED }
+        if (applied.size > maxApplied) {
+            kept = kept.dropOldest(applied, applied.size - maxApplied)
         }
         if (kept.size > maxEntries) {
-            val finished = setOf(
-                JournalState.RESTORED,
-                JournalState.FAILED,
-                JournalState.UNKNOWN,
-                JournalState.CONFLICT,
-            )
-            val drop = kept
-                .filter { it.state in finished }
-                .sortedBy { it.createdAtMs }
-                .take(kept.size - maxEntries)
-                .map { it.id }
-                .toSet()
-            kept = kept.filterNot { it.id in drop }
+            val finished = kept.filter { it.state in FINISHED_STATES }
+            if (finished.isNotEmpty()) {
+                kept = kept.dropOldest(finished, minOf(finished.size, kept.size - maxEntries))
+            }
         }
-        if (kept.size != entries.size) save(kept)
-        kept
+        if (kept.size > maxEntries) {
+            val remainingApplied = kept.filter { it.state == JournalState.APPLIED }
+            kept = kept.dropOldest(remainingApplied, kept.size - maxEntries)
+        }
+        return kept
+    }
+
+    private fun List<JournalEntry>.dropOldest(
+        candidates: List<JournalEntry>,
+        count: Int,
+        oldestFirst: (JournalEntry) -> Long = { it.createdAtMs },
+    ): List<JournalEntry> {
+        if (count <= 0) return this
+        val drop = candidates.sortedBy(oldestFirst).take(count).map { it.id }.toSet()
+        return filterNot { it.id in drop }
+    }
+
+    companion object {
+        const val DEFAULT_MAX_RESTORED = 500
+        const val DEFAULT_MAX_ENTRIES = 1500
+        const val DEFAULT_MAX_APPLIED = 1000
+        private val FINISHED_STATES = setOf(
+            JournalState.RESTORED,
+            JournalState.FAILED,
+            JournalState.UNKNOWN,
+            JournalState.CONFLICT,
+        )
     }
 
     private fun parseDocument(text: String): List<JournalEntry> {

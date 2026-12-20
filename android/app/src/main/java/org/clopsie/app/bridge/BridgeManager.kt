@@ -725,14 +725,9 @@ class BridgeManager(
             val failure = synchronized(lock) { streamError }
             if (failure != null) throw BridgeException(failure, "Backup stream failed while writing.")
             val extraObj = (item.journalExtra as? JsonValue.Obj)
-            val expectedSize = extraObj?.optLong("size") ?: offset
-            val expectedSha = extraObj?.optString("sha256") ?: ""
-            val versionCode = extraObj?.optLong("versionCode") ?: 0L
-            val appId = extraObj?.optLong("appId")?.toInt() ?: 0
-            val estimated = extraObj?.optLong("estimatedBytes") ?: 0L
-            val rootContext = extraObj?.optString("rootContext") ?: ""
+            val expected = parseBackupArchiveExpectation(extraObj)
             val actualSha = sha256Hex(digest.digest())
-            if (offset != expectedSize || (expectedSha.isNotEmpty() && actualSha != expectedSha)) {
+            if (offset != expected.size || !actualSha.equals(expected.sha256, ignoreCase = true)) {
                 throw BridgeException(
                     "BACKUP_VERIFY_FAILED",
                     "Backup archive did not match the broker checksum. Nothing was saved.",
@@ -741,14 +736,14 @@ class BridgeManager(
             val meta = BackupMeta(
                 id = backupId,
                 packageName = pkg,
-                versionCode = versionCode,
-                appId = appId,
+                versionCode = expected.versionCode,
+                appId = expected.appId,
                 userId = 0,
                 createdAtMs = System.currentTimeMillis(),
                 archiveSize = offset,
                 sha256 = actualSha,
-                estimatedBytes = estimated,
-                rootContext = rootContext,
+                estimatedBytes = expected.estimatedBytes,
+                rootContext = expected.rootContext,
                 backendUid = _state.value.uid,
                 fileName = "$backupId.tar.gz",
             )
@@ -1031,4 +1026,46 @@ class BridgeManager(
     }
 
     private fun JsonValue.Obj.optArrayOrNull(key: String): JsonValue.Arr? = optArray(key)
+}
+
+internal data class BackupArchiveExpectation(
+    val size: Long,
+    val sha256: String,
+    val versionCode: Long,
+    val appId: Int,
+    val estimatedBytes: Long,
+    val rootContext: String,
+)
+
+/**
+ * Reads the broker-reported archive facts from a backup journal entry. A
+ * missing size or checksum is a verification failure, never a silent pass:
+ * without them the received archive cannot be proven to be the one the broker
+ * produced.
+ */
+internal fun parseBackupArchiveExpectation(extra: JsonValue.Obj?): BackupArchiveExpectation {
+    val obj = extra ?: throw BridgeException(
+        "BACKUP_VERIFY_FAILED",
+        "The broker did not report the backup size. Nothing was saved.",
+    )
+    val size = obj.optLong("size")
+        ?: throw BridgeException(
+            "BACKUP_VERIFY_FAILED",
+            "The broker did not report the backup size. Nothing was saved.",
+        )
+    val sha = obj.optString("sha256")
+    if (sha.isNullOrEmpty()) {
+        throw BridgeException(
+            "BACKUP_VERIFY_FAILED",
+            "The broker did not report the backup checksum. Nothing was saved.",
+        )
+    }
+    return BackupArchiveExpectation(
+        size = size,
+        sha256 = sha,
+        versionCode = obj.optLong("versionCode") ?: 0L,
+        appId = obj.optLong("appId")?.toInt() ?: 0,
+        estimatedBytes = obj.optLong("estimatedBytes") ?: 0L,
+        rootContext = obj.optString("rootContext") ?: "",
+    )
 }

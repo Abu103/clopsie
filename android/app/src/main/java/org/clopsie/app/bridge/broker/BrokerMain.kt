@@ -117,7 +117,7 @@ object BrokerMain {
                         try {
                             dir.deleteRecursively()
                         } catch (_: Exception) {
-                            // best effort
+                            false
                         }
                     },
                 )
