@@ -162,6 +162,29 @@ describe("issue 77 capture error correlation", () => {
     expect(fixture.bridge.listDevices().devices[0].connected).toBe(true);
   });
 
+  it("does not treat a prose capture error as a capture answer", async () => {
+    const fixture = await makeFixture({
+      mock: { capabilities: CAPTURE_ID_CAPABILITIES, autoCapture: false },
+      bridge: { captureTimeoutMs: 5000 },
+    });
+    await fixture.bridge.connect();
+
+    const pending = observe(fixture.bridge.screenshot());
+    await waitFor(() => fixture.mock.capturesReceived.length === 1, 2000, "capture request");
+
+    // "capture failed:" is prose, not the phone's "capture <uuid>:" prefix.
+    // A permission_denied error without a real capture id stays fatal, exactly
+    // as it did before capture correlation existed.
+    await fixture.mock.pushError("permission_denied", "capture failed: secure window");
+    await waitFor(
+      () => fixture.bridge.listDevices().devices[0].connected === false,
+      1500,
+      "fatal permission_denied",
+    );
+    await pending.done;
+    expect(pending.error).toMatchObject({ code: "permission_denied" });
+  });
+
   it("still times out without an answer and ignores a late error answer", async () => {
     const fixture = await makeFixture({
       mock: { capabilities: CAPTURE_ID_CAPABILITIES, autoCapture: false },
