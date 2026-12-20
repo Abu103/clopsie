@@ -138,6 +138,10 @@ class BridgeRuntime(
     @Volatile
     private var lastStreamFingerprintValid = false
 
+    /** Last platform grab start; captures and the stream share the throttled frame source. */
+    @Volatile
+    private var lastGrabAt = 0L
+
     private val actionQueue = LinkedBlockingQueue<PendingAction>(MAX_PENDING_ACTIONS)
 
     /**
@@ -789,18 +793,27 @@ class BridgeRuntime(
         if (!enabled || sensorDegraded) return
         val currentSensor = sensor ?: return
         val frameSource = currentSensor.frameSource
-        val capture = captureQueue.poll()
+        // The capture stays queued until it is answered: a platform throttle
+        // (RetryLater) must never turn into a failed capture.
+        val capture = captureQueue.peek()
         if (capture != null) {
-            if (!capture.session.isActive) return
-            if (frameSource.supported) {
-                fulfilCapture(capture, frameSource)
-            } else {
+            if (!capture.session.isActive) {
+                captureQueue.remove(capture)
+                return
+            }
+            if (!frameSource.supported) {
+                captureQueue.remove(capture)
                 capture.session.answerCaptureFailure(
                     capture.captureId,
                     BridgeErrorCodes.UNAVAILABLE,
                     "screenshots require Android 11 or newer",
                 )
+                return
             }
+            val grab = grabFrame(frameSource)
+            if (grab == BridgeGrabResult.RetryLater) return
+            captureQueue.remove(capture)
+            fulfilCapture(capture, frameSource, grab)
             return
         }
         if (!frameSource.supported) return
@@ -814,11 +827,7 @@ class BridgeRuntime(
         // The fps slot is time-based, not event-gated: video, games, canvas and
         // WebView animation change pixels without any accessibility event.
         lastStreamAttemptAt = now
-        val grab = try {
-            frameSource.grab()
-        } catch (_: Exception) {
-            BridgeGrabResult.Unavailable("the frame source failed")
-        }
+        val grab = grabFrame(frameSource)
         when (grab) {
             is BridgeGrabResult.Success -> {
                 val encoded = encodeGrab(grab, frameSource)
@@ -841,15 +850,28 @@ class BridgeRuntime(
             }
             is BridgeGrabResult.SecureWindow -> secureWindowSkips++
             is BridgeGrabResult.Unavailable -> screenshotsDropped++
+            BridgeGrabResult.RetryLater -> Unit
         }
     }
 
-    private fun fulfilCapture(capture: PendingCapture, frameSource: BridgeFrameSource) {
-        val grab = try {
+    /**
+     * The one place the platform frame source is grabbed, shared by captures and
+     * the stream. `takeScreenshot` allows one request at a time, so grabs are
+     * spaced by [MIN_GRAB_INTERVAL_MS]; a request inside the window is retried on
+     * a later pass instead of failing.
+     */
+    private fun grabFrame(frameSource: BridgeFrameSource): BridgeGrabResult {
+        val now = clock()
+        if (lastGrabAt != 0L && now - lastGrabAt < MIN_GRAB_INTERVAL_MS) return BridgeGrabResult.RetryLater
+        lastGrabAt = now
+        return try {
             frameSource.grab()
         } catch (_: Exception) {
             BridgeGrabResult.Unavailable("the frame source failed")
         }
+    }
+
+    private fun fulfilCapture(capture: PendingCapture, frameSource: BridgeFrameSource, grab: BridgeGrabResult) {
         when (grab) {
             is BridgeGrabResult.Success -> {
                 val encoded = encodeGrab(grab, frameSource)
@@ -876,6 +898,7 @@ class BridgeRuntime(
             is BridgeGrabResult.Unavailable -> {
                 capture.session.answerCaptureFailure(capture.captureId, BridgeErrorCodes.UNAVAILABLE, grab.message)
             }
+            BridgeGrabResult.RetryLater -> Unit
         }
     }
 
@@ -908,6 +931,14 @@ class BridgeRuntime(
         private const val MAX_WINDOW_TITLE_CHARS = 256
         private const val MAX_PENDING_ACTIONS = 8
         private const val MAX_PENDING_CAPTURES = 8
+
+        /**
+         * Minimum spacing between platform screenshot grabs. Android's
+         * takeScreenshot refuses a request that comes too soon after the last
+         * one (ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT); 350 ms stays above
+         * the documented interval and is shared by captures and the stream.
+         */
+        private const val MIN_GRAB_INTERVAL_MS = 350L
 
         /** One daemon worker serializes teardown so revocations never overlap. */
         private val TEARDOWN_EXECUTOR: Executor = Executors.newSingleThreadExecutor { runnable ->

@@ -565,6 +565,30 @@ class BridgeRuntimeLoopbackTest {
     }
 
     @Test
+    fun aThrottledCaptureIsRetriedInsteadOfFailed() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.subscribe(client, includeScreenshots = true))
+            harness.frames.resultProvider = { BridgeGrabResult.RetryLater }
+            client.send(CaptureMessage("cap-throttled"))
+            // The platform throttle leaves the capture queued: no error frame.
+            assertNull("a throttled capture must not fail", harness.readMatching(client, 400) { it is ErrorMessage })
+            harness.frames.resultProvider = { BridgeGrabResult.Success("handle", 720, 1_600) }
+            harness.now += 400
+            val shot = harness.readMatching(client, 3_000) {
+                it is ScreenshotMessage && it.captureId == "cap-throttled"
+            } as? ScreenshotMessage
+            assertNotNull("a throttled capture must be retried and answered", shot)
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
     fun secureWindowCaptureAnswersWithTheContractCode() {
         val harness = Harness()
         var client: LinkConnection? = null
@@ -653,7 +677,7 @@ class BridgeRuntimeLoopbackTest {
             // Four fps slots. The screenshot slot is latest-wins by design, so
             // a slow runner may replace one frame; the stream must still flow.
             repeat(4) { index ->
-                harness.now += 200
+                harness.now += 400 // one stream slot (200 ms) plus the shared grab interval
                 assertTrue(
                     "the fps slot must grab without any accessibility event (step $index)",
                     waitUntil(2_000) { harness.frames.grabCount > baseline + index },
@@ -755,11 +779,15 @@ class BridgeRuntimeLoopbackTest {
             harness.runtime.onSessionCapture(session, "cap-2")
             harness.runtime.onSessionCapture(session, "cap-3")
             release.countDown()
-            val ids = (1..3).map { index ->
+            val ids = ArrayList<String?>()
+            for (index in 1..3) {
+                // The platform allows one grab at a time: let the shared
+                // interval pass before the next queued capture is retried.
+                if (index > 1) harness.now += 400
                 val shot = harness.readMatching(client, 3_000) {
                     it is ScreenshotMessage && it.captureId == "cap-$index"
                 } as? ScreenshotMessage
-                shot?.captureId
+                ids.add(shot?.captureId)
             }
             assertEquals("every overlapping capture keeps its correlation", listOf("cap-1", "cap-2", "cap-3"), ids)
             assertEquals(3, harness.frames.grabCount)

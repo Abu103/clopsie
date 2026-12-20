@@ -20,6 +20,12 @@ sealed interface BridgeGrabResult {
 
     /** Capture is unavailable (API below 30, internal error, timeout): reported as unavailable. */
     data class Unavailable(val message: String) : BridgeGrabResult
+
+    /**
+     * The platform throttled this capture (too soon after the previous one):
+     * nothing failed, so the runtime retries later instead of answering an error.
+     */
+    data object RetryLater : BridgeGrabResult
 }
 
 interface BridgeFrameSource {
