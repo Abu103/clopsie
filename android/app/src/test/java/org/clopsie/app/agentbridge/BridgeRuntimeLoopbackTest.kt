@@ -3,7 +3,10 @@ package org.clopsie.app.agentbridge
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLSocket
 import org.clopsie.app.link.LinkConnection
 import org.clopsie.app.link.LinkCrypto
@@ -34,7 +37,14 @@ class BridgeRuntimeLoopbackTest {
         data object Timeout : ClientRead
     }
 
-    private class Harness {
+    private class Harness(
+        /**
+         * Teardown executor for the runtime. Inline by default so the loopback
+         * tests keep the synchronous close path; a test that proves the
+         * off-caller dispatch passes a recording executor instead.
+         */
+        teardown: Executor = Executor { it.run() },
+    ) {
         val phoneIdentity = testIdentity("phone")
         val pcIdentity = testIdentity("pc")
         val trust = FakeTrust(phoneIdentity)
@@ -46,7 +56,12 @@ class BridgeRuntimeLoopbackTest {
         @Volatile
         var now = 1_000_000L
 
-        val runtime = BridgeRuntime(trust, FakeJpegEncoder { _, _ -> 100_000 }, { now })
+        val runtime = BridgeRuntime(
+            trust,
+            FakeJpegEncoder { _, _ -> 100_000 },
+            { now },
+            teardownExecutor = teardown,
+        )
         var port = 0
             private set
 
@@ -67,7 +82,7 @@ class BridgeRuntimeLoopbackTest {
             runtime.shutdown()
         }
 
-        fun connect(): LinkConnection = LinkConnection.connectTls(
+        fun connect(port: Int = this.port): LinkConnection = LinkConnection.connectTls(
             host = "127.0.0.1",
             port = port,
             identity = pcIdentity.identity,
@@ -110,12 +125,14 @@ class BridgeRuntimeLoopbackTest {
         /**
          * Completes the hello exchange and subscribe; returns the first snapshot.
          * [readPhoneHello] is false when the caller already consumed the phone
-         * hello (the phone sends exactly one).
+         * hello (the phone sends exactly one). [awaitSnapshot] false only sends
+         * the subscribe, for tests that hold the worker before the first build.
          */
         fun subscribe(
             client: LinkConnection,
             includeScreenshots: Boolean = false,
             readPhoneHello: Boolean = true,
+            awaitSnapshot: Boolean = true,
         ): SnapshotMessage? {
             if (readPhoneHello) {
                 val hello = readMatching(client) { it is HelloMessage } as? HelloMessage
@@ -129,6 +146,7 @@ class BridgeRuntimeLoopbackTest {
                 ),
             )
             client.send(SubscribeMessage(includeScreenshots = includeScreenshots, maxFps = 5, maxEvents = 500))
+            if (!awaitSnapshot) return null
             return readMatching(client) { it is SnapshotMessage } as? SnapshotMessage
         }
     }
@@ -313,6 +331,90 @@ class BridgeRuntimeLoopbackTest {
             assertFalse(harness.runtime.state.value.enabled)
         } finally {
             client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun turningTheSettingOffHandsTheSessionCloseToTheTeardownExecutor() {
+        // Issue #53 finding 1: the close joins each session sender (up to 3 s per
+        // session) and the Settings toggle calls it on the main thread. The
+        // caller must return after handing the work off, never after closing.
+        val queued = LinkedBlockingQueue<Runnable>()
+        val harness = Harness(teardown = Executor { queued.add(it) })
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.subscribe(client))
+            harness.runtime.setSettingEnabled(false)
+            // The caller already returned: nothing was sent on the caller thread.
+            assertNull(
+                "the session close must not run on the caller thread",
+                harness.readMatching(client, 400) { it is ErrorMessage },
+            )
+            val task = queued.poll(1, TimeUnit.SECONDS)
+            assertNotNull("the session close must be queued on the teardown executor", task)
+            task!!.run()
+            val error = harness.readMatching(client, 3_000) {
+                it is ErrorMessage && it.code == BridgeErrorCodes.PERMISSION_DENIED
+            } as? ErrorMessage
+            assertNotNull("running the queued teardown still revokes the session", error)
+            harness.assertClosed(client)
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun rapidStopStartDoesNotResurrectTheOrphanSnapshotWorker() {
+        // Issue #53 finding 2: stopWorkers does not join, so a worker blocked in a
+        // slow accessibility read resumed after a quick restart used to keep
+        // pumping beside the new one. The generation counter must retire it.
+        val harness = Harness()
+        var first: LinkConnection? = null
+        var second: LinkConnection? = null
+        val blocked = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val firstRead = AtomicBoolean(true)
+        val baseline = liveSnapshotThreads()
+        try {
+            harness.start()
+            harness.windows.beforeRead = {
+                if (firstRead.compareAndSet(true, false)) {
+                    blocked.countDown()
+                    // A slow accessibility read ignores interrupts: only the
+                    // generation check may retire this worker after the restart.
+                    while (release.count > 0) {
+                        try {
+                            release.await(1, TimeUnit.SECONDS)
+                        } catch (_: InterruptedException) {
+                            // keep waiting, like a blocked source read
+                        }
+                    }
+                }
+            }
+            first = harness.connect()
+            harness.subscribe(first, awaitSnapshot = false)
+            assertTrue("the snapshot worker must reach the gated read", blocked.await(5, TimeUnit.SECONDS))
+
+            // Rapid off/on while the first worker is still blocked in the read.
+            harness.runtime.stopListening()
+            assertTrue(harness.runtime.startListening(0))
+            second = harness.connect(harness.runtime.state.value.port)
+            assertNotNull(harness.subscribe(second))
+
+            release.countDown()
+            val settled = waitUntil(5_000) { liveSnapshotThreads() - baseline == 1 }
+            assertTrue(
+                "a rapid restart must leave exactly one snapshot worker, saw ${liveSnapshotThreads() - baseline}",
+                settled,
+            )
+        } finally {
+            release.countDown()
+            first?.close()
+            second?.close()
             harness.stop()
         }
     }
@@ -595,4 +697,8 @@ class BridgeRuntimeLoopbackTest {
             harness.stop()
         }
     }
+
+    /** Live threads named for the snapshot worker; the generation test counts survivors. */
+    private fun liveSnapshotThreads(): Int =
+        Thread.getAllStackTraces().keys.count { it.isAlive && it.name == "clopsie-bridge-snapshot" }
 }

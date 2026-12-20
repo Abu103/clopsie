@@ -37,6 +37,10 @@ class LinkNsdDiscovery(
 
     private var registrationListener: NsdManager.RegistrationListener? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
+
+    // Written on the caller thread, read by NSD binder callbacks: volatile so a
+    // stop is seen before the next resolve/register decision (issue #53, finding 6).
+    @Volatile
     private var running = false
     private var registeredName = ""
 

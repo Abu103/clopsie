@@ -113,9 +113,13 @@ class ScreenRecordingService : Service() {
     override fun onDestroy() {
         if (!finishing && recordingId != null) {
             stopRecording("service_destroyed")
-        } else {
-            stopInteractionCapture()
+        } else if (!finishing) {
+            // Nothing to finalize: release the capture session off main too,
+            // since stopping it can join its source threads.
             unregisterDisplayListener()
+            thread(name = "clopsie-recording-stop", isDaemon = true) {
+                stopInteractionCapture()
+            }
         }
         super.onDestroy()
     }
@@ -249,6 +253,17 @@ class ScreenRecordingService : Service() {
     private fun stopRecording(reason: String) {
         if (finishing) return
         finishing = true
+        // Teardown calls MediaRecorder.stop() and joins interaction capture (up
+        // to ~1.5 s), and the callers are the main thread (ACTION_STOP,
+        // onDestroy, the MediaProjection callback). Keep the finishing guard on
+        // the caller and run the teardown on a daemon worker, the same
+        // request-on-main, work-on-daemon split as PrivilegedRecordingService.
+        thread(name = "clopsie-recording-stop", isDaemon = true) {
+            teardownRecording(reason)
+        }
+    }
+
+    private fun teardownRecording(reason: String) {
         val interactionResult = stopInteractionCapture()
 
         val currentRecorder = recorder
@@ -326,8 +341,15 @@ class ScreenRecordingService : Service() {
                 else -> "Recording ended before it could be saved."
             }
             graph.recordingState.update(RecordingUiState.Error(message))
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            // Service lifecycle calls stay on the main thread.
+            Handler(Looper.getMainLooper()).post {
+                try {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                } catch (_: Exception) {
+                    // service may already be detached
+                }
+                stopSelf()
+            }
             return
         }
 

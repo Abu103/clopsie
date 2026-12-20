@@ -18,6 +18,7 @@ import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import org.clopsie.app.MainActivity
 import org.clopsie.app.R
@@ -139,6 +140,9 @@ class LinkService : Service() {
     override fun onDestroy() {
         lifecycle.onStopRequested()
         stopRequested = true
+        // The service scope must not outlive the service: a pending start/stop
+        // launch would keep running after onDestroy (issue #53, finding 7).
+        scope.cancel()
         thread(name = "clopsie-link-stop", isDaemon = true) {
             try {
                 runtime.stopEngine()
