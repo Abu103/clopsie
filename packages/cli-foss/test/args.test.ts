@@ -454,6 +454,27 @@ describe("parseArgs link commands", () => {
       qr,
     });
     expect(parseArgs(["link", "pair", "--qr=" + qr])).toMatchObject({ mode: "client", qr });
+    expect(parseArgs(["link", "pair", "--qr", qr, "--trust-qr-sas"])).toMatchObject({
+      mode: "client",
+      qr,
+      trustQrSas: true,
+    });
+    expect(() => parseArgs(["link", "pair", "--host", "192.168.1.5", "--code", "123456", "--trust-qr-sas"])).toThrow(
+      "--trust-qr-sas",
+    );
+    expect(() => parseArgs(["link", "pair", "--qr", "--trust-qr-sas"])).toThrow("--trust-qr-sas");
+    expect(
+      parseArgs([
+        "link",
+        "listen",
+        "--auto-accept",
+        "--max-transfer-bytes",
+        "1024",
+        "--max-pending-offers",
+        "4",
+      ]),
+    ).toMatchObject({ autoAccept: true, maxTransferBytes: 1024, maxPendingOffers: 4 });
+    expect(() => parseArgs(["link", "listen", "--max-transfer-bytes", "0"])).toThrow("--max-transfer-bytes");
     expect(() => parseArgs(["link", "pair", "--manual", "bad host", "--code", "123456"])).toThrow("--manual");
     expect(() => parseArgs(["link", "pair", "--manual", "192.168.1.9:47924", "--tailscale", "x", "--code", "123456"])).toThrow(
       "cannot be used together",

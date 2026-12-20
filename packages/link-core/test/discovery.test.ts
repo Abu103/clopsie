@@ -156,6 +156,47 @@ describe("mDNS _clopsie-link._tcp discovery", () => {
     }
   });
 
+  it("sanitizes and bounds peer-supplied TXT names and rejects control-character ids", async () => {
+    const bus = new FakeMdnsBus();
+    const advertiser = new MdnsDiscovery({ transport: new FakeMdnsTransport(bus) });
+    const browser = new MdnsDiscovery({ transport: new FakeMdnsTransport(bus) });
+    try {
+      await advertiser.advertise({
+        id: "33333333-3333-4333-8333-333333333333",
+        name: `Evil\u001b[31m\n${"x".repeat(180)}`,
+        port: 47923,
+        fingerprint: "ab".repeat(32),
+        addresses: ["192.168.1.21"],
+        hostName: "evil-test",
+      });
+      const peers = await browser.discover({ timeoutMs: 25 });
+      expect(peers).toHaveLength(1);
+      expect(peers[0].name).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+      expect(peers[0].name?.length).toBeLessThanOrEqual(130);
+      expect(peers[0].name).toContain("[31m");
+    } finally {
+      await browser.stop();
+      await advertiser.stop();
+    }
+    const bus2 = new FakeMdnsBus();
+    const badAdvertiser = new MdnsDiscovery({ transport: new FakeMdnsTransport(bus2) });
+    const badBrowser = new MdnsDiscovery({ transport: new FakeMdnsTransport(bus2) });
+    try {
+      await badAdvertiser.advertise({
+        id: "44444444-4444-4444-8444-4444444\u0007",
+        name: "Evil",
+        port: 47923,
+        fingerprint: "ab".repeat(32),
+        addresses: ["192.168.1.22"],
+        hostName: "evil-id-test",
+      });
+      expect(await badBrowser.discover({ timeoutMs: 25 })).toEqual([]);
+    } finally {
+      await badBrowser.stop();
+      await badAdvertiser.stop();
+    }
+  });
+
   it("expires stale records", async () => {
     const bus = new FakeMdnsBus();
     let now = 1_000_000;

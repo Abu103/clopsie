@@ -26,6 +26,7 @@ import type {
   SendOptions,
   SendTransferResult,
   TextMessage,
+  OfferMessage,
 } from "@clopsie/link-core";
 import { PairingError } from "@clopsie/link-core";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -977,18 +978,29 @@ describe("link discovery diagnostics and SPAKE2 CLI flags", () => {
   });
 
   it("pair client accepts --qr payload, --manual, --tailscale, and --sas", async () => {
-    const qrHarness = createHarness();
     const qrPayload =
       `clopsie://pair/v1?host=192.168.1.5&port=47923&fp=${fingerprintA}&secret=` +
       "pairing-secret-for-tests-1234567890";
+    // A self-contained QR needs SAS confirmation unless automation opts out.
+    const untrustedHarness = createHarness();
+    await expect(
+      runLinkCommand(
+        linkCommand(["link", "pair", "--qr", qrPayload, "--state-dir", stateDir]),
+        untrustedHarness.context,
+      ),
+    ).rejects.toThrow("QR pairing requires SAS confirmation");
+    expect(hasMethodCall(untrustedHarness.node, "pairWithPeer")).toBe(false);
+
+    const qrHarness = createHarness();
     expect(
       await runLinkCommand(
-        linkCommand(["link", "pair", "--qr", qrPayload, "--state-dir", stateDir]),
+        linkCommand(["link", "pair", "--qr", qrPayload, "--trust-qr-sas", "--state-dir", stateDir]),
         qrHarness.context,
       ),
     ).toBe(0);
     expect(qrHarness.node.calls.find((call) => call.method === "pairWithPeer")?.args[0]).toMatchObject({
       qr: qrPayload,
+      trustQrSas: true,
     });
 
     const manualHarness = createHarness();
@@ -1045,6 +1057,37 @@ describe("link discovery diagnostics and SPAKE2 CLI flags", () => {
       port: 47923,
     });
     expect(tailscaleHarness.output()).toContain("SAS: 654321");
+  });
+
+  it("prompts to compare the QR SAS by default and pairs when it matches", async () => {
+    const prompts: string[] = [];
+    const qrPayload =
+      `clopsie://pair/v1?host=192.168.1.5&port=47923&fp=${fingerprintA}&secret=` +
+      "pairing-secret-for-tests-1234567890";
+    const harness = createHarness(
+      (node) => {
+        node.pairWithPeer = async (options) => {
+          node.calls.push({ method: "pairWithPeer", args: [options] });
+          options.onSas?.("123456");
+          const confirmed = options.confirmSas ? await options.confirmSas("123456") : false;
+          if (!confirmed) throw new PairingError("sas_mismatch", "SAS was not confirmed");
+          return node.pairResult;
+        };
+      },
+      {
+        prompt: async (question) => {
+          prompts.push(question);
+          return "123456";
+        },
+      },
+    );
+    expect(
+      await runLinkCommand(linkCommand(["link", "pair", "--qr", qrPayload, "--state-dir", stateDir]), harness.context),
+    ).toBe(0);
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("Type the SAS shown on the phone");
+    expect(harness.output()).toContain("SAS: 123456");
+    expect(harness.output()).toContain("Paired with Pixel 9 (phone-1)");
   });
 
   it("passes --sas <digits> as expectedSas and aborts on a mismatch before reporting paired", async () => {
@@ -1199,5 +1242,98 @@ describe("link discovery diagnostics and SPAKE2 CLI flags", () => {
     expect(prompted.node.calls.find((call) => call.method === "beginPairing")?.args[0]).toMatchObject({
       confirmSas: expect.any(Function),
     });
+  });
+});
+
+describe("link receive hardening", () => {
+  it("declines incoming transfers by default, prompts interactively, and accepts with --auto-accept", async () => {
+    const fallback = createHarness();
+    expect(
+      await runLinkCommand(linkCommand(["link", "listen", "--timeout-ms", "5", "--state-dir", stateDir]), fallback.context),
+    ).toBe(0);
+    expect(fallback.options.autoAccept).toBe(false);
+
+    const auto = createHarness();
+    expect(
+      await runLinkCommand(
+        linkCommand(["link", "listen", "--auto-accept", "--timeout-ms", "5", "--state-dir", stateDir]),
+        auto.context,
+      ),
+    ).toBe(0);
+    expect(auto.options.autoAccept).toBe(true);
+
+    const prompts: string[] = [];
+    const interactive = createHarness(undefined, {
+      prompt: async (question) => {
+        prompts.push(question);
+        return "y";
+      },
+    });
+    expect(
+      await runLinkCommand(linkCommand(["link", "listen", "--timeout-ms", "5", "--state-dir", stateDir]), interactive.context),
+    ).toBe(0);
+    const decision = interactive.options.autoAccept as (
+      offer: OfferMessage,
+      device?: LinkDevice,
+    ) => Promise<boolean>;
+    expect(typeof decision).toBe("function");
+    const offer: OfferMessage = {
+      type: "offer",
+      transferId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      name: "recording.mp4",
+      size: 42,
+      sha256: "e".repeat(64),
+      kind: "file",
+    };
+    await expect(
+      decision(offer, { id: "phone-1", name: "Pixel 9", platform: "android", version: "0.2.0" }),
+    ).resolves.toBe(true);
+    expect(prompts[0]).toContain("Accept file recording.mp4 (42 bytes) from Pixel 9? [y/N]");
+  });
+
+  it("passes explicit receive caps to the node", async () => {
+    const harness = createHarness();
+    expect(
+      await runLinkCommand(
+        linkCommand([
+          "link",
+          "listen",
+          "--max-transfer-bytes",
+          "2048",
+          "--max-pending-offers",
+          "3",
+          "--timeout-ms",
+          "5",
+          "--state-dir",
+          stateDir,
+        ]),
+        harness.context,
+      ),
+    ).toBe(0);
+    expect(harness.options.maxTransferBytes).toBe(2048);
+    expect(harness.options.maxPendingOffers).toBe(3);
+  });
+
+  it("escapes control characters in discovered peer fields", async () => {
+    const harness = createHarness((node) => {
+      node.discoveredPeers = [
+        {
+          transport: "lan",
+          id: "phone\u001b]0;evil\u0007",
+          name: "Evil\u001b[31mPixel",
+          host: "192.168.1.5",
+          port: 47923,
+          serial: "SER\u0007",
+          source: "mdns",
+          lastSeenAt: 1,
+        },
+      ];
+    });
+    expect(
+      await runLinkCommand(linkCommand(["link", "devices", "--state-dir", stateDir]), harness.context),
+    ).toBe(0);
+    // Tabs separate columns; every other C0/C1 control character must be gone.
+    expect(harness.output()).not.toMatch(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/);
+    expect(harness.output()).toContain("Evil [31mPixel");
   });
 });

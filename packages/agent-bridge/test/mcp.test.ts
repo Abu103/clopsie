@@ -8,7 +8,7 @@ import {
   type JsonRpcSuccess,
   type McpToolResult,
 } from "../src/mcp-server.js";
-import { delay, setupBridge, waitFor, type BridgeFixture, type SetupBridgeOptions } from "./helpers.js";
+import { delay, phoneDevice, setupBridge, waitFor, type BridgeFixture, type SetupBridgeOptions } from "./helpers.js";
 
 const fixtures: BridgeFixture[] = [];
 const EXPECTED_TOOLS = [
@@ -277,5 +277,33 @@ describe("Agent Bridge MCP server", () => {
     expect(textOf(devicesResponse.result as McpToolResult)).toContain("Paired phones: 1");
 
     await handle.close();
+  });
+
+  it("strips control characters and bounds phone-supplied device names in text output", async () => {
+    const evilName = `Evil\u001b[31m\nPixel${"x".repeat(200)}`;
+    const fixture = await makeFixture({ mock: { device: { ...phoneDevice, name: evilName } } });
+    const evilDevice = { ...phoneDevice, name: evilName };
+    await fixture.peerStore.add({
+      device: evilDevice,
+      fingerprint: fixture.peerRecord.fingerprint,
+      pairedAt: Date.now(),
+      lastLan: { ...fixture.endpoint },
+    });
+    const server = new McpServer({ bridge: fixture.bridge, version: "0.1.0" });
+    await initialize(server);
+
+    const devices = await callTool(server, "bridge_devices");
+    const connected = await callTool(server, "bridge_connect");
+    const tap = await callTool(server, "tap", { ref: "n2" });
+    for (const result of [devices, connected, tap]) {
+      expect(result.isError, JSON.stringify(result.structuredContent)).toBe(false);
+      const text = textOf(result);
+      // Tabs and newlines are separators the formatter emits itself; no other
+      // C0/C1 control character may survive from the phone-supplied name.
+      expect(text).not.toMatch(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/);
+      expect(text.length).toBeLessThan(1200);
+    }
+    expect(textOf(devices)).toContain("Evil [31m Pixel");
+    expect(textOf(connected)).toContain("Connected to Evil [31m Pixel");
   });
 });

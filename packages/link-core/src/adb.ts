@@ -152,9 +152,28 @@ function validatePort(port: number, field: string): void {
   }
 }
 
+export const ADB_SERIAL_MAX_LENGTH = 128;
+
+/**
+ * Validate an ADB serial before it is passed as the token after `-s`.
+ *
+ * adb parses that token itself, so a serial starting with `-` (for example
+ * `-s` or `--help`) would be read as another adb option instead of a device.
+ * Control characters are also rejected so a serial cannot forge terminal
+ * output, and the length is bounded.
+ */
 function validateSerial(serial: string): void {
-  if (typeof serial !== "string" || serial.length === 0 || /[\s\u0000]/.test(serial)) {
-    throw new LinkError("adb_invalid_serial", "ADB device serial must be a non-empty string without whitespace");
+  if (typeof serial !== "string" || serial.length === 0 || serial.length > ADB_SERIAL_MAX_LENGTH) {
+    throw new LinkError(
+      "adb_invalid_serial",
+      `ADB device serial must be a non-empty string of at most ${ADB_SERIAL_MAX_LENGTH} characters`,
+    );
+  }
+  if (serial.startsWith("-")) {
+    throw new LinkError("adb_invalid_serial", "ADB device serial must not start with '-' (it would parse as an adb option)");
+  }
+  if (/[\s\u0000-\u001f\u007f-\u009f]/.test(serial)) {
+    throw new LinkError("adb_invalid_serial", "ADB device serial must not contain whitespace or control characters");
   }
 }
 

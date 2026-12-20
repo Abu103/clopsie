@@ -8,6 +8,7 @@ import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { resolve as resolvePath } from "node:path";
+import { sanitizeDisplayText } from "@clopsie/link-core";
 import {
   AgentBridge,
   type BridgeConnectOptions,
@@ -246,27 +247,29 @@ function describeTarget(target: { ref?: string; x?: number; y?: number }): strin
 
 function formatDeviceInfo(info: BridgeDeviceInfo): string[] {
   const lines: string[] = [];
-  const label = `${info.device.name} [${info.device.id}]`;
+  const label = `${sanitizeDisplayText(info.device.name)} [${sanitizeDisplayText(info.device.id)}]`;
   if (info.connected && info.connection !== null) {
     const endpoint = info.connection.endpoint;
-    let line = `- ${label} | connected via ${endpoint.kind} ${endpoint.host}:${endpoint.port}`;
-    if (endpoint.serial !== undefined) line += ` (${endpoint.serial})`;
+    let line = `- ${label} | connected via ${endpoint.kind} ${sanitizeDisplayText(endpoint.host)}:${endpoint.port}`;
+    if (endpoint.serial !== undefined) line += ` (${sanitizeDisplayText(endpoint.serial)})`;
     line += ` | ${info.connection.latencyMs} ms`;
     if (info.snapshot !== null) line += ` | ${formatSnapshotMeta(info.snapshot)}`;
     line += ` | events ${info.eventCount}`;
     if (info.screenshot !== null) line += ` | screenshot seq ${info.screenshot.seq}`;
     if (info.connection.lastRemoteError !== null) {
-      line += ` | last remote error ${info.connection.lastRemoteError.code}`;
+      line += ` | last remote error ${sanitizeDisplayText(info.connection.lastRemoteError.code, 64)}`;
     }
     lines.push(line);
   } else {
     const endpoints = [
-      ...info.endpoints.lan.map((entry) => `lan ${entry.host}:${entry.port}`),
-      ...(info.endpoints.adbSerial !== null ? [`adb ${info.endpoints.adbSerial}`] : []),
+      ...info.endpoints.lan.map((entry) => `lan ${sanitizeDisplayText(entry.host)}:${entry.port}`),
+      ...(info.endpoints.adbSerial !== null ? [`adb ${sanitizeDisplayText(info.endpoints.adbSerial)}`] : []),
     ];
     let line = `- ${label} | disconnected`;
     line += endpoints.length > 0 ? ` | endpoints: ${endpoints.join(", ")}` : " | no stored endpoints";
-    if (info.lastError !== null) line += ` | last error ${info.lastError.code}: ${info.lastError.message}`;
+    if (info.lastError !== null) {
+      line += ` | last error ${sanitizeDisplayText(info.lastError.code, 64)}: ${sanitizeDisplayText(info.lastError.message, 200)}`;
+    }
     lines.push(line);
   }
   const adbHealth = info.transportHealth.adb;
@@ -283,10 +286,12 @@ function formatDeviceInfo(info: BridgeDeviceInfo): string[] {
 }
 
 function formatDevicesListing(listing: BridgeDevicesResult): string {
-  const lines: string[] = [`Paired phones: ${listing.devices.length} | state dir: ${listing.stateDir}`];
+  const lines: string[] = [
+    `Paired phones: ${listing.devices.length} | state dir: ${sanitizeDisplayText(listing.stateDir, 260)}`,
+  ];
   const adbAvailable = listing.adb.available === null ? "unknown" : listing.adb.available ? "yes" : "no";
   lines.push(
-    `ADB: ${listing.adb.enabled ? "enabled" : "disabled"} | available: ${adbAvailable}${listing.adb.error ? ` | error: ${listing.adb.error}` : ""}`,
+    `ADB: ${listing.adb.enabled ? "enabled" : "disabled"} | available: ${adbAvailable}${listing.adb.error ? ` | error: ${sanitizeDisplayText(listing.adb.error, 200)}` : ""}`,
   );
   if (listing.devices.length === 0) {
     lines.push("No paired phones. Pair the phone first with `clopsie link pair` on this PC.");
@@ -299,9 +304,9 @@ function formatDevicesListing(listing: BridgeDevicesResult): string {
 function formatStatusText(status: BridgeStatus): string {
   const lines: string[] = [
     `Clopsie Agent Bridge ${status.server.version} | contract v${status.contractVersion} | default port ${status.defaultPort}`,
-    `PC: ${status.server.device.name} [${status.server.device.id}] | fingerprint ${status.server.fingerprint}`,
-    `State dir: ${status.server.stateDir}`,
-    `ADB: ${status.adb.enabled ? "enabled" : "disabled"} | available: ${status.adb.available === null ? "unknown" : status.adb.available ? "yes" : "no"}${status.adb.error ? ` | error: ${status.adb.error}` : ""}`,
+    `PC: ${sanitizeDisplayText(status.server.device.name)} [${sanitizeDisplayText(status.server.device.id)}] | fingerprint ${sanitizeDisplayText(status.server.fingerprint, 64)}`,
+    `State dir: ${sanitizeDisplayText(status.server.stateDir, 260)}`,
+    `ADB: ${status.adb.enabled ? "enabled" : "disabled"} | available: ${status.adb.available === null ? "unknown" : status.adb.available ? "yes" : "no"}${status.adb.error ? ` | error: ${sanitizeDisplayText(status.adb.error, 200)}` : ""}`,
     `Paired phones: ${status.devices.length} | active connections: ${status.activeConnections}`,
   ];
   if (status.devices.length === 0) {
@@ -411,12 +416,13 @@ export class McpServer {
         if (maxEvents !== undefined) options.maxEvents = maxEvents;
 
         const result = await this.bridge.connect(device, options);
-        const endpointSerial = result.endpoint.serial !== undefined ? ` (${result.endpoint.serial})` : "";
+        const endpointSerial = result.endpoint.serial !== undefined ? ` (${sanitizeDisplayText(result.endpoint.serial)})` : "";
         const snapshotText =
           result.snapshot !== null
             ? ` | snapshot seq ${result.snapshot.seq} (${result.snapshot.nodeCount} nodes)`
             : " | no snapshot yet";
-        const text = `Connected to ${result.device.name} [${result.device.id}] via ${result.transport} ${result.endpoint.host}:${result.endpoint.port}${endpointSerial} | ${result.latencyMs} ms | phone ${result.phone.device.name} (protocol ${result.phone.protocol}, capabilities ${result.phone.capabilities.join(",") || "none"})${snapshotText}`;
+        const capabilities = result.phone.capabilities.map((entry) => sanitizeDisplayText(entry, 32)).join(",");
+        const text = `Connected to ${sanitizeDisplayText(result.device.name)} [${sanitizeDisplayText(result.device.id)}] via ${result.transport} ${sanitizeDisplayText(result.endpoint.host)}:${result.endpoint.port}${endpointSerial} | ${result.latencyMs} ms | phone ${sanitizeDisplayText(result.phone.device.name)} (protocol ${result.phone.protocol}, capabilities ${capabilities || "none"})${snapshotText}`;
         return {
           content: [{ type: "text", text }],
           structuredContent: asStructured(result),
@@ -505,7 +511,7 @@ export class McpServer {
           content: [
             {
               type: "text",
-              text: `Action ok: tap ${describeTarget(target)} on ${response.device.name} (id ${response.result.id}, ${response.result.elapsedMs} ms)`,
+              text: `Action ok: tap ${describeTarget(target)} on ${sanitizeDisplayText(response.device.name)} (id ${response.result.id}, ${response.result.elapsedMs} ms)`,
             },
           ],
           structuredContent: asStructured({ device: response.device, ...response.result }),
@@ -537,7 +543,7 @@ export class McpServer {
           content: [
             {
               type: "text",
-              text: `Action ok: longPress ${describeTarget(target)} for ${durationMs} ms on ${response.device.name} (id ${response.result.id}, ${response.result.elapsedMs} ms)`,
+              text: `Action ok: longPress ${describeTarget(target)} for ${durationMs} ms on ${sanitizeDisplayText(response.device.name)} (id ${response.result.id}, ${response.result.elapsedMs} ms)`,
             },
           ],
           structuredContent: asStructured({ device: response.device, ...response.result, durationMs }),
@@ -574,7 +580,7 @@ export class McpServer {
           content: [
             {
               type: "text",
-              text: `Action ok: swipe (${x1},${y1}) -> (${x2},${y2}) in ${durationMs} ms on ${response.device.name} (id ${response.result.id}, ${response.result.elapsedMs} ms)`,
+              text: `Action ok: swipe (${x1},${y1}) -> (${x2},${y2}) in ${durationMs} ms on ${sanitizeDisplayText(response.device.name)} (id ${response.result.id}, ${response.result.elapsedMs} ms)`,
             },
           ],
           structuredContent: asStructured({ device: response.device, ...response.result, x1, y1, x2, y2, durationMs }),
@@ -611,7 +617,7 @@ export class McpServer {
           content: [
             {
               type: "text",
-              text: `Action ok: type ${JSON.stringify(text.length > 40 ? `${text.slice(0, 40)}...` : text)}${ref !== undefined ? ` into ref ${ref}` : ""} on ${response.device.name} (id ${response.result.id}, ${response.result.elapsedMs} ms)`,
+              text: `Action ok: type ${JSON.stringify(text.length > 40 ? `${text.slice(0, 40)}...` : text)}${ref !== undefined ? ` into ref ${ref}` : ""} on ${sanitizeDisplayText(response.device.name)} (id ${response.result.id}, ${response.result.elapsedMs} ms)`,
             },
           ],
           structuredContent: asStructured({ device: response.device, ...response.result, textLength: text.length, ...(ref !== undefined ? { ref } : {}) }),
@@ -643,7 +649,7 @@ export class McpServer {
           content: [
             {
               type: "text",
-              text: `Action ok: press ${key} on ${response.device.name} (id ${response.result.id}, ${response.result.elapsedMs} ms)`,
+              text: `Action ok: press ${key} on ${sanitizeDisplayText(response.device.name)} (id ${response.result.id}, ${response.result.elapsedMs} ms)`,
             },
           ],
           structuredContent: asStructured({ device: response.device, ...response.result, key }),
@@ -666,7 +672,7 @@ export class McpServer {
         const base64 = result.screenshot.data.toString("base64");
         return {
           content: [
-            { type: "text", text: `${formatScreenshotMeta(result.meta)} | device ${result.device.name}` },
+            { type: "text", text: `${formatScreenshotMeta(result.meta)} | device ${sanitizeDisplayText(result.device.name)}` },
             { type: "image", data: base64, mimeType: "image/jpeg" },
           ],
           structuredContent: asStructured({ device: result.device, ...result.meta }),
@@ -739,7 +745,9 @@ export class McpServer {
         if (result.disconnected.length === 0) {
           text = `No active connection${device !== undefined ? ` for "${device}"` : ""}. Active connections: ${result.activeConnections}.`;
         } else {
-          const names = result.disconnected.map((entry) => `${entry.name} [${entry.id}]`).join(", ");
+          const names = result.disconnected
+            .map((entry) => `${sanitizeDisplayText(entry.name)} [${sanitizeDisplayText(entry.id)}]`)
+            .join(", ");
           text = `Disconnected: ${names}. Active connections: ${result.activeConnections}.`;
         }
         return {

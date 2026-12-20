@@ -6,6 +6,7 @@ import type { DiscoveredPeer } from "./discovery.js";
 import { LinkError } from "./errors.js";
 import { isValidFingerprint, normalizeFingerprint } from "./fingerprint.js";
 import { LINK_MDNS_SERVICE, LINK_PROTOCOL_VERSION } from "./protocol.js";
+import { hasControlChars, sanitizeDisplayText } from "./text.js";
 
 export const MDNS_MULTICAST_ADDRESS = "224.0.0.251";
 export const MDNS_PORT = 5353;
@@ -511,6 +512,9 @@ export class MdnsDiscovery {
       const id = fields.id;
       const fingerprint = fields.fp;
       if (!id || !fingerprint || !isValidFingerprint(fingerprint)) continue;
+      // TXT fields are remote input: reject unusable identities instead of
+      // caching or printing control characters, and bound what is displayed.
+      if (hasControlChars(id) || id.length > 128) continue;
       const versionValue = fields.v === undefined ? LINK_PROTOCOL_VERSION : Number(fields.v);
       if (!Number.isFinite(versionValue)) continue;
       const hostEntry = this.hosts.get(canonical(srvEntry.target));
@@ -518,11 +522,12 @@ export class MdnsDiscovery {
         hostEntry && hostEntry.expiresAt > now
           ? hostEntry.address
           : normalizeDomain(srvEntry.target).replace(/\.local$/i, "");
-      if (!host || srvEntry.port <= 0 || srvEntry.port > 65535) continue;
+      if (!host || hasControlChars(host) || host.length > 255) continue;
+      if (srvEntry.port <= 0 || srvEntry.port > 65535) continue;
       const dedupeKey = `${id}\u0000${host}\u0000${srvEntry.port}`;
       if (seen.has(dedupeKey)) continue;
       seen.add(dedupeKey);
-      const name = fields.name && fields.name.length > 0 ? fields.name : id;
+      const name = sanitizeDisplayText(fields.name ?? "", 128) || id;
       results.push({
         transport: "lan",
         id,

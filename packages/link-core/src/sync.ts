@@ -2,9 +2,9 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdir, open, stat, unlink } from "node:fs/promises";
+import { mkdir, open, stat, statfs, unlink } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { deferred, withTimeout, type Deferred } from "./async.js";
 import { validateControlMessage } from "./control.js";
@@ -41,6 +41,34 @@ import {
 
 function toError(value: unknown): Error {
   return value instanceof Error ? value : new LinkError("unknown_error", String(value));
+}
+
+/** Default cap for a single incoming transfer (1 GiB) when the receiver sets none. */
+export const LINK_DEFAULT_MAX_TRANSFER_BYTES = 1024 * 1024 * 1024;
+/** Default number of incoming offers that may be in flight at once. */
+export const LINK_DEFAULT_MAX_PENDING_OFFERS = 8;
+/** Free space kept untouched on the destination volume when admitting a transfer. */
+export const LINK_DEFAULT_MIN_FREE_DISK_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Free bytes on the volume holding `path`, or null when it cannot be measured.
+ * The destination directory may not exist yet, so walk up to the nearest
+ * existing ancestor before giving up.
+ */
+async function availableDiskBytes(path: string): Promise<number | null> {
+  let current = resolve(path);
+  for (let depth = 0; depth < 32; depth += 1) {
+    try {
+      const stats = await statfs(current);
+      return stats.bavail * stats.bsize;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null;
+      const parent = dirname(current);
+      if (parent === current) return null;
+      current = parent;
+    }
+  }
+  return null;
 }
 
 /** Validated framed stream over any duplex socket or test stream. */
@@ -294,6 +322,12 @@ export interface SyncSessionOptions {
   remoteDevice?: LinkDevice;
   autoAccept?: boolean | ((offer: OfferMessage, remoteDevice?: LinkDevice) => boolean | Promise<boolean>);
   maxTransferBytes?: number;
+  /** Maximum incoming offers held open at once (default 8). */
+  maxPendingOffers?: number;
+  /** Free space kept untouched on the destination volume (default 64 MiB). */
+  minFreeDiskBytes?: number;
+  /** Free-space probe override, mainly for tests; defaults to statfs(destinationDir). */
+  freeDiskBytes?: () => Promise<number>;
   ledger?: TransferLedger;
   onText?: (message: TextMessage) => void;
   onTransfer?: (event: CompletedTransferEvent) => void;
@@ -370,6 +404,8 @@ export class SyncSession {
   private readonly chunkSize: number;
   private readonly controlTimeoutMs: number;
   private readonly maxTransferBytes: number;
+  private readonly maxPendingOffers: number;
+  private readonly minFreeDiskBytes: number;
   private readonly now: () => number;
   private readonly outgoing = new Map<string, OutgoingTransfer>();
   private readonly incoming = new Map<string, IncomingTransfer>();
@@ -393,7 +429,9 @@ export class SyncSession {
     this.remoteDevice = options.remoteDevice;
     this.now = options.now ?? (() => Date.now());
     this.controlTimeoutMs = options.controlTimeoutMs ?? 60_000;
-    this.maxTransferBytes = options.maxTransferBytes ?? Number.MAX_SAFE_INTEGER;
+    this.maxTransferBytes = options.maxTransferBytes ?? LINK_DEFAULT_MAX_TRANSFER_BYTES;
+    this.maxPendingOffers = options.maxPendingOffers ?? LINK_DEFAULT_MAX_PENDING_OFFERS;
+    this.minFreeDiskBytes = options.minFreeDiskBytes ?? LINK_DEFAULT_MIN_FREE_DISK_BYTES;
     const chunkSize = options.chunkSize ?? LINK_DEFAULT_CHUNK_SIZE;
     if (!Number.isInteger(chunkSize) || chunkSize < 1 || chunkSize > LINK_MAX_BINARY_DATA) {
       throw new LinkError("invalid_chunk_size", `chunkSize must be between 1 and ${LINK_MAX_BINARY_DATA}`);
@@ -724,7 +762,18 @@ export class SyncSession {
       await sendReject("transfer_too_large");
       return;
     }
-    const decision = this.options.autoAccept ?? true;
+    if (this.incoming.size >= this.maxPendingOffers) {
+      await sendReject("too_many_pending_offers");
+      return;
+    }
+    const freeBytes = this.options.freeDiskBytes
+      ? await this.options.freeDiskBytes().catch(() => null)
+      : await availableDiskBytes(this.options.destinationDir);
+    if (freeBytes !== null && freeBytes < offer.size + this.minFreeDiskBytes) {
+      await sendReject("insufficient_space");
+      return;
+    }
+    const decision = this.options.autoAccept ?? false;
     let accepted = true;
     try {
       accepted = typeof decision === "function" ? await decision(offer, this.remoteDevice) : decision;

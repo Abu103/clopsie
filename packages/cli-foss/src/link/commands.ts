@@ -11,6 +11,7 @@ import {
   diagnoseDiscovery,
   LINK_DEFAULT_PORT,
   MdnsDiscovery,
+  sanitizeDisplayText,
   SubnetSweepDiscovery,
   TailscaleDiscovery,
   type DiscoverOptions,
@@ -26,6 +27,7 @@ import {
   type LinkTextEvent,
   type LinkTransferEvent,
   type MdnsDiscoveryService,
+  type OfferMessage,
   type PairedPeerRecord,
   type PairingCode,
   type PairWithPeerOptions,
@@ -229,17 +231,44 @@ async function defaultCreateNode(
   });
 }
 
+/**
+ * Decide how incoming offers are handled. Interactive CLI sessions ask for
+ * every offer unless --auto-accept was given; non-interactive runs decline by
+ * default so a peer cannot push files without a human or an explicit flag.
+ */
+function resolveAutoAccept(
+  command: LinkCommand,
+  context: LinkCommandContext,
+): LinkNodeOptions["autoAccept"] {
+  const explicit = (command as { autoAccept?: boolean }).autoAccept === true;
+  if (explicit) return true;
+  if (!canPromptInteractively(context)) return false;
+  return async (offer: OfferMessage, remoteDevice?: LinkDevice) => {
+    const kind = offer.kind === "bundle-member" ? "bundle member" : "file";
+    const from = remoteDevice ? ` from ${display(remoteDevice.name)}` : "";
+    const answer = await promptLine(
+      context,
+      `Accept ${kind} ${display(offer.name)} (${offer.size} bytes)${from}? [y/N] `,
+    );
+    return answer !== null && /^y(es)?$/i.test(answer.trim());
+  };
+}
+
 async function createNodeForCommand(command: LinkCommand, context: LinkCommandContext): Promise<LinkNodeLike> {
   const stateDir = resolveStateDir(command, context);
   const destinationDir = resolveDestinationDir(destinationFor(command), context);
   const device = await resolveDevice(stateDir, context.platform ?? process.platform);
   const reversePort = (command as { reversePort?: number }).reversePort;
+  const maxTransferBytes = (command as { maxTransferBytes?: number }).maxTransferBytes;
+  const maxPendingOffers = (command as { maxPendingOffers?: number }).maxPendingOffers;
   const options: LinkNodeOptions = {
     device,
     stateDir,
     destinationDir,
-    autoAccept: true,
+    autoAccept: resolveAutoAccept(command, context),
     ...(reversePort === undefined ? {} : { adb: { reversePort } }),
+    ...(maxTransferBytes === undefined ? {} : { maxTransferBytes }),
+    ...(maxPendingOffers === undefined ? {} : { maxPendingOffers }),
   };
   if (context.createNode) return await context.createNode(options);
   return defaultCreateNode(options, context, command);
@@ -373,10 +402,15 @@ function createPairedWaiter(node: LinkNodeLike, timeoutMs: number, signal: Abort
 
 function formatTransferLine(event: LinkTransferEvent): string {
   const kind = event.offer.kind === "bundle-member" ? "bundle member" : "file";
-  const bundle = event.bundleId ? ` [bundle ${event.bundleId}]` : "";
-  const peer = event.peerId ? ` from ${event.peerId}` : "";
+  const bundle = event.bundleId ? ` [bundle ${display(event.bundleId)}]` : "";
+  const peer = event.peerId ? ` from ${display(event.peerId)}` : "";
   const transport = event.transport ? ` via ${event.transport}` : "";
-  return `Received ${kind} ${event.offer.name} (${event.offer.size} bytes) -> ${event.path}${bundle}${peer}${transport}`;
+  return `Received ${kind} ${display(event.offer.name)} (${event.offer.size} bytes) -> ${event.path}${bundle}${peer}${transport}`;
+}
+
+/** Peer-supplied text is untrusted: strip control characters and bound it. */
+function display(value: string | undefined, maxLength = 128): string {
+  return sanitizeDisplayText(value ?? "", maxLength);
 }
 
 function printPullResult(context: LinkCommandContext, result: PullResult): void {
@@ -438,7 +472,10 @@ function attachListenPrinters(node: LinkNodeLike, context: LinkCommandContext): 
     write(context, `Transfer cancelled: ${event.transferId} (${event.reason})\n`);
   });
   node.on("paired", (peer: PairedPeerRecord) => {
-    write(context, `Paired with ${peer.device.name} (${peer.device.id})\nFingerprint: ${peer.fingerprint}\n`);
+    write(
+      context,
+      `Paired with ${display(peer.device.name)} (${display(peer.device.id)})\nFingerprint: ${display(peer.fingerprint, 64)}\n`,
+    );
   });
   node.on("linkError", (error: Error) => {
     writeError(context, `Link error: ${errorMessage(error)}\n`);
@@ -463,18 +500,24 @@ async function runStatus(command: Extract<LinkCommand, { action: "status" }>, co
       );
       return 0;
     }
-    write(context, `Device: ${status.device.name} (${status.device.id}) [${status.device.platform} ${status.device.version}]\n`);
-    write(context, `Fingerprint: ${status.fingerprint}\n`);
-    write(context, `State dir: ${node.stateDir}\n`);
     write(
       context,
-      `Listening: ${status.listening ? `${status.listening.host}:${status.listening.port}` : "not listening"}\n`,
+      `Device: ${display(status.device.name)} (${display(status.device.id)}) [${status.device.platform} ${display(status.device.version, 64)}]\n`,
+    );
+    write(context, `Fingerprint: ${display(status.fingerprint, 64)}\n`);
+    write(context, `State dir: ${display(node.stateDir, 200)}\n`);
+    write(
+      context,
+      `Listening: ${status.listening ? `${display(status.listening.host)}:${status.listening.port}` : "not listening"}\n`,
     );
     write(context, `Paired peers (${status.pairedPeers.length}):\n`);
     for (const peer of status.pairedPeers) {
-      const lan = peer.lastLan ? ` lan=${peer.lastLan.host}:${peer.lastLan.port}` : "";
-      const adb = peer.adbSerial ? ` adb=${peer.adbSerial}` : "";
-      write(context, `- ${peer.device.name} (${peer.device.id}) fingerprint=${peer.fingerprint}${lan}${adb}\n`);
+      const lan = peer.lastLan ? ` lan=${display(peer.lastLan.host)}:${peer.lastLan.port}` : "";
+      const adb = peer.adbSerial ? ` adb=${display(peer.adbSerial)}` : "";
+      write(
+        context,
+        `- ${display(peer.device.name)} (${display(peer.device.id)}) fingerprint=${display(peer.fingerprint, 64)}${lan}${adb}\n`,
+      );
     }
     const adbText =
       transportAvailability.adb.available === null
@@ -484,7 +527,7 @@ async function runStatus(command: Extract<LinkCommand, { action: "status" }>, co
           : "unavailable";
     write(
       context,
-      `Transport availability: adb=${adbText}${status.adbError ? ` (${status.adbError})` : ""}, lan=${transportAvailability.lan.available ? "available" : "unknown"}\n`,
+      `Transport availability: adb=${adbText}${status.adbError ? ` (${display(status.adbError, 200)})` : ""}, lan=${transportAvailability.lan.available ? "available" : "unknown"}\n`,
     );
     write(
       context,
@@ -498,7 +541,7 @@ async function runStatus(command: Extract<LinkCommand, { action: "status" }>, co
       context,
       `Last selection: ${
         status.lastSelection
-          ? `${status.lastSelection.peerId} via ${status.lastSelection.kind}: ${status.lastSelection.reason}${status.lastSelection.sticky ? " (sticky)" : ""}`
+          ? `${display(status.lastSelection.peerId)} via ${status.lastSelection.kind}: ${display(status.lastSelection.reason, 200)}${status.lastSelection.sticky ? " (sticky)" : ""}`
           : "none"
       }\n`,
     );
@@ -515,7 +558,7 @@ function formatDiscoverySourceList(sources: readonly DiscoverySourceResult[]): s
   return sources
     .map((entry) => {
       if (entry.skipped) return `${entry.source}=skipped`;
-      if (!entry.ok) return `${entry.source}=error(${entry.error ?? "failed"})`;
+      if (!entry.ok) return `${entry.source}=error(${display(entry.error ?? "failed", 120)})`;
       return `${entry.source}=${entry.count}`;
     })
     .join(", ");
@@ -561,15 +604,16 @@ async function runDevices(command: Extract<LinkCommand, { action: "devices" }>, 
       write(context, "No peers found.\n");
     } else {
       for (const peer of peers) {
-        const label = peer.name ?? peer.id ?? peer.serial ?? peer.host;
-        const fingerprint = peer.fingerprint ? `fingerprint=${peer.fingerprint}` : "fingerprint=(unknown)";
-        const serial = peer.serial ? `\tserial=${peer.serial}` : "";
+        const host = display(peer.host);
+        const label = display(peer.name) || display(peer.id) || display(peer.serial) || host;
+        const fingerprint = peer.fingerprint ? `fingerprint=${display(peer.fingerprint)}` : "fingerprint=(unknown)";
+        const serial = peer.serial ? `\tserial=${display(peer.serial)}` : "";
         const manual = peer.manual ? "\tmanual" : "";
         const sourceLabel = peer.sources && peer.sources.length > 0 ? peer.sources.join("+") : peer.source ?? "";
-        const source = sourceLabel ? `\tsource=${sourceLabel}` : "";
+        const source = sourceLabel ? `\tsource=${display(sourceLabel, 64)}` : "";
         const latency = peer.latencyMs !== undefined ? `\tlatency=${Math.round(peer.latencyMs)}ms` : "";
         const hint = peer.hint && !peer.identityVerified ? "\thint" : "";
-        write(context, `${peer.transport}\t${label}\t${peer.host}:${peer.port}\t${fingerprint}${serial}${manual}${source}${latency}${hint}\n`);
+        write(context, `${peer.transport}\t${label}\t${host}:${peer.port}\t${fingerprint}${serial}${manual}${source}${latency}${hint}\n`);
       }
     }
     if (command.explain && report) {
@@ -638,7 +682,10 @@ async function runPairHost(command: Extract<LinkCommand, { action: "pair"; mode:
     if (outcome.status === "aborted") throw new Error("pairing cancelled");
     if (outcome.status === "timeout") throw new Error(`pairing timed out after ${timeoutMs} ms`);
     const peer = outcome.peer;
-    write(context, `Paired with ${peer.device.name} (${peer.device.id})\nFingerprint: ${peer.fingerprint}\n`);
+    write(
+      context,
+      `Paired with ${display(peer.device.name)} (${display(peer.device.id)})\nFingerprint: ${display(peer.fingerprint, 64)}\n`,
+    );
     return 0;
   } finally {
     stop.cleanup();
@@ -650,6 +697,15 @@ async function runPairClient(command: Extract<LinkCommand, { action: "pair"; mod
   return withNode(command, context, async (node) => {
     const expectedSas = typeof command.sas === "string" ? command.sas : undefined;
     const wantsInteractiveConfirm = expectedSas === undefined && canPromptInteractively(context);
+    const trustQrSas = command.trustQrSas === true;
+    // A QR payload is self-contained, so a substituted QR passes every crypto
+    // check by itself. Unless the SAS is compared out of band (typed SAS or an
+    // interactive prompt), QR pairing must be an explicit automation opt-in.
+    if (command.qr !== undefined && expectedSas === undefined && !wantsInteractiveConfirm && !trustQrSas) {
+      throw new Error(
+        "QR pairing requires SAS confirmation: compare the SAS with the phone and pass --sas <digits>, or pass --trust-qr-sas for unattended pairing",
+      );
+    }
     const options: PairWithPeerOptions = {
       ...(command.code === undefined ? {} : { code: command.code }),
       ...(command.qr === undefined ? {} : { qr: command.qr }),
@@ -667,6 +723,7 @@ async function runPairClient(command: Extract<LinkCommand, { action: "pair"; mod
             confirmSas: async (sas: string) => confirmSasWithPrompt(context, sas),
           }
         : {}),
+      ...(trustQrSas ? { trustQrSas: true } : {}),
     };
     if (command.host !== undefined) {
       options.host = command.host;
@@ -681,7 +738,10 @@ async function runPairClient(command: Extract<LinkCommand, { action: "pair"; mod
       options.manual = command.manual;
     }
     const record = await node.pairWithPeer(options);
-    write(context, `Paired with ${record.device.name} (${record.device.id})\nFingerprint: ${record.fingerprint}\n`);
+    write(
+      context,
+      `Paired with ${display(record.device.name)} (${display(record.device.id)})\nFingerprint: ${display(record.fingerprint, 64)}\n`,
+    );
     return 0;
   });
 }
@@ -735,13 +795,13 @@ async function runWatch(command: Extract<LinkCommand, { action: "watch" }>, cont
                 } else if (command.once) {
                   write(
                     context,
-                    `No peer-initiated offers or texts from ${peer.device.name} (${peer.device.id}). Link v1 pull is peer-initiated; the peer must push offers on connect.\n`,
+                    `No peer-initiated offers or texts from ${display(peer.device.name)} (${display(peer.device.id)}). Link v1 pull is peer-initiated; the peer must push offers on connect.\n`,
                   );
                 }
               } catch (error) {
                 writeError(
                   context,
-                  `Pull from ${peer.device.name} (${peer.device.id}) failed: ${errorMessage(error)}\n`,
+                  `Pull from ${display(peer.device.name)} (${display(peer.device.id)}) failed: ${errorMessage(error)}\n`,
                 );
               }
             }
