@@ -174,22 +174,17 @@ class BridgeSession(
         if (!closed.compareAndSet(false, true)) return
         running.set(false)
         subscribeMessage.set(null)
-        // Give the sender a short window to deliver queued control frames (error,
-        // action.result) before the socket goes away; bounded, never unbounded.
-        var drainedAttempts = 0
-        while (fifo.isNotEmpty() && drainedAttempts < CLOSE_DRAIN_ATTEMPTS) {
+        // The send loop flushes everything already queued (a final error or
+        // action.result) before it exits. Wait for it, bounded, so the frames go
+        // out before the socket closes instead of racing a sleep.
+        val sender = sendThread
+        if (sender != null && sender !== Thread.currentThread()) {
+            sender.interrupt() // wake the poll; the flush still runs
             try {
-                Thread.sleep(CLOSE_DRAIN_STEP_MS)
+                sender.join(CLOSE_JOIN_TIMEOUT_MS)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
-                break
             }
-            drainedAttempts++
-        }
-        if (fifo.isNotEmpty()) {
-            // A stalled writer must not hold the session open; the frames it never
-            // delivered belong to a connection that is going away anyway.
-            fifo.clear()
         }
         try {
             control?.close()
@@ -346,6 +341,20 @@ class BridgeSession(
             Thread.currentThread().interrupt()
         } catch (error: Exception) {
             host.onSessionError(this, "internal", error.message ?: error.javaClass.simpleName)
+        } finally {
+            // Deliver control frames queued just before the close (a final error or
+            // action.result) so the peer reads them before the socket goes away.
+            val interrupted = Thread.interrupted()
+            try {
+                while (true) {
+                    val item = fifo.poll() ?: break
+                    writeFrame(item)
+                }
+            } catch (_: Exception) {
+                // The socket is gone; nothing more can be delivered.
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt()
+            }
         }
     }
 
@@ -528,8 +537,7 @@ class BridgeSession(
         const val REPEAT_SUBSCRIBE_MIN_INTERVAL_MS = 1_000L
         const val ON_DEMAND_CAPTURE_MIN_INTERVAL_MS = 500L
         const val ACTION_MIN_INTERVAL_MS = 100L
-        private const val CLOSE_DRAIN_ATTEMPTS = 25
-        private const val CLOSE_DRAIN_STEP_MS = 10L
+        private const val CLOSE_JOIN_TIMEOUT_MS = 3_000L
         private val THREAD_COUNTER = AtomicInteger()
     }
 }

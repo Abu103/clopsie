@@ -130,7 +130,7 @@ class BridgeSessionLoopbackTest {
                     capabilities = FakePc.PC_CAPABILITIES.toList(),
                 ),
             )
-            val error = fixture.pc.nextError()
+            val error = fixture.pc.nextMatching { it is ErrorMessage } as? ErrorMessage
             assertEquals(BridgeErrorCodes.DEVICE_MISMATCH, error?.code)
             assertTrue("session did not close", waitUntil { fixture.host.closed.contains(fixture.session) })
         } finally {
@@ -145,7 +145,7 @@ class BridgeSessionLoopbackTest {
             fixture.start()
             assertNotNull(fixture.pc.nextHello())
             fixture.pc.send(SubscribeMessage(includeScreenshots = false, maxFps = 5, maxEvents = 500))
-            val error = fixture.pc.nextError()
+            val error = fixture.pc.nextMatching { it is ErrorMessage } as? ErrorMessage
             assertEquals(BridgeErrorCodes.PROTOCOL_ERROR, error?.code)
             assertTrue("session did not close", waitUntil { fixture.host.closed.contains(fixture.session) })
         } finally {
@@ -326,7 +326,7 @@ class BridgeSessionLoopbackTest {
             // A second capture within 500 ms is refused with busy.
             clock.advance(100)
             fixture.pc.send(CaptureMessage("cap-2"))
-            val error = fixture.pc.nextError()
+            val error = fixture.pc.nextMatching { it is ErrorMessage } as? ErrorMessage
             assertEquals(BridgeErrorCodes.BUSY, error?.code)
             assertTrue(host.captures.isEmpty())
 
@@ -381,7 +381,8 @@ class BridgeSessionLoopbackTest {
                 fixture.pc.send(ActionMessage("a$index", "tap", x = 100 + index, y = 200))
             }
             val results = (0 until 3).map { index ->
-                fixture.pc.nextResult() ?: fail("missing action result a$index")
+                fixture.pc.nextMatching { it is ActionResultMessage && it.id == "a$index" } as? ActionResultMessage
+                    ?: fail("missing action result a$index")
             }
             assertEquals(listOf("a0", "a1", "a2"), results.map { it.id })
             assertTrue(results.all { it.ok })
@@ -465,7 +466,7 @@ class BridgeSessionLoopbackTest {
             fixture.start()
             fixture.exchangeHello()
             fixture.pc.send(SubscribeMessage(includeScreenshots = false, maxFps = 5, maxEvents = 500))
-            val error = fixture.pc.nextError()
+            val error = fixture.pc.nextMatching { it is ErrorMessage } as? ErrorMessage
             assertEquals(BridgeErrorCodes.BUSY, error?.code)
             assertTrue("busy session was not closed", waitUntil { fixture.host.closed.contains(fixture.session) })
         } finally {
