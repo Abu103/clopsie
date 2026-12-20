@@ -79,3 +79,10 @@ dependencies {
 
     add("baselineProfile", project(":benchmark"))
 }
+
+// Temporary CI diagnostics: full exception traces for unit test failures.
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    testLogging {
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
+}
