@@ -17,11 +17,13 @@ import {
   type McpToolResult,
 } from "../src/mcp-server.js";
 import { DEFAULT_SENSITIVE_PACKAGES } from "../src/safety.js";
+import { BRIDGE_DEFAULT_CAPABILITIES, BRIDGE_V1_2_CAPABILITIES } from "../src/protocol.js";
 import {
   delay,
   makeTempDir,
   removeDir,
   setupBridge,
+  waitFor,
   type BridgeFixture,
   type SetupBridgeOptions,
 } from "./helpers.js";
@@ -380,5 +382,99 @@ describe("issue 61 PC-side action limits", () => {
     });
     expect(plain.bridge.status().rateLimit).toBeNull();
     expect(plain.bridge.status().sensitivePackages).toEqual([]);
+  });
+});
+
+describe("issue 75 v1.2 safety audit", () => {
+  const V12_MOCK_CAPABILITIES = [...BRIDGE_DEFAULT_CAPABILITIES, ...BRIDGE_V1_2_CAPABILITIES];
+
+  async function connectedEye(options: SetupBridgeOptions = {}): Promise<BridgeFixture> {
+    const fixture = await makeFixture({
+      ...options,
+      mock: { capabilities: V12_MOCK_CAPABILITIES, ...options.mock },
+      bridge: { eye: { settleQuietMs: 20, settleTimeoutMs: 200 }, ...options.bridge },
+    });
+    await fixture.bridge.connect();
+    await fixture.bridge.eyeStart();
+    await waitFor(
+      () => {
+        try {
+          return fixture.bridge.eyeState().state.revision > 0;
+        } catch {
+          return false;
+        }
+      },
+      3000,
+      "Eye state",
+    );
+    return fixture;
+  }
+
+  it("refuses launchApp into a sensitive package from a normal screen and audits refused", async () => {
+    const fixture = await connectedEye();
+    await expect(
+      fixture.bridge.eyeAct(undefined, { action: "launchApp", package: "com.android.settings" }),
+    ).rejects.toMatchObject({
+      code: "package_denied",
+      details: { package: "com.android.settings", action: "launchApp" },
+    });
+    expect(fixture.mock.receivedActions).toHaveLength(0);
+    const entries = await waitForAudit(
+      fixture.bridge,
+      (all) => all.some((entry) => entry.phase === "refused" && entry.code === "package_denied"),
+    );
+    const refused = entries.find((entry) => entry.phase === "refused" && entry.code === "package_denied");
+    expect(refused).toBeDefined();
+    if (refused !== undefined && refused.phase === "refused") {
+      expect(refused.action).toBe("launchApp");
+      expect(refused.target).toEqual({ package: "com.android.settings" });
+    }
+  });
+
+  it("records v1.2 audit targets with URL origin only, launch package, and shade mode", async () => {
+    const fixture = await connectedEye();
+    const url = "https://example.com:8443/secret/path?token=abc123#private";
+    await fixture.bridge.eyeAct(undefined, { action: "openUrl", url, settleTimeoutMs: 50 });
+    await fixture.bridge.eyeAct(undefined, {
+      action: "launchApp",
+      package: "com.example.launcher",
+      settleTimeoutMs: 50,
+    });
+    await fixture.bridge.eyeAct(undefined, {
+      action: "notificationShade",
+      mode: "open",
+      settleTimeoutMs: 50,
+    });
+    const entries = await waitForAudit(
+      fixture.bridge,
+      (all) =>
+        all.filter(
+          (entry) =>
+            entry.phase === "sent" &&
+            (entry.action === "openUrl" ||
+              entry.action === "launchApp" ||
+              entry.action === "notificationShade"),
+        ).length >= 3,
+    );
+    const sent = entries.filter((entry) => entry.phase === "sent");
+    const urlEntry = sent.find((entry) => entry.action === "openUrl");
+    const launchEntry = sent.find((entry) => entry.action === "launchApp");
+    const shadeEntry = sent.find((entry) => entry.action === "notificationShade");
+    expect(urlEntry).toBeDefined();
+    expect(launchEntry).toBeDefined();
+    expect(shadeEntry).toBeDefined();
+    if (urlEntry !== undefined && urlEntry.phase === "sent") {
+      expect(urlEntry.target).toEqual({ urlOrigin: "https://example.com:8443" });
+    }
+    if (launchEntry !== undefined && launchEntry.phase === "sent") {
+      expect(launchEntry.target).toEqual({ package: "com.example.launcher" });
+    }
+    if (shadeEntry !== undefined && shadeEntry.phase === "sent") {
+      expect(shadeEntry.target).toEqual({ mode: "open" });
+    }
+    const serialized = JSON.stringify(entries);
+    expect(serialized).not.toContain("secret");
+    expect(serialized).not.toContain("token");
+    expect(serialized).not.toContain("private");
   });
 });

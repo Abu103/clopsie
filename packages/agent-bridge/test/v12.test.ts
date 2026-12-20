@@ -185,7 +185,7 @@ describe("Agent Bridge v1.2 wire validation", () => {
     });
 
     const actions: EyeActInput[] = [
-      { action: "launchApp", package: "com.android.settings" },
+      { action: "launchApp", package: "com.example.launcher" },
       { action: "openUrl", url: "https://example.com/path?q=1" },
       { action: "notificationShade", mode: "open" },
       { action: "imeAction" },
@@ -205,11 +205,13 @@ describe("Agent Bridge v1.2 wire validation", () => {
       bridge: { eye: { settleQuietMs: 20, settleTimeoutMs: 200 } },
     });
     const error = await fixture.bridge
-      .eyeAct(undefined, { action: "launchApp", package: "com.android.settings" })
+      .eyeAct(undefined, { action: "launchApp", package: "com.example.launcher" })
       .catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(BridgeError);
-    expect((error as BridgeError).code).toBe("invalid_argument");
+    expect((error as BridgeError).code).toBe("unsupported");
+    expect((error as BridgeError).reason).toBe("launch-app");
     expect((error as BridgeError).message).toContain("launch-app");
+    expect((error as BridgeError).hint).toMatch(/launch-app/);
     expect(fixture.mock.receivedActions).toHaveLength(0);
   });
 
