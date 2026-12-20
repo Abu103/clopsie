@@ -23,9 +23,14 @@ import kotlin.concurrent.thread
  * socket loopback tests; these seams keep the protocol logic JVM-only.
  */
 
-/** A blocking byte pipe with close semantics; the loopback transport behind the session. */
-class TestPipe : InputStream(), OutputStream {
-    private val lock = Any()
+/**
+ * A blocking byte pipe with close semantics; the loopback transport behind the
+ * session. InputStream and OutputStream are both abstract classes, so the pipe
+ * core stands alone and hands out the two stream views. The lock is a
+ * java.lang.Object so wait/notify resolve on the Kotlin side.
+ */
+class BytePipe {
+    private val lock = Object()
     private val data = ArrayList<Byte>()
     private var writerClosed = false
     private var readerClosed = false
@@ -40,58 +45,6 @@ class TestPipe : InputStream(), OutputStream {
 
     fun resume() = synchronized(lock) {
         paused = false
-        lock.notifyAll()
-    }
-
-    private fun awaitUnpaused() {
-        synchronized(lock) {
-            while (paused) {
-                lock.wait()
-            }
-        }
-    }
-
-    override fun read(): Int = synchronized(lock) {
-        while (data.isEmpty() && !writerClosed) {
-            lock.wait()
-        }
-        if (data.isEmpty()) return -1
-        data.removeAt(0)
-    }
-
-    override fun read(b: ByteArray, off: Int, len: Int): Int = synchronized(lock) {
-        while (data.isEmpty() && !writerClosed) {
-            lock.wait()
-        }
-        if (data.isEmpty()) return -1
-        val count = minOf(len, data.size)
-        for (index in 0 until count) {
-            b[off + index] = data.removeAt(0)
-        }
-        return count
-    }
-
-    private fun ensureWritable() {
-        if (readerClosed) throw java.io.IOException("pipe reader closed")
-    }
-
-    override fun write(value: Int) = synchronized(lock) {
-        ensureWritable()
-        while (paused && !readerClosed) {
-            lock.wait()
-        }
-        ensureWritable()
-        data.add(value.toByte())
-        lock.notifyAll()
-    }
-
-    override fun write(b: ByteArray, off: Int, len: Int) = synchronized(lock) {
-        ensureWritable()
-        while (paused && !readerClosed) {
-            lock.wait()
-        }
-        ensureWritable()
-        repeat(len) { index -> data.add(b[off + index]) }
         lock.notifyAll()
     }
 
@@ -110,15 +63,63 @@ class TestPipe : InputStream(), OutputStream {
         closeRead()
     }
 
-    override fun close() = closeBoth()
+    fun inputStream(): InputStream = object : InputStream() {
+        override fun read(): Int = synchronized(lock) {
+            while (data.isEmpty() && !writerClosed) {
+                lock.wait()
+            }
+            if (data.isEmpty()) return -1
+            data.removeAt(0).toInt() and 0xFF
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int = synchronized(lock) {
+            while (data.isEmpty() && !writerClosed) {
+                lock.wait()
+            }
+            if (data.isEmpty()) return -1
+            val count = minOf(len, data.size)
+            for (index in 0 until count) {
+                b[off + index] = data.removeAt(0)
+            }
+            return count
+        }
+    }
+
+    fun outputStream(): OutputStream = object : OutputStream() {
+        override fun write(value: Int) = synchronized(lock) {
+            ensureWritable()
+            while (paused && !readerClosed) {
+                lock.wait()
+            }
+            ensureWritable()
+            data.add(value.toByte())
+            lock.notifyAll()
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) = synchronized(lock) {
+            ensureWritable()
+            while (paused && !readerClosed) {
+                lock.wait()
+            }
+            ensureWritable()
+            repeat(len) { index -> data.add(b[off + index]) }
+            lock.notifyAll()
+        }
+    }
+
+    private fun ensureWritable() {
+        if (readerClosed) throw java.io.IOException("pipe reader closed")
+    }
 }
 
 /** A scripted fake PC: validates every phone frame with the strict PC-side rules. */
 class FakePc(
-    private val inbound: TestPipe,
-    private val outbound: TestPipe,
+    readFrom: BytePipe,
+    writeTo: BytePipe,
     private val peerCapabilities: Set<String> = PC_CAPABILITIES,
 ) {
+    private val inbound = readFrom.inputStream()
+    private val outbound = writeTo.outputStream()
     val received = LinkedBlockingQueue<BridgeMessage>()
     val validationErrors = mutableListOf<String>()
 
@@ -174,10 +175,9 @@ class FakePc(
         return null
     }
 
+    /** Stops the reader; the owning fixture closes the pipes so blocked reads end. */
     fun close() {
         closed = true
-        outbound.closeWrite()
-        inbound.closeRead()
     }
 
     companion object {
@@ -233,12 +233,12 @@ class SessionFixture(
     clock: () -> Long = { System.currentTimeMillis() },
     peer: PairedPeer = testPeer(),
 ) {
-    val phoneToPc = TestPipe()
-    val pcToPhone = TestPipe()
+    val phoneToPc = BytePipe()
+    val pcToPhone = BytePipe()
     val pc = FakePc(phoneToPc, pcToPhone, pcCapabilities)
     val session = BridgeSession(
-        input = pcToPhone,
-        output = phoneToPc,
+        input = pcToPhone.inputStream(),
+        output = phoneToPc.outputStream(),
         peer = peer,
         localDevice = testPhoneDevice(),
         advertisedCapabilities = advertised,
@@ -252,7 +252,7 @@ class SessionFixture(
     }
 
     /** Completes the hello exchange: expects the phone hello, answers with the PC hello. */
-    fun exchangeHello(pc: FakePc = this.pc, deviceId: String = peer.id, capabilities: List<String>? = null) {
+    fun exchangeHello(pc: FakePc = this.pc, deviceId: String? = null, capabilities: List<String>? = null) {
         val phoneHello = pc.nextHello()
             ?: throw AssertionError("phone hello never arrived; validation errors: ${pc.validationErrors}")
         org.junit.Assert.assertEquals(BridgeProtocol.VERSION, phoneHello.protocol)
@@ -260,7 +260,7 @@ class SessionFixture(
         pc.send(
             HelloMessage(
                 protocol = BridgeProtocol.VERSION,
-                device = BridgeDevice(deviceId, "Test PC", "windows", "0.1.0"),
+                device = BridgeDevice(deviceId ?: peer.id, "Test PC", "windows", "0.1.0"),
                 capabilities = capabilities ?: FakePc.PC_CAPABILITIES.toList(),
             ),
         )
@@ -605,7 +605,8 @@ object NoClientCertTls {
     fun context(): javax.net.ssl.SSLContext {
         val emptyKeyManager = object : X509ExtendedKeyManager() {
             override fun chooseClientAlias(keyType: Array<out String>?, issuers: Array<out Principal>?, socket: java.net.Socket?): String? = null
-            override fun chooseServerAlias(keyType: Array<out String>?, issuers: Array<out Principal>?, socket: java.net.Socket?): String? = null
+            // Note the API asymmetry: chooseServerAlias takes a single key type.
+            override fun chooseServerAlias(keyType: String?, issuers: Array<out Principal>?, socket: java.net.Socket?): String? = null
             override fun getPrivateKey(alias: String?): PrivateKey? = null
             override fun getCertificateChain(alias: String?): Array<X509Certificate>? = null
             override fun getClientAliases(keyType: String?, issuers: Array<out Principal>?): Array<String>? = null

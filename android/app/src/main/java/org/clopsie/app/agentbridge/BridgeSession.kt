@@ -110,9 +110,6 @@ class BridgeSession(
     private val captureLimiter = IntervalRateLimiter(ON_DEMAND_CAPTURE_MIN_INTERVAL_MS)
 
     @Volatile
-    private var negotiated = false
-
-    @Volatile
     private var subscribed = false
 
     @Volatile
@@ -127,24 +124,21 @@ class BridgeSession(
     @Volatile
     private var lastActionAt = 0L
 
+    /** Latest-wins screenshot replacements and dropped window events, counted. */
     @Volatile
-    private var droppedScreenshots = 0
+    var droppedScreenshots = 0
+        private set
 
     @Volatile
-    private var droppedEvents = 0
+    var droppedEvents = 0
+        private set
 
     private var readThread: Thread? = null
     private var sendThread: Thread? = null
 
     private class ScreenshotSlot(val bytes: ByteArray, val width: Int, val height: Int, val captureId: String?)
 
-    val isSubscribed: Boolean get() = subscribed
-
     val subscribeMessageOrNull: SubscribeMessage? get() = subscribeMessage.get()
-
-    val peerCapabilitiesOrNull: Set<String> get() = peerCapabilities.get()
-
-    val isNegotiated: Boolean get() = negotiated
 
     /** True while the outbound queue has room for the next sequenced frame (build-time backpressure). */
     fun hasOutboundRoom(): Boolean = fifo.size < OUTBOUND_BUILD_LIMIT
@@ -234,7 +228,6 @@ class BridgeSession(
                 return
             }
             peerCapabilities.set(first.capabilities.toSet())
-            negotiated = true
             // Unsubscribed sockets keep the 10 s handshake idle deadline; a live
             // subscription extends it and the ping watchdog owns liveness.
             control?.setReadTimeout(HANDSHAKE_READ_TIMEOUT_MS)
@@ -437,6 +430,11 @@ class BridgeSession(
             }
             seqCounter.set(seq)
             if (!fifo.offer(encoded)) {
+                // Control messages can fill the FIFO between the room check and
+                // the offer (they do not take this lock). The frame was never
+                // enqueued: reset the diff state so the next build is a fresh
+                // full snapshot, and spend no seq.
+                differ.reset()
                 return@synchronized BridgePublishOutcome.NO_ROOM
             }
             allocator.commit(assigned, seq)

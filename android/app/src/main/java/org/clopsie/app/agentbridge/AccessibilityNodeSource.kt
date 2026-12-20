@@ -159,6 +159,7 @@ class AccessibilityBridgeSensor(
      * node after its children are read. Password and editable field values are
      * never read (design section 5); hints and descriptions are.
      */
+    @Suppress("DEPRECATION")
     private fun copyNode(node: AccessibilityNodeInfo, depth: Int, traversal: Traversal): RawNode? {
         if (depth > BridgeProtocol.MAX_DEPTH) return null
         if (!traversal.allow()) return null
@@ -757,6 +758,7 @@ class AccessibilityBridgeSensor(
         null
     }
 
+    @Suppress("DEPRECATION")
     private fun recycle(node: AccessibilityNodeInfo?) {
         try {
             node?.recycle()

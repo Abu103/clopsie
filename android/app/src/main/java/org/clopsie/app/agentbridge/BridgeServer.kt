@@ -252,7 +252,13 @@ class BridgeServer(
                     releaseConnection(source)
                 }
             }
-            val session = sessionFactory.createSession(socket.inputStream, socket.outputStream, peer, control)
+            // Buffered like LinkConnection: frame headers are read byte by byte.
+            val session = sessionFactory.createSession(
+                java.io.BufferedInputStream(socket.inputStream),
+                socket.outputStream,
+                peer,
+                control,
+            )
             session.start()
             handedOff = true
             // The session owns the socket from here; this handler thread returns to the pool.
