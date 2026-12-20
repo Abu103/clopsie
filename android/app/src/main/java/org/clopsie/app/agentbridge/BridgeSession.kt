@@ -114,6 +114,13 @@ class BridgeSession(
     private val peerCapabilities = AtomicReference<Set<String>>(emptySet())
     private val subscribeMessage = AtomicReference<SubscribeMessage?>()
     private val screenshotSlot = AtomicReference<ScreenshotSlot?>()
+
+    /**
+     * Correlated capture answers waiting for the sender, in arrival order.
+     * Separate from the latest-wins stream slot: a second capture answer must
+     * never replace an earlier one the PC is still waiting on.
+     */
+    private val captureAnswers = ArrayBlockingQueue<ScreenshotSlot>(MAX_PENDING_CAPTURE_ANSWERS)
     private val running = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
     private val captureLimiter = IntervalRateLimiter(ON_DEMAND_CAPTURE_MIN_INTERVAL_MS)
@@ -133,10 +140,10 @@ class BridgeSession(
     @Volatile
     private var lastActionAt = 0L
 
-    /** Latest-wins screenshot replacements and dropped window events, counted. */
-    @Volatile
-    var droppedScreenshots = 0
-        private set
+    /** Latest-wins screenshot replacements, incremented from the sender and the offer path. */
+    private val droppedScreenshotsCounter = AtomicInteger()
+
+    val droppedScreenshots: Int get() = droppedScreenshotsCounter.get()
 
     @Volatile
     var droppedEvents = 0
@@ -195,6 +202,9 @@ class BridgeSession(
         if (!closed.compareAndSet(false, true)) return
         running.set(false)
         subscribeMessage.set(null)
+        // Capture answers are not control frames: once the session closes there
+        // is no sender left to deliver them, so release their buffers now.
+        captureAnswers.clear()
         // The send loop flushes everything already queued (a final error or
         // action.result) before it exits. Wait for it, bounded, so the frames go
         // out before the socket closes instead of racing a sleep.
@@ -438,13 +448,19 @@ class BridgeSession(
         try {
             writeFrame(encoded)
         } catch (_: Exception) {
-            droppedScreenshots++
+            droppedScreenshotsCounter.incrementAndGet()
         }
     }
 
-    /** Under [lock]: take the slot only when the FIFO is empty, allocating its seq at the same time. */
+    /**
+     * Under [lock]: take work only when the FIFO is empty, allocating its seq at
+     * the same time. Capture answers go before stream frames so a correlated
+     * answer is never starved by a continuous stream.
+     */
     private fun takeSlotAndSeq(): Pair<ScreenshotSlot, Long>? = synchronized(lock) {
         if (fifo.isNotEmpty()) return@synchronized null
+        val capture = captureAnswers.poll()
+        if (capture != null) return@synchronized capture to seqCounter.incrementAndGet()
         val slot = screenshotSlot.get() ?: return@synchronized null
         if (!screenshotSlot.compareAndSet(slot, null)) return@synchronized null
         slot to seqCounter.incrementAndGet()
@@ -520,26 +536,32 @@ class BridgeSession(
     }
 
     /**
-     * Latest-wins screenshot slot; replaced frames are counted, never queued.
-     * A capture answer (a frame carrying its captureId) is never replaced by
-     * an uncorrelated stream frame: the PC is waiting on that exact id, and a
-     * stream frame is expendable by design.
+     * Offers one screenshot frame. Correlated capture answers go to an ordered,
+     * bounded queue (never replaced); uncorrelated stream frames use the
+     * latest-wins slot. Returns true when the frame was accepted, so the caller
+     * records its fingerprint and counters only for frames that can be sent.
      */
-    fun offerScreenshot(bytes: ByteArray, width: Int, height: Int, captureId: String?) {
-        if (!running.get()) return
+    fun offerScreenshot(bytes: ByteArray, width: Int, height: Int, captureId: String?): Boolean {
+        if (!running.get()) return false
         val slot = ScreenshotSlot(bytes, width, height, captureId)
+        if (captureId != null) {
+            if (!captureAnswers.offer(slot)) {
+                // The sender is stalled past the bounded answer queue. The PC
+                // will time out on this id; count it instead of growing memory.
+                droppedScreenshotsCounter.incrementAndGet()
+                return false
+            }
+            // Wake the sender now: the slotted frame must leave without waiting out
+            // the sender's bounded idle wait (design section 4 screenshot budget).
+            wakeSender()
+            return true
+        }
         while (true) {
             val current = screenshotSlot.get()
-            if (current != null && current.captureId != null && captureId == null) {
-                droppedScreenshots++
-                return
-            }
             if (screenshotSlot.compareAndSet(current, slot)) {
-                if (current != null) droppedScreenshots++
-                // Wake the sender now: the slotted frame must leave without waiting out
-                // the sender's bounded idle wait (design section 4 screenshot budget).
+                if (current != null) droppedScreenshotsCounter.incrementAndGet()
                 wakeSender()
-                return
+                return true
             }
         }
     }
@@ -565,16 +587,28 @@ class BridgeSession(
         }
     }
 
-    /** Answer one on-demand capture with an error frame (secure_window, unavailable, busy). */
-    fun answerCaptureFailure(captureId: String?, code: String, message: String) {
+    /**
+     * Answer one on-demand capture with an error frame (secure_window,
+     * unavailable, busy). Returns false when the frame could not be queued
+     * (the session is then closed): the caller must not assume a silent
+     * failure reached the PC.
+     */
+    fun answerCaptureFailure(captureId: String?, code: String, message: String): Boolean {
         // The error frame has no captureId field, so the id goes in the message:
         // the PC can then match the refusal to its in-flight capture.
         val correlated = if (captureId != null) "capture $captureId: $message" else message
-        sendError(code, correlated)
+        return sendError(code, correlated)
     }
 
-    private fun sendError(code: String, message: String) {
-        enqueueControl(ErrorMessage(code, message))
+    /**
+     * Queues one error frame. A failure means the writer is gone or stalled past
+     * the control timeout: close instead of leaving the PC waiting on a frame
+     * that will never be delivered.
+     */
+    private fun sendError(code: String, message: String): Boolean {
+        val queued = enqueueControl(ErrorMessage(code, message))
+        if (!queued) closeSession()
+        return queued
     }
 
     /** Control messages are never dropped at the producer; a failed offer closes the session. */
@@ -605,6 +639,13 @@ class BridgeSession(
     companion object {
         const val OUTBOUND_QUEUE_CAPACITY = 64
         const val OUTBOUND_BUILD_LIMIT = 32
+
+        /**
+         * Bounded capture answers waiting for the sender. The runtime queues at
+         * most 8 captures, so a deeper backlog means the PC stalled: dropping
+         * past this bound keeps at most 8 frames of memory retained.
+         */
+        const val MAX_PENDING_CAPTURE_ANSWERS = 8
         const val CONTROL_ENQUEUE_TIMEOUT_MS = 2_000L
         const val HANDSHAKE_READ_TIMEOUT_MS = 10_000
         const val IDLE_READ_TIMEOUT_MS = 10 * 60 * 1000

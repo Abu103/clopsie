@@ -2,6 +2,7 @@ package org.clopsie.app.agentbridge
 
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.LinkedBlockingQueue
@@ -46,6 +47,8 @@ class BridgeRuntimeLoopbackTest {
         teardown: Executor = Executor { it.run() },
         /** Encoded JPEG size per encode call; changing values simulate changing pixels. */
         encodedSize: () -> Int = { 100_000 },
+        /** Drives the monotonic spacing clock separately from the wall clock. */
+        separateMonotonicClock: Boolean = false,
     ) {
         val phoneIdentity = testIdentity("phone")
         val pcIdentity = testIdentity("pc")
@@ -58,6 +61,10 @@ class BridgeRuntimeLoopbackTest {
         @Volatile
         var now = 1_000_000L
 
+        /** Only used when [separateMonotonicClock] is set. */
+        @Volatile
+        var monotonicNow = 1_000_000L
+
         val encoder = FakeJpegEncoder { _, _ -> encodedSize() }
 
         val runtime = BridgeRuntime(
@@ -65,6 +72,7 @@ class BridgeRuntimeLoopbackTest {
             encoder,
             { now },
             teardownExecutor = teardown,
+            monotonicClock = { if (separateMonotonicClock) monotonicNow else now },
         )
         var port = 0
             private set
@@ -598,15 +606,28 @@ class BridgeRuntimeLoopbackTest {
             harness.start()
             client = harness.connect()
             assertNotNull(harness.subscribe(client, includeScreenshots = true))
+            stopRuntimeWorkers(harness.runtime)
+            awaitNoBridgeWorkers()
+            val session = subscribedSessionOf(harness.runtime)
             harness.frames.resultProvider = { BridgeGrabResult.RetryLater }
-            client.send(CaptureMessage("cap-stuck"))
-            assertTrue("the capture must keep retrying", waitUntil(3_000) { harness.frames.grabCount >= 2 })
+            harness.runtime.onSessionCapture(session, "cap-stuck")
+            // First platform grab is throttled; the capture starts its retry budget.
+            harness.now += 400
+            val beforeFirst = harness.frames.grabCount
+            harness.runtime.pumpScreenshots()
+            assertEquals("the capture must try the platform", beforeFirst + 1, harness.frames.grabCount)
+            val retryStart = harness.now
+            // Still inside the 2 s budget: another throttle retry, no error yet.
+            harness.now += 400
+            harness.runtime.pumpScreenshots()
+            assertEquals("the capture must keep retrying", beforeFirst + 2, harness.frames.grabCount)
             assertNull(
                 "a throttled capture must not fail before the deadline",
                 harness.readMatching(client, 300) { it is ErrorMessage },
             )
-            // The retry deadline is measured on the injected clock.
-            harness.now += 2_100
+            // Past the retry deadline the capture is answered and the queue advances.
+            harness.now = retryStart + 2_100
+            harness.runtime.pumpScreenshots()
             val error = harness.readMatching(client, 3_000) {
                 it is ErrorMessage && it.message.contains("cap-stuck")
             } as? ErrorMessage
@@ -616,7 +637,8 @@ class BridgeRuntimeLoopbackTest {
             // The stuck capture no longer heads the queue: the next one is served.
             harness.frames.resultProvider = { BridgeGrabResult.Success("handle", 720, 1_600) }
             harness.now += 400
-            client.send(CaptureMessage("cap-next"))
+            harness.runtime.onSessionCapture(session, "cap-next")
+            harness.runtime.pumpScreenshots()
             val shot = harness.readMatching(client, 3_000) {
                 it is ScreenshotMessage && it.captureId == "cap-next"
             } as? ScreenshotMessage
@@ -685,6 +707,11 @@ class BridgeRuntimeLoopbackTest {
                 harness.runtime.pumpScreenshots() // the capture answer is offered
                 harness.now += 400
                 harness.runtime.pumpScreenshots() // stream grab while the answer waits
+                harness.now += 400
+                harness.runtime.pumpScreenshots() // static screen: unchanged frame skipped
+                size = 130_000
+                harness.now += 400
+                harness.runtime.pumpScreenshots() // changed frame replaces the held stream frame
             }
             val capture = harness.readMatching(client, 3_000) {
                 it is ScreenshotMessage && it.captureId == "cap-pending"
@@ -692,8 +719,14 @@ class BridgeRuntimeLoopbackTest {
             assertNotNull("the pending capture answer is delivered", capture)
             val streamed = harness.readMatching(client, 1_500) {
                 it is ScreenshotMessage && it.captureId == null
-            }
+            } as? ScreenshotMessage
             assertNotNull("the stream frame held behind the capture answer must still be sent", streamed)
+            assertEquals(
+                "a static frame must not suppress the next changed stream frame",
+                130_000,
+                Base64.getDecoder().decode(streamed!!.data).size,
+            )
+            assertEquals(1, harness.runtime.counters().streamUnchangedSkips)
         } finally {
             client?.close()
             harness.stop()
@@ -743,6 +776,35 @@ class BridgeRuntimeLoopbackTest {
             harness.now += 200
             harness.runtime.pumpScreenshots()
             assertTrue("400 ms spacing allows the next grab", harness.frames.grabCount > grabs)
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun grabSpacingUsesTheMonotonicClockNotTheWallClock() {
+        val harness = Harness(separateMonotonicClock = true)
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.subscribe(client, includeScreenshots = true))
+            assertTrue("the stream must grab once", waitUntil(2_000) { harness.frames.grabCount >= 1 })
+            stopRuntimeWorkers(harness.runtime)
+            awaitNoBridgeWorkers()
+            // The wall clock jumps 10 s (NTP or a manual time change) while the
+            // monotonic clock moved 100 ms, still inside the platform spacing.
+            harness.now += 10_000
+            harness.monotonicNow += 100
+            val grabs = harness.frames.grabCount
+            harness.runtime.pumpScreenshots()
+            assertEquals("a wall-clock jump must not shorten the grab spacing", grabs, harness.frames.grabCount)
+            // Once the monotonic interval passes, the grab is allowed again.
+            harness.monotonicNow += 400
+            harness.now += 200 // the fps slot itself is wall-clock based
+            harness.runtime.pumpScreenshots()
+            assertTrue("the monotonic interval allows the next grab", harness.frames.grabCount > grabs)
         } finally {
             client?.close()
             harness.stop()
@@ -813,9 +875,13 @@ class BridgeRuntimeLoopbackTest {
                 "the fps slot must still grab to detect change",
                 waitUntil(2_000) { harness.frames.grabCount > grabsAfterFirst },
             )
+            assertTrue(
+                "the unchanged frame must be fingerprinted and skipped",
+                waitUntil(2_000) { harness.runtime.counters().streamUnchangedSkips == 1 },
+            )
             assertNull(
                 "unchanged frames are not resent",
-                harness.readMatching(client, 600) { it is ScreenshotMessage },
+                harness.readMatching(client, 300) { it is ScreenshotMessage },
             )
             assertEquals(1, harness.runtime.counters().streamUnchangedSkips)
         } finally {
@@ -851,7 +917,7 @@ class BridgeRuntimeLoopbackTest {
             assertTrue("eventless changing frames must stream: delivered ${delivered.size}", delivered.size >= 2)
             assertTrue(
                 "every grab must be offered to the stream: ${harness.runtime.counters().screenshotsSent}",
-                harness.runtime.counters().screenshotsSent >= 4,
+                waitUntil(2_000) { harness.runtime.counters().screenshotsSent >= 4 },
             )
             assertEquals(0, harness.runtime.counters().eventsMarked)
         } finally {
@@ -1065,6 +1131,6 @@ class BridgeRuntimeLoopbackTest {
     private fun outboundLock(session: BridgeSession): Any {
         val field = BridgeSession::class.java.getDeclaredField("lock")
         field.isAccessible = true
-        return field.get(session)
+        return field.get(session) ?: error("session lock is missing")
     }
 }

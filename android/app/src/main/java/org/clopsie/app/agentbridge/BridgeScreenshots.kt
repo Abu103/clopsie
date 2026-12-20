@@ -54,7 +54,12 @@ object BridgeScreenshotLadder {
     val QUALITIES: IntArray = intArrayOf(80, 65, 50, 35)
     val DOWNSCALED_WIDTHS: IntArray = intArrayOf(540, 360)
 
-    /** Phone-side stream clamp: Eye ring/clips/video work at 5 fps regardless of the wire max 60. */
+    /**
+     * Stream cap, not an achievable phone rate: the PC Eye ring/clips/video
+     * pipeline accepts 5 fps, but the platform takeScreenshot interval floor
+     * (333 ms) and the shared 400 ms grab spacing cap sustained phone output at
+     * about 2.5 fps (measured ~1.5 fps on A03). Captures take priority.
+     */
     const val MAX_STREAM_FPS = 5
 
     fun effectiveStreamFps(maxFps: Int): Int = maxFps.coerceAtMost(MAX_STREAM_FPS)

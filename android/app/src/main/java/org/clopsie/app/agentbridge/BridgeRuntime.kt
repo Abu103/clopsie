@@ -75,6 +75,15 @@ class BridgeRuntime(
      * an inline executor to keep a synchronous path.
      */
     private val teardownExecutor: Executor = TEARDOWN_EXECUTOR,
+    /**
+     * Monotonic clock for platform grab spacing: a wall-clock jump (NTP, manual
+     * time) must never shorten the interval the screenshot API enforces.
+     * Defaults to System.nanoTime in milliseconds (monotonic, pure JVM so unit
+     * tests need no Android clock).
+     */
+    private val monotonicClock: () -> Long = { System.nanoTime() / 1_000_000L },
+    /** Minimum spacing between platform grabs; injectable so tests can pin it. */
+    private val minGrabIntervalMs: Long = MIN_GRAB_INTERVAL_MS,
 ) : BridgeSessionHost {
     private val stateLock = Any()
     private val _state = MutableStateFlow(BridgeUiState())
@@ -138,9 +147,12 @@ class BridgeRuntime(
     @Volatile
     private var lastStreamFingerprintValid = false
 
-    /** Last platform grab start; captures and the stream share the throttled frame source. */
+    /** Last platform grab completion on the monotonic clock; captures and the stream share it. */
     @Volatile
     private var lastGrabAt = 0L
+
+    @Volatile
+    private var hasGrabbed = false
 
     private val actionQueue = LinkedBlockingQueue<PendingAction>(MAX_PENDING_ACTIONS)
 
@@ -192,7 +204,11 @@ class BridgeRuntime(
     private var secureWindowSkips = 0
 
     private class PendingAction(val session: BridgeSession, val action: ActionMessage)
-    private class PendingCapture(val session: BridgeSession, val captureId: String?)
+
+    private class PendingCapture(val session: BridgeSession, val captureId: String?) {
+        /** First RetryLater for this capture on the monotonic clock; -1 until then. */
+        var retryStartedAt = -1L
+    }
 
     fun counters(): BridgeCounters = BridgeCounters(
         snapshotsEmitted = snapshotsEmitted,
@@ -790,8 +806,14 @@ class BridgeRuntime(
 
     /** One screenshot pass: queued captures first, then fps-clamped change streaming. */
     fun pumpScreenshots() {
-        if (!enabled || sensorDegraded) return
-        val currentSensor = sensor ?: return
+        if (!enabled || sensorDegraded) {
+            drainCaptures(BridgeErrorCodes.UNAVAILABLE, "the accessibility service is interrupted or disconnected")
+            return
+        }
+        val currentSensor = sensor ?: run {
+            drainCaptures(BridgeErrorCodes.UNAVAILABLE, "the accessibility service is disconnected")
+            return
+        }
         val frameSource = currentSensor.frameSource
         // The capture stays queued until it is answered: a platform throttle
         // (RetryLater) must never turn into a failed capture.
@@ -811,7 +833,25 @@ class BridgeRuntime(
                 return
             }
             val grab = grabFrame(frameSource)
-            if (grab == BridgeGrabResult.RetryLater) return
+            if (grab == BridgeGrabResult.RetryLater) {
+                // A persistent platform throttle must not block the capture queue
+                // (and the stream behind it) forever: bound the retry per capture,
+                // then answer the correlated id and move on. Stream grabs keep
+                // retrying on later passes.
+                val now = monotonicClock()
+                if (capture.retryStartedAt < 0L) {
+                    capture.retryStartedAt = now
+                    return
+                }
+                if (now - capture.retryStartedAt < CAPTURE_RETRY_DEADLINE_MS) return
+                captureQueue.remove(capture)
+                capture.session.answerCaptureFailure(
+                    capture.captureId,
+                    BridgeErrorCodes.BUSY,
+                    "no screenshot slot became available within $CAPTURE_RETRY_DEADLINE_MS ms",
+                )
+                return
+            }
             captureQueue.remove(capture)
             fulfilCapture(capture, frameSource, grab)
             return
@@ -830,6 +870,14 @@ class BridgeRuntime(
         val grab = grabFrame(frameSource)
         when (grab) {
             is BridgeGrabResult.Success -> {
+                if (captureQueue.isNotEmpty()) {
+                    // A capture arrived while this expendable stream frame was
+                    // grabbed: release it and let the capture use the next allowed
+                    // grab instead of spending the shared interval on a frame the
+                    // PC does not need.
+                    releaseHandle(frameSource, grab.handle)
+                    return
+                }
                 val encoded = encodeGrab(grab, frameSource)
                 if (encoded == null) {
                     screenshotsDropped++
@@ -843,14 +891,28 @@ class BridgeRuntime(
                     streamUnchangedSkips++
                     return
                 }
-                lastStreamFingerprint = fingerprint
-                lastStreamFingerprintValid = true
-                session.offerScreenshot(encoded.bytes, encoded.width, encoded.height, null)
-                screenshotsSent++
+                // Record the fingerprint only when the frame was accepted: a
+                // dropped frame must not suppress the next identical one forever.
+                if (session.offerScreenshot(encoded.bytes, encoded.width, encoded.height, null)) {
+                    lastStreamFingerprint = fingerprint
+                    lastStreamFingerprintValid = true
+                    screenshotsSent++
+                } else {
+                    screenshotsDropped++
+                }
             }
             is BridgeGrabResult.SecureWindow -> secureWindowSkips++
             is BridgeGrabResult.Unavailable -> screenshotsDropped++
             BridgeGrabResult.RetryLater -> Unit
+        }
+    }
+
+    /** Answers every queued capture when the sensor cannot serve them, then clears the queue. */
+    private fun drainCaptures(code: String, message: String) {
+        while (true) {
+            val capture = captureQueue.poll() ?: return
+            if (!capture.session.isActive) continue
+            capture.session.answerCaptureFailure(capture.captureId, code, message)
         }
     }
 
@@ -861,13 +923,25 @@ class BridgeRuntime(
      * a later pass instead of failing.
      */
     private fun grabFrame(frameSource: BridgeFrameSource): BridgeGrabResult {
-        val now = clock()
-        if (lastGrabAt != 0L && now - lastGrabAt < MIN_GRAB_INTERVAL_MS) return BridgeGrabResult.RetryLater
-        lastGrabAt = now
-        return try {
+        val now = monotonicClock()
+        if (hasGrabbed && now - lastGrabAt < minGrabIntervalMs) return BridgeGrabResult.RetryLater
+        val result = try {
             frameSource.grab()
         } catch (_: Exception) {
             BridgeGrabResult.Unavailable("the frame source failed")
+        }
+        // Stamp after the platform call: the platform measures its interval from
+        // the completed request, so the next grab keeps the full spacing.
+        lastGrabAt = monotonicClock()
+        hasGrabbed = true
+        return result
+    }
+
+    private fun releaseHandle(frameSource: BridgeFrameSource, handle: Any?) {
+        try {
+            frameSource.release(handle)
+        } catch (_: Exception) {
+            // ignore
         }
     }
 
@@ -876,8 +950,22 @@ class BridgeRuntime(
             is BridgeGrabResult.Success -> {
                 val encoded = encodeGrab(grab, frameSource)
                 if (encoded != null) {
-                    capture.session.offerScreenshot(encoded.bytes, encoded.width, encoded.height, capture.captureId)
-                    screenshotsSent++
+                    val accepted = capture.session.offerScreenshot(
+                        encoded.bytes,
+                        encoded.width,
+                        encoded.height,
+                        capture.captureId,
+                    )
+                    if (accepted) {
+                        screenshotsSent++
+                    } else {
+                        screenshotsDropped++
+                        capture.session.answerCaptureFailure(
+                            capture.captureId,
+                            BridgeErrorCodes.BUSY,
+                            "the screenshot answer queue is full",
+                        )
+                    }
                 } else {
                     screenshotsDropped++
                     capture.session.answerCaptureFailure(
@@ -908,11 +996,7 @@ class BridgeRuntime(
         } catch (_: Exception) {
             null
         }
-        try {
-            frameSource.release(grab.handle)
-        } catch (_: Exception) {
-            // ignore
-        }
+        releaseHandle(frameSource, grab.handle)
         return encoded
     }
 
@@ -935,10 +1019,18 @@ class BridgeRuntime(
         /**
          * Minimum spacing between platform screenshot grabs. Android's
          * takeScreenshot refuses a request that comes too soon after the last
-         * one (ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT); 350 ms stays above
-         * the documented interval and is shared by captures and the stream.
+         * one (ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT, floor 333 ms); 400 ms
+         * keeps a margin above the floor instead of the old 17 ms. Shared by
+         * captures and the stream, measured on the monotonic clock.
          */
-        private const val MIN_GRAB_INTERVAL_MS = 350L
+        private const val MIN_GRAB_INTERVAL_MS = 400L
+
+        /**
+         * Per-capture retry budget for a persistently throttled platform grab.
+         * After this the capture is answered busy and the queue advances;
+         * stream grabs keep retrying because nothing is waiting on them.
+         */
+        private const val CAPTURE_RETRY_DEADLINE_MS = 2_000L
 
         /** One daemon worker serializes teardown so revocations never overlap. */
         private val TEARDOWN_EXECUTOR: Executor = Executors.newSingleThreadExecutor { runnable ->

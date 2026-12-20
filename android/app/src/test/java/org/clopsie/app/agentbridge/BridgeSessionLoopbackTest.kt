@@ -664,6 +664,42 @@ class BridgeSessionLoopbackTest {
     }
 
     @Test
+    fun offerScreenshotReportsWhetherTheFrameWasAccepted() {
+        val (fixture, _) = subscribedFixture()
+        try {
+            assertTrue(
+                "a frame on a live session is accepted",
+                fixture.session.offerScreenshot(FakeJpegEncoder.jpegBytes(1_000), 720, 1_600, null),
+            )
+            fixture.session.shutdown()
+            assertFalse(
+                "a frame on a closed session is refused",
+                fixture.session.offerScreenshot(FakeJpegEncoder.jpegBytes(1_000), 720, 1_600, null),
+            )
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun captureFailureReportsWhetherTheErrorWasQueued() {
+        val (fixture, _) = subscribedFixture()
+        try {
+            assertTrue(
+                fixture.session.answerCaptureFailure("cap-ok", BridgeErrorCodes.UNAVAILABLE, "no frame"),
+            )
+            assertNotNull(fixture.pc.nextMatching { it is ErrorMessage })
+            fixture.session.shutdown()
+            assertFalse(
+                "a failure on a closed session cannot be queued",
+                fixture.session.answerCaptureFailure("cap-late", BridgeErrorCodes.UNAVAILABLE, "no frame"),
+            )
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
     fun pendingCaptureAnswersAreDeliveredInOrder() {
         val (fixture, _) = subscribedFixture()
         try {
@@ -692,7 +728,7 @@ class BridgeSessionLoopbackTest {
     private fun outboundLock(session: BridgeSession): Any {
         val field = BridgeSession::class.java.getDeclaredField("lock")
         field.isAccessible = true
-        return field.get(session)
+        return field.get(session) ?: error("session lock is missing")
     }
 
     @Test
