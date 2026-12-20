@@ -255,6 +255,21 @@ class JournalAuditTest {
     }
 
     @Test
+    fun journalPruneBoundsAppliedEntries() {
+        val file = File(tempDir("journalapplied"), "journal.json")
+        val store = JournalFile(file)
+        for (i in 1..10) store.upsert(entry("a-$i", JournalState.APPLIED, i.toLong()))
+
+        val pruned = store.prune(maxRestored = 100, maxEntries = 4)
+        assertEquals(4, pruned.size)
+        assertEquals(setOf("a-7", "a-8", "a-9", "a-10"), pruned.map { it.id }.toSet())
+
+        val appliedBound = store.prune(maxRestored = 100, maxEntries = 100, maxApplied = 2)
+        assertEquals(2, appliedBound.size)
+        assertEquals(setOf("a-9", "a-10"), appliedBound.map { it.id }.toSet())
+    }
+
+    @Test
     fun journalAuditGapKeepsTheOutcomeState() {
         val file = File(tempDir("journalgap"), "journal.json")
         val store = JournalFile(file)

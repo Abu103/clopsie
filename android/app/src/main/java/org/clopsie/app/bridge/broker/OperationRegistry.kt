@@ -1543,6 +1543,7 @@ class OperationRegistry(
             rootContext = savedRootContext,
             preserved = preserved,
             startedAtMs = clock(),
+            stagingRoot = stagingDir.absolutePath,
         )
         RestoreStateStore.write(stateFile, restoreState)
         fs.chmod(stateFile.absolutePath, "600")
@@ -1628,15 +1629,11 @@ class OperationRegistry(
             } catch (_: Exception) {
                 // old data no longer needed; startup cleanup can finish
             }
-            // Delete the rollback archive while the STATE marker still names it,
-            // so a crash cannot orphan it.
-            cleanupRollbackArchive(rollbackArchive)
-            rollbackArchive = null
-            RestoreStateStore.clear(stateFile)
-            try {
-                fs.deleteRecursively(stagingDir.absolutePath)
-            } catch (_: Exception) {
-                // ignore
+            // Delete the rollback archive and the staging tree while the STATE
+            // marker still names them, so a crash cannot orphan them. The marker
+            // is kept when a deletion fails so startup recovery retries it.
+            if (cleanupRestoreArtifacts(stateFile, stagingDir, rollbackArchive)) {
+                rollbackArchive = null
             }
             movedOld = false
             swapped = false
@@ -1666,33 +1663,36 @@ class OperationRegistry(
         } catch (error: OperationException) {
             val rolledBack = rollbackSwap(fs, targetDir, oldBackup, stagedPkg, movedOld, swapped, restoreState)
             if (rolledBack) {
-                RestoreStateStore.clear(stateFile)
-                cleanupRollbackArchive(rollbackArchive)
-                try {
-                    fs.deleteRecursively(stagingDir.absolutePath)
-                } catch (_: Exception) {
-                    // ignore
+                if (cleanupRestoreArtifacts(stateFile, stagingDir, rollbackArchive)) {
+                    rollbackArchive = null
                 }
             }
             throw error
         } catch (error: Exception) {
             val rolledBack = rollbackSwap(fs, targetDir, oldBackup, stagedPkg, movedOld, swapped, restoreState)
             if (rolledBack) {
-                RestoreStateStore.clear(stateFile)
-                cleanupRollbackArchive(rollbackArchive)
+                if (cleanupRestoreArtifacts(stateFile, stagingDir, rollbackArchive)) {
+                    rollbackArchive = null
+                }
             }
             throw OperationException("RESTORE_FAILED", error.message ?: error.javaClass.simpleName)
         }
     }
 
-    private fun cleanupRollbackArchive(archive: File?) {
-        val dir = archive?.parentFile ?: return
-        try {
-            fs.deleteRecursively(dir.absolutePath)
-        } catch (_: Exception) {
-            // best effort
+    /** Deletes restore artifacts first and clears the STATE marker only when they are gone. */
+    private fun cleanupRestoreArtifacts(stateFile: File, stagingDir: File, rollbackArchive: File?): Boolean =
+        RestoreStateStore.cleanupArtifactsThenClearState(
+            stateFile = stateFile,
+            stagingRoot = stagingDir,
+            rollbackArchive = rollbackArchive,
+        ) { dir ->
+            try {
+                fs.deleteRecursively(dir.absolutePath)
+            } catch (_: Exception) {
+                // verified below
+            }
+            !dir.exists()
         }
-    }
 
     private fun rollbackSwap(
         fs: RootFs,
@@ -1994,11 +1994,12 @@ class OperationRegistry(
                 LinkedHashSet()
             }
         }
-        val accessibility = packagesFromComponents(
-            probe(CommandBuilders.settingsGetSecure("enabled_accessibility_services")).text,
-            ':',
-        )
-        val vpn = packageFromComponent(probe(CommandBuilders.settingsGetSecure("always_on_vpn_app")).text)
+        val accessibilityProbe = probe(CommandBuilders.settingsGetSecure("enabled_accessibility_services"))
+        val accessibility = packagesFromComponents(accessibilityProbe.text, ':')
+        if (!accessibilityProbe.ok) unverified.add("accessibility services")
+        val vpnProbe = probe(CommandBuilders.settingsGetSecure("always_on_vpn_app"))
+        val vpn = packageFromComponent(vpnProbe.text)
+        if (!vpnProbe.ok) unverified.add("always-on VPN")
         return DynamicGuards(
             launcherPackages = home?.let { setOf(it) } ?: emptySet(),
             inputMethodPackages = imeSet,

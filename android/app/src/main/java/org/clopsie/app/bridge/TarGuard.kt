@@ -78,6 +78,7 @@ object TarGuard {
         var fileCount = 0
         var dirCount = 0
         var pendingPaxPath: String? = null
+        var pendingPaxSize: Long? = null
         var pendingLongName: String? = null
         val packageName = policy.packageName
 
@@ -96,6 +97,8 @@ object TarGuard {
 
             when (typeFlag) {
                 'x' -> {
+                    // The PAX payload length comes from this header, never from
+                    // the PAX "size" record: that record describes the next entry.
                     val payload = readPayload(input, size, policy)
                     val parsed = parsePax(payload)
                     parsed["path"]?.let { pendingPaxPath = it }
@@ -103,8 +106,10 @@ object TarGuard {
                         throw TarGuardException("FORBIDDEN_LINK", "PAX linkpath entries are not allowed.")
                     }
                     parsed["size"]?.let { rawSize ->
-                        size = rawSize.toLongOrNull()
+                        val paxSize = rawSize.toLongOrNull()
                             ?: throw TarGuardException("BAD_SIZE", "Invalid PAX size.")
+                        if (paxSize < 0) throw TarGuardException("BAD_SIZE", "Invalid PAX size.")
+                        pendingPaxSize = paxSize
                     }
                     skipPadding(input, size)
                     continue
@@ -125,6 +130,13 @@ object TarGuard {
                 '6' -> throw TarGuardException("FORBIDDEN_FIFO", "FIFOs are not allowed.")
                 'S' -> throw TarGuardException("FORBIDDEN_SPARSE", "Sparse files are not allowed.")
                 else -> throw TarGuardException("FORBIDDEN_TYPE", "Unsupported tar entry type '$typeFlag'.")
+            }
+
+            // A PAX size record describes the next real entry and overrides its
+            // header size for both accounting and padding.
+            pendingPaxSize?.let { paxSize ->
+                size = paxSize
+                pendingPaxSize = null
             }
 
             val rawName = pendingLongName ?: pendingPaxPath ?: if (

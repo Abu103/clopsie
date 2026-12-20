@@ -658,39 +658,80 @@ object BackupIncludeList {
         pkg: String,
         baseDir: File = File("/data/user/0"),
         maxEntries: Int = MAX_ENTRIES,
-    ): Collected {
-        val entries = ArrayList<String>()
-        var fileCount = 0
-        fun walk(dir: File) {
-            val children = try {
+    ): Collected = walkEntries(
+        sourceDir = sourceDir,
+        pkg = pkg,
+        baseDir = baseDir,
+        maxEntries = maxEntries,
+        listChildren = { dir ->
+            try {
                 dir.listFiles()?.sortedBy { it.name } ?: emptyList()
             } catch (_: Exception) {
                 emptyList()
             }
-            for (child in children) {
-                val relative = try {
-                    child.relativeTo(baseDir).path.replace('\\', '/')
-                } catch (_: Exception) {
-                    continue
+        },
+        kindOf = { child ->
+            try {
+                val attrs = Files.readAttributes(
+                    child.toPath(),
+                    BasicFileAttributes::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                )
+                when {
+                    attrs.isSymbolicLink -> WalkEntryKind.OTHER
+                    attrs.isDirectory -> WalkEntryKind.DIRECTORY
+                    attrs.isRegularFile -> WalkEntryKind.REGULAR_FILE
+                    else -> WalkEntryKind.OTHER
                 }
-                val attrs = try {
-                    Files.readAttributes(child.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-                } catch (_: Exception) {
-                    continue
-                }
-                if (attrs.isSymbolicLink || (!attrs.isDirectory && !attrs.isRegularFile)) continue
-                if (!shouldInclude(relative, attrs.isDirectory, attrs.isRegularFile)) continue
-                if (!relative.startsWith("$pkg/")) continue
-                entries.add(relative)
-                if (entries.size > maxEntries) throw TooManyEntries()
-                if (attrs.isDirectory) {
-                    walk(child)
-                } else {
-                    fileCount++
-                }
+            } catch (_: Exception) {
+                WalkEntryKind.OTHER
+            }
+        },
+    )
+
+    internal enum class WalkEntryKind { DIRECTORY, REGULAR_FILE, OTHER }
+
+    /**
+     * Iterative pre-order walk. The explicit stack keeps arbitrarily deep app
+     * data trees from overflowing the JVM stack during a backup. Separated from
+     * [collect] so tests can drive a synthetic tree without touching the disk.
+     */
+    internal fun walkEntries(
+        sourceDir: File,
+        pkg: String,
+        baseDir: File,
+        maxEntries: Int,
+        listChildren: (File) -> List<File>,
+        kindOf: (File) -> WalkEntryKind,
+    ): Collected {
+        val entries = ArrayList<String>()
+        var fileCount = 0
+        val stack = ArrayDeque<File>()
+        fun pushChildren(dir: File) {
+            val children = listChildren(dir)
+            for (index in children.indices.reversed()) stack.addLast(children[index])
+        }
+        pushChildren(sourceDir)
+        while (stack.isNotEmpty()) {
+            val child = stack.removeLast()
+            val relative = try {
+                child.relativeTo(baseDir).path.replace('\\', '/')
+            } catch (_: Exception) {
+                continue
+            }
+            val kind = kindOf(child)
+            if (kind == WalkEntryKind.OTHER) continue
+            val isDirectory = kind == WalkEntryKind.DIRECTORY
+            if (!shouldInclude(relative, isDirectory, kind == WalkEntryKind.REGULAR_FILE)) continue
+            if (!relative.startsWith("$pkg/")) continue
+            entries.add(relative)
+            if (entries.size > maxEntries) throw TooManyEntries()
+            if (isDirectory) {
+                pushChildren(child)
+            } else {
+                fileCount++
             }
         }
-        walk(sourceDir)
         return Collected(entries, fileCount)
     }
 

@@ -112,6 +112,32 @@ class BackupIncludeListTest {
     }
 
     @Test
+    fun collectHandlesDeepTreesWithoutRecursion() {
+        val base = File("/virtual")
+        val root = File(base, pkg)
+        val depth = 2000
+        val listChildren: (File) -> List<File> = { dir ->
+            val level = dir.path.count { it == '/' || it == '\\' }
+            when {
+                dir.name == "leaf" -> emptyList()
+                level > depth -> listOf(File(dir, "leaf"))
+                else -> listOf(File(dir, "d"))
+            }
+        }
+        val kindOf: (File) -> BackupIncludeList.WalkEntryKind = { file ->
+            if (file.name == "leaf") {
+                BackupIncludeList.WalkEntryKind.REGULAR_FILE
+            } else {
+                BackupIncludeList.WalkEntryKind.DIRECTORY
+            }
+        }
+        val collected = BackupIncludeList.walkEntries(root, pkg, base, 10_000, listChildren, kindOf)
+        assertEquals(1, collected.fileCount)
+        assertTrue(collected.entries.size >= depth)
+        assertTrue(collected.entries.last().endsWith("/leaf"))
+    }
+
+    @Test
     fun tarCreateCommandPreventsDirectoryRecursion() {
         val list = "/data/local/tmp/clopsie-test/include.list"
         val argv = CommandBuilders.tarCreateGzip("/data/user/0", list)
