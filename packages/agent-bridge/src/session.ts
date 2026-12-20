@@ -528,7 +528,7 @@ export class BridgeSession {
             // timeout) is a late answer: cache it like any frame, but never
             // throw or resolve the same capture twice. A capture id this PC
             // never issued stays a protocol error.
-            if (!this.settledCaptureIds.delete(message.captureId)) {
+            if (!this.settledCaptureIds.has(message.captureId)) {
               throw protocolError(
                 `screenshot captureId "${message.captureId}" does not match an in-flight capture request`,
                 "capture_id_mismatch",
