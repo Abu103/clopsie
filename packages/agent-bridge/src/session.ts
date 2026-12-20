@@ -346,6 +346,8 @@ export class BridgeSession {
   private readonly changeWaiters = new Set<ChangeWaiter>();
   private readonly pendingActions = new Map<string, PendingAction>();
   private readonly pendingCaptures: PendingCapture[] = [];
+  /** Recently settled capture ids (bounded), so a late duplicate answer is ignored. */
+  private readonly settledCaptureIds = new Set<string>();
   private actionChain: Promise<void> = Promise.resolve();
   private actionQueueDepth = 0;
 
@@ -519,10 +521,16 @@ export class BridgeSession {
         if (message.captureId !== undefined) {
           matchedIndex = this.pendingCaptures.findIndex((waiter) => waiter.id === message.captureId);
           if (matchedIndex < 0) {
-            throw protocolError(
-              `screenshot captureId "${message.captureId}" does not match an in-flight capture request`,
-              "capture_id_mismatch",
-            );
+            // A frame for a capture that already settled (answer, error, or
+            // timeout) is a late answer: cache it like any frame, but never
+            // throw or resolve the same capture twice. A capture id this PC
+            // never issued stays a protocol error.
+            if (!this.settledCaptureIds.delete(message.captureId)) {
+              throw protocolError(
+                `screenshot captureId "${message.captureId}" does not match an in-flight capture request`,
+                "capture_id_mismatch",
+              );
+            }
           }
         } else if (!this.captureIdNegotiated) {
           // A v1 peer cannot echo capture ids, so a captureId-less frame answers the oldest pending capture.
@@ -538,6 +546,7 @@ export class BridgeSession {
         const waiter = matchedIndex >= 0 ? this.pendingCaptures.splice(matchedIndex, 1)[0] : undefined;
         if (waiter !== undefined) {
           clearTimeout(waiter.timer);
+          this.rememberSettledCapture(waiter.id);
           if (entry !== null) waiter.resolve(entry);
           else waiter.reject(new BridgeError("internal_error", "screenshot cache was empty after frame"));
         }
@@ -831,8 +840,18 @@ export class BridgeSession {
     const waiter = this.pendingCaptures.splice(index, 1)[0];
     if (waiter === undefined) return false;
     clearTimeout(waiter.timer);
+    this.rememberSettledCapture(waiter.id);
     waiter.reject(error);
     return true;
+  }
+
+  /** Keep only a bounded set of settled ids; the oldest is evicted first. */
+  private rememberSettledCapture(id: string): void {
+    if (this.settledCaptureIds.size >= 64) {
+      const oldest = this.settledCaptureIds.values().next().value;
+      if (oldest !== undefined) this.settledCaptureIds.delete(oldest);
+    }
+    this.settledCaptureIds.add(id);
   }
 
   captureScreenshot(): Promise<BridgeScreenshotEntry> {
@@ -847,7 +866,10 @@ export class BridgeSession {
         reject: rejectPromise,
         timer: setTimeout(() => {
           const index = this.pendingCaptures.indexOf(waiter);
-          if (index >= 0) this.pendingCaptures.splice(index, 1);
+          if (index >= 0) {
+            this.pendingCaptures.splice(index, 1);
+            this.rememberSettledCapture(waiter.id);
+          }
           rejectPromise(
             new BridgeError("timeout", `screenshot capture timed out after ${this.captureTimeoutMs} ms`, {
               reason: "capture_timeout",
@@ -858,7 +880,10 @@ export class BridgeSession {
       this.pendingCaptures.push(waiter);
       this.stream.send({ type: "capture", id }).catch((error: unknown) => {
         const index = this.pendingCaptures.indexOf(waiter);
-        if (index >= 0) this.pendingCaptures.splice(index, 1);
+        if (index >= 0) {
+          this.pendingCaptures.splice(index, 1);
+          this.rememberSettledCapture(waiter.id);
+        }
         clearTimeout(waiter.timer);
         waiter.reject(toBridgeError(error, "connection_closed"));
       });
