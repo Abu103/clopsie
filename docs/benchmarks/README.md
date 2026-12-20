@@ -109,6 +109,10 @@ node packages/agent-bridge/bench/dist/run.js --dry-run --json
 Use the test A03 (`android:192.168.1.2:5555`) on the hidden display. Keep the
 main display free. Do not use the Vivo or any personal phone.
 
+Before scoring, confirm `eye_state` reports the hidden-display app package and
+not a different main-display screen. If the display lane is wrong, stop and fix
+the lane rather than recording a misleading pass or failure.
+
 - Unlock the A03 and keep the screen awake while charging for the run.
 - Set a long screen timeout (at least 15 minutes) and disable a secure lock for
   the duration. Locking the screen makes every action fail `locked`.
@@ -150,15 +154,20 @@ the package installer is foreground. Tasks T02, T03, T04, T05, T06, T10, and T17
 need a deliberate operator waiver for Settings; T16 needs one for the permission
 controller.
 
-For the benchmark only, start the bridge process with an empty denylist:
+For the benchmark only, set an empty denylist in the environment of the runner
+process. The runner creates the AgentBridge client itself, so the variable must
+be on the `node .../run.js` command (or on the MCP server process if you drive
+the same tasks through MCP):
 
 ```bash
-CLOPSIE_BRIDGE_SENSITIVE_PACKAGES="" node packages/agent-bridge/dist/mcp-server.js
+CLOPSIE_BRIDGE_SENSITIVE_PACKAGES="" node packages/agent-bridge/bench/dist/run.js ...
 ```
 
+Do not set the waiver in a separate shell and expect the runner to inherit it.
 The runner never changes this setting. Restore the default guard immediately
-after the run. This waiver is acceptable only on the test A03 with the documented
-synthetic tasks; do not use it for ordinary control.
+after the run by unsetting the variable or restarting without it. This waiver is
+acceptable only on the test A03 with the documented synthetic tasks; do not use
+it for ordinary control.
 
 ### 4. Prepare needs_setup tasks (optional, `--include-setup`)
 
