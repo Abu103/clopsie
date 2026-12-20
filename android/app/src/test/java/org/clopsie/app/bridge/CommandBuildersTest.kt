@@ -117,7 +117,10 @@ class CommandBuildersTest {
         assertThrows(IllegalArgumentException::class.java) {
             CommandBuilders.tarExtractGzip("/sdcard/a.tar.gz", "/data/local/tmp/clopsie-x")
         }
-        assertTrue(CommandBuilders.tarExtractGzip("/data/local/tmp/clopsie-x/a.tar.gz", "/data/local/tmp/clopsie-x/extract").contains("--selinux"))
+        val extract = CommandBuilders.tarExtractGzip("/data/local/tmp/clopsie-x/a.tar.gz", "/data/local/tmp/clopsie-x/extract")
+        assertTrue(extract.contains("-o"))
+        assertFalse(extract.contains("--selinux"))
+        assertFalse(extract.contains("--no-same-owner"))
     }
 
     @Test

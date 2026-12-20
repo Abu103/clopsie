@@ -187,22 +187,38 @@ class IncomingTransfer(
     private val done = CountDownLatch(1)
 
     init {
-        stagingDir.mkdirs()
+        if (!stagingDir.isDirectory) {
+            throw java.io.IOException("Could not create the restore staging directory.")
+        }
         archiveFile.parentFile?.mkdirs()
         restrictOwnerOnly(stagingDir, directory = true)
-        restrictOwnerOnly(archiveFile, directory = false)
+        if (archiveFile.exists()) restrictOwnerOnly(archiveFile, directory = false)
     }
 
+    /**
+     * Applies owner-only permissions and fails closed: a staging path that is
+     * still reachable by group/other after chmod aborts the transfer instead of
+     * being written to.
+     */
     private fun restrictOwnerOnly(file: java.io.File, directory: Boolean) {
-        try {
+        val restricted = try {
             file.setReadable(false, false)
             file.setWritable(false, false)
             file.setExecutable(false, false)
             file.setReadable(true, true)
             file.setWritable(true, true)
             if (directory) file.setExecutable(true, true)
+            true
         } catch (_: Exception) {
-            // best effort; broker staging probe verifies directory permissions
+            false
+        }
+        val mode = try {
+            android.system.Os.lstat(file.path).st_mode
+        } catch (_: Exception) {
+            -1
+        }
+        if (!restricted || mode < 0 || !ownerOnlyMode(mode, directory)) {
+            throw java.io.IOException("Could not restrict ${file.name} to owner-only access.")
         }
     }
 
@@ -270,6 +286,19 @@ class IncomingTransfer(
         }
         abort("STREAM_TIMEOUT")
         return false
+    }
+
+    companion object {
+        /**
+         * True when a `st_mode` grants nothing to group/other and the owner can
+         * read and write (and traverse a directory). Owner execute is kept.
+         */
+        internal fun ownerOnlyMode(mode: Int, directory: Boolean): Boolean {
+            val permissions = mode and 0x1FF
+            if (permissions and 0x3F != 0) return false
+            if (permissions and 0x180 != 0x180) return false
+            return !directory || permissions and 0x40 != 0
+        }
     }
 }
 

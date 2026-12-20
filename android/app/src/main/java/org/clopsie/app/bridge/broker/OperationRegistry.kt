@@ -1422,6 +1422,18 @@ class OperationRegistry(
         if (!verify.ok) {
             throw OperationException("STAGING_VERIFY_FAILED", verify.reason ?: "Staging verification failed.")
         }
+        // L1: the archive chose modes and the extract ran without --selinux, so
+        // clamp every staged entry to owner-only and prove it before the swap.
+        if (!fs.normalizeStagingModes(File(extractDir, pkg).absolutePath)) {
+            throw OperationException("STAGING_VERIFY_FAILED", "Could not normalize the staging modes.")
+        }
+        val modeCheck = StagingVerifier.verifyOwnerOnly(extractDir.toPath(), pkg)
+        if (!modeCheck.ok) {
+            throw OperationException(
+                "STAGING_VERIFY_FAILED",
+                modeCheck.reason ?: "Staging modes are not owner-only.",
+            )
+        }
         val details = requirePackageDetails(pkg)
         val appId = details.appId ?: uidFor(pkg) ?: throw OperationException("UID_NOT_FOUND", "Could not resolve appId.")
         val targetDir = File("/data/user/0/$pkg")
@@ -1439,7 +1451,7 @@ class OperationRegistry(
         if (!stagedOwnership.ok) {
             throw OperationException("STAGING_VERIFY_FAILED", stagedOwnership.reason ?: "Staging ownership verification failed.")
         }
-        if (!fs.chcon(savedRootContext, stagedPath)) {
+        if (!fs.chcon(savedRootContext, stagedPath, recursive = true, timeoutMs = 120_000)) {
             throw OperationException("LABEL_VERIFY_FAILED", "Could not set the staged root SELinux context.")
         }
         val stagedRootContext = fs.context(stagedPath)

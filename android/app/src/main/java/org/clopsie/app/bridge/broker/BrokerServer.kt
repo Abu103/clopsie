@@ -190,13 +190,23 @@ class BrokerServer(
                             if (archiveSize <= 0 || incomingTransfers[transferId] == null) {
                                 val stagingDir = File("/data/local/tmp/clopsie-restore-${shortId()}")
                                 val archiveFile = File(stagingDir, "archive.tar.gz")
-                                incomingTransfers[transferId] = IncomingTransfer(
-                                    transferId = transferId,
-                                    stagingDir = stagingDir,
-                                    archiveFile = archiveFile,
-                                    expectedSize = archiveSize,
-                                    expectedSha256 = archiveSha,
-                                )
+                                val transfer = try {
+                                    IncomingTransfer(
+                                        transferId = transferId,
+                                        stagingDir = stagingDir,
+                                        archiveFile = archiveFile,
+                                        expectedSize = archiveSize,
+                                        expectedSha256 = archiveSha,
+                                    )
+                                } catch (error: Exception) {
+                                    sendError(
+                                        id,
+                                        "STAGING_FAILED",
+                                        error.message ?: "Could not create the restore staging area.",
+                                    )
+                                    continue
+                                }
+                                incomingTransfers[transferId] = transfer
                             }
                         }
                         requestPool.execute {
