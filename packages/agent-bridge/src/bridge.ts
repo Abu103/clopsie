@@ -34,9 +34,16 @@ import {
   type BridgeEndpoint,
 } from "./endpoint.js";
 import { BridgeError, toBridgeError, type BridgeErrorCode } from "./errors.js";
+import type { BridgeAuditOptions, BridgeAuditStatus } from "./audit-log.js";
 import { OpenAiCompatibleEyeAskProvider } from "./eye-ask.js";
 import type { EyeDaemon, EyeOptions } from "./eye-daemon.js";
 import { EyeService } from "./eye-service.js";
+import {
+  BridgeSafety,
+  type BridgeKillSwitchState,
+  type BridgeRateLimitConfig,
+  type BridgeRateLimitOptions,
+} from "./safety.js";
 import type {
   EyeActInput,
   EyeActToolResult,
@@ -110,6 +117,16 @@ export interface AgentBridgeOptions {
   eye?: EyeOptions;
   /** PC hello capabilities override (default: base v1 plus v1.1 receive fields). */
   capabilities?: readonly string[];
+  /** Append-only local action audit log (enabled by default under the state dir). */
+  audit?: BridgeAuditOptions;
+  /** PC-side per-device action rate limit (default 10/s, burst 20); false disables it. */
+  rateLimit?: BridgeRateLimitOptions | false;
+  /**
+   * Packages where actions are refused (default: package installers, permission
+   * controller, Settings); false or [] disables the guard. Env override:
+   * CLOPSIE_BRIDGE_SENSITIVE_PACKAGES (comma separated, empty disables).
+   */
+  sensitivePackages?: readonly string[] | false;
 }
 
 export interface BridgeConnectOptions {
@@ -179,6 +196,14 @@ export interface BridgeStatus {
   adb: { enabled: boolean; available: boolean | null; error: string | null };
   activeConnections: number;
   devices: BridgeDeviceInfo[];
+  killSwitch: BridgeKillSwitchState;
+  rateLimit: BridgeRateLimitConfig | null;
+  sensitivePackages: string[];
+  audit: BridgeAuditStatus;
+}
+
+export interface BridgeKillSwitchResult extends BridgeDisconnectResult {
+  killSwitch: BridgeKillSwitchState;
 }
 
 export interface BridgeSnapshotResult {
@@ -327,6 +352,7 @@ export class AgentBridge {
   private readonly defaultCapabilities: string[];
   private readonly now: () => number;
   private readonly eyeService: EyeService;
+  private readonly safety: BridgeSafety;
   private readonly sessions = new Map<string, BridgeSession>();
   private readonly caches = new Map<string, BridgePeerCache>();
   private readonly selectors = new Map<string, StickyTransportSelector>();
@@ -371,6 +397,15 @@ export class AgentBridge {
     this.defaultMaxEvents = options.maxEvents ?? BRIDGE_DEFAULT_MAX_EVENTS;
     this.defaultCapabilities = [...(options.capabilities ?? BRIDGE_PC_DEFAULT_CAPABILITIES)];
     this.now = options.now ?? (() => Date.now());
+    this.safety = new BridgeSafety(
+      this.stateDir,
+      {
+        ...(options.audit !== undefined ? { audit: options.audit } : {}),
+        ...(options.rateLimit !== undefined ? { rateLimit: options.rateLimit } : {}),
+        ...(options.sensitivePackages !== undefined ? { sensitivePackages: options.sensitivePackages } : {}),
+      },
+      this.now,
+    );
     this.eyeService = new EyeService(options.eye, this.now);
   }
 
@@ -417,6 +452,16 @@ export class AgentBridge {
             ...(askApiKey !== undefined && askApiKey.length > 0 ? { apiKey: askApiKey } : {}),
           }),
         },
+      };
+    }
+    const envSensitivePackages = process.env.CLOPSIE_BRIDGE_SENSITIVE_PACKAGES;
+    if (effectiveOptions.sensitivePackages === undefined && envSensitivePackages !== undefined) {
+      effectiveOptions = {
+        ...effectiveOptions,
+        sensitivePackages: envSensitivePackages
+          .split(",")
+          .map((entry) => entry.trim())
+          .filter((entry) => entry.length > 0),
       };
     }
 
@@ -500,6 +545,7 @@ export class AgentBridge {
     if (this.closed) {
       throw new BridgeError("not_connected", "bridge server is closed");
     }
+    this.safety.assertControlAllowed();
     if (deviceRef !== undefined) {
       if (typeof deviceRef !== "string" || deviceRef.trim().length === 0) {
         throw new BridgeError("invalid_argument", "device must be a non-empty id or name");
@@ -761,6 +807,7 @@ export class AgentBridge {
     if (this.closed) {
       throw new BridgeError("not_connected", "bridge server is closed");
     }
+    this.safety.assertControlAllowed();
     const preference = options.transport ?? "auto";
     if (preference !== "auto" && preference !== "adb" && preference !== "lan") {
       throw new BridgeError("invalid_argument", 'transport must be "auto", "adb", or "lan"');
@@ -1021,19 +1068,69 @@ export class AgentBridge {
 
   private async runAction(deviceRef: string | undefined, input: BridgeActionInput): Promise<BridgeActionResponse> {
     const session = this.resolveSession(deviceRef);
+    const result = await this.controlledAction(session, input);
+    return { device: { ...session.peer.device }, result };
+  }
+
+  /**
+   * Single choke point for every action the PC sends (bridge tools and Eye):
+   * kill switch, sensitive-package guard, per-device rate limit, then the
+   * audit log for the sent action and its result.
+   */
+  private async controlledAction(
+    session: BridgeSession,
+    input: BridgeActionInput,
+    options: { recordEyeAction?: boolean } = {},
+  ): Promise<BridgeActionResult> {
+    const recordEyeAction = options.recordEyeAction !== false;
+    const targetNode = input.ref !== undefined ? session.cache.findNode(input.ref) : null;
+    const snapshot = session.cache.getSnapshot();
+    const context = this.safety.beginAction(session.peer.device, input, {
+      ...(snapshot !== null ? { snapshotPackage: snapshot.package } : {}),
+      ...(targetNode !== null && targetNode.package !== undefined
+        ? { targetPackage: targetNode.package }
+        : {}),
+    });
     try {
       const result = await session.queueAction(input);
-      this.eyeService.recordBridgeAction(session.peerId, input, true);
-      return { device: { ...session.peer.device }, result };
+      this.safety.recordResult(context, { ok: true, code: "ok", elapsedMs: result.elapsedMs });
+      if (recordEyeAction) this.eyeService.recordBridgeAction(session.peerId, input, true);
+      return result;
     } catch (error) {
-      this.eyeService.recordBridgeAction(
-        session.peerId,
-        input,
-        false,
-        error instanceof Error ? error.message : String(error),
-      );
+      const mapped = toBridgeError(error);
+      const detail =
+        typeof mapped.details?.code === "string" ? mapped.details.code : undefined;
+      this.safety.recordResult(context, {
+        ok: false,
+        code: mapped.code,
+        ...(detail !== undefined ? { detail } : {}),
+      });
+      if (recordEyeAction) {
+        this.eyeService.recordBridgeAction(
+          session.peerId,
+          input,
+          false,
+          error instanceof Error ? error.message : String(error),
+        );
+      }
       throw error;
     }
+  }
+
+  /** Engage the local kill switch: block all actions and disconnect active control sessions. */
+  async engageKillSwitch(reason?: string): Promise<BridgeKillSwitchResult> {
+    const killSwitch = this.safety.engageKillSwitch(reason);
+    const disconnected = await this.disconnect();
+    return { killSwitch, ...disconnected };
+  }
+
+  /** Release the local kill switch. It does not reconnect; call bridge_connect again. */
+  releaseKillSwitch(): BridgeKillSwitchState {
+    return this.safety.releaseKillSwitch();
+  }
+
+  getKillSwitch(): BridgeKillSwitchState {
+    return this.safety.killSwitch;
   }
 
   private requireEyeAttachment(deviceRef?: string): { daemon: EyeDaemon; session: BridgeSession } {
@@ -1168,7 +1265,7 @@ export class AgentBridge {
   ): Promise<EyeActToolResult> {
     const attachment = this.requireEyeAttachment(deviceRef);
     const result = await attachment.daemon.act(input, (actionInput) =>
-      attachment.session.queueAction(actionInput),
+      this.controlledAction(attachment.session, actionInput, { recordEyeAction: false }),
     );
     return { device: { ...attachment.session.peer.device }, ...result };
   }
@@ -1243,6 +1340,7 @@ export class AgentBridge {
 
   status(): BridgeStatus {
     const devices = this.listDevices();
+    const safety = this.safety.status();
     return {
       contractVersion: BRIDGE_PROTOCOL_VERSION,
       defaultPort: BRIDGE_DEFAULT_PORT,
@@ -1255,6 +1353,10 @@ export class AgentBridge {
       adb: devices.adb,
       activeConnections: devices.devices.filter((device) => device.connected).length,
       devices: devices.devices,
+      killSwitch: safety.killSwitch,
+      rateLimit: safety.rateLimit,
+      sensitivePackages: safety.sensitivePackages,
+      audit: safety.audit,
     };
   }
 
@@ -1278,5 +1380,6 @@ export class AgentBridge {
     } catch (error) {
       this.lastAdbError = toBridgeError(error, "adb_unavailable").message;
     }
+    await this.safety.close();
   }
 }

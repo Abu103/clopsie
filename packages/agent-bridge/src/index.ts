@@ -11,6 +11,8 @@ export * from "./frames.js";
 export * from "./frame-stream.js";
 export * from "./endpoint.js";
 export * from "./transport.js";
+export * from "./audit-log.js";
+export * from "./safety.js";
 export * from "./state.js";
 export * from "./session.js";
 export * from "./bridge.js";
