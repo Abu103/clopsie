@@ -651,9 +651,12 @@ export class EyeDaemon {
   }): void {
     if (this.closed) return;
     const at = info.at ?? this.now();
+    // openUrl errors are never recorded with phone-supplied text: the URL can carry
+    // tokens or personal data in its path, query, or fragment.
+    const errorText = info.action === "openUrl" ? undefined : info.error;
     const suffix = info.ok
       ? ""
-      : ` [failed${info.error !== undefined && info.error.length > 0 ? `: ${clipText(info.error, 120)}` : ""}]`;
+      : ` [failed${errorText !== undefined && errorText.length > 0 ? `: ${clipText(errorText, 120)}` : ""}]`;
     const entry: EyeTimelineEntry = {
       at,
       revision: this.currentState !== null ? this.revision : null,

@@ -81,6 +81,8 @@ export interface BridgeSafetyActionTargets {
   snapshotPackage?: string;
   /** Package owning the target node, when the phone sent it. */
   targetPackage?: string;
+  /** Package targeted by launchApp (v1.2), even when the current screen is elsewhere. */
+  launchPackage?: string;
 }
 
 interface TokenBucket {
@@ -294,7 +296,7 @@ export class BridgeSafety {
   private deniedPackage(action: string, targets: BridgeSafetyActionTargets): string | null {
     if (this.sensitivePackages.size === 0) return null;
     if (ESCAPE_ACTIONS.has(action)) return null;
-    for (const candidate of [targets.snapshotPackage, targets.targetPackage]) {
+    for (const candidate of [targets.snapshotPackage, targets.targetPackage, targets.launchPackage]) {
       if (candidate !== undefined && this.sensitivePackages.has(candidate)) return candidate;
     }
     return null;

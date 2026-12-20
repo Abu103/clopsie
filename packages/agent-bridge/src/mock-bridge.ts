@@ -20,6 +20,7 @@ import {
   BRIDGE_ALL_CAPABILITIES,
   BRIDGE_DEFAULT_CAPABILITIES,
   BRIDGE_PROTOCOL_VERSION,
+  bridgeActionCapability,
   normalizeBridgeActionErrorCode,
   type BridgeActionMessage,
   type BridgeActionResultMessage,
@@ -161,6 +162,9 @@ function cloneAction(action: BridgeActionMessage): BridgeActionMessage {
   if (action.text !== undefined) copy.text = action.text;
   if (action.durationMs !== undefined) copy.durationMs = action.durationMs;
   if (action.direction !== undefined) copy.direction = action.direction;
+  if (action.package !== undefined) copy.package = action.package;
+  if (action.url !== undefined) copy.url = action.url;
+  if (action.mode !== undefined) copy.mode = action.mode;
   return copy;
 }
 
@@ -439,14 +443,12 @@ export class MockBridge {
         await this.sendFullSnapshot(connection);
         return;
       case "action": {
-        if (
-          (message.action === "scroll" || message.action === "focus") &&
-          !this.capabilities.includes(message.action)
-        ) {
+        const requiredCapability = bridgeActionCapability(message.action);
+        if (requiredCapability !== null && !this.capabilities.includes(requiredCapability)) {
           await this.trySendError(
             connection,
             "protocol_error",
-            `action ${message.action} requires phone capability "${message.action}"`,
+            `action ${message.action} requires phone capability "${requiredCapability}"`,
           );
           return;
         }

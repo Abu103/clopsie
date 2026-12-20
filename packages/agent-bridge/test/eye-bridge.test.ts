@@ -382,7 +382,7 @@ describe("Eye MCP tools over the loopback mock bridge", () => {
       },
     });
     fixtureRef = fixture;
-    const server = new McpServer({ bridge: fixture.bridge, version: "0.1.0" });
+    const server = new McpServer({ bridge: fixture.bridge, version: "0.1.0", profile: "full" });
     await server.handle({
       jsonrpc: "2.0",
       id: 1,

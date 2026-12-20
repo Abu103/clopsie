@@ -338,7 +338,7 @@ describe("Eye OCR and MCP tools over the loopback mock bridge", () => {
       },
     });
     mockRef = fixture.mock;
-    const server = new McpServer({ bridge: fixture.bridge, version: "0.1.0" });
+    const server = new McpServer({ bridge: fixture.bridge, version: "0.1.0", profile: "full" });
     let nextId = 1;
     const rpc = async (method: string, params?: Record<string, unknown>): Promise<JsonRpcResponse> => {
       const response = await server.handle({ jsonrpc: "2.0", id: nextId++, method, ...(params ? { params } : {}) });

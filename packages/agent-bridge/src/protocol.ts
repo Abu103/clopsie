@@ -28,6 +28,11 @@ export const BRIDGE_MAX_TEXT_CHARS = 16384;
 export const BRIDGE_MAX_FLAGS = 32;
 export const BRIDGE_MAX_FLAG_CHARS = 64;
 export const BRIDGE_MAX_PACKAGE_CHARS = 256;
+/** v1.2 launchApp package field bound (contract: 1-255 chars). */
+export const BRIDGE_MAX_LAUNCH_PACKAGE_CHARS = 255;
+export const BRIDGE_LAUNCH_PACKAGE_PATTERN = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/;
+/** v1.2 openUrl field bound (contract: 1-2048 chars). */
+export const BRIDGE_MAX_URL_CHARS = 2048;
 export const BRIDGE_MAX_EVENT_NAME_CHARS = 128;
 export const BRIDGE_MAX_EVENT_DETAIL_BYTES = 8 * 1024;
 export const BRIDGE_MAX_ACTION_TEXT_BYTES = 16 * 1024;
@@ -57,6 +62,14 @@ export const BRIDGE_V1_1_CAPABILITIES = [
   "action-error-code",
 ] as const;
 
+/** v1.2 capabilities. The phone advertises the new actions it accepts; the PC advertises none of them. */
+export const BRIDGE_V1_2_CAPABILITIES = [
+  "launch-app",
+  "open-url",
+  "notification-shade",
+  "ime-action",
+] as const;
+
 /** v1.1 receive capabilities advertised by the PC hello (and gated by the phone hello). */
 export const BRIDGE_V1_1_RECEIVE_CAPABILITIES = [
   "capture-id",
@@ -78,6 +91,7 @@ export const BRIDGE_PC_DEFAULT_CAPABILITIES = [
 export const BRIDGE_ALL_CAPABILITIES = [
   ...BRIDGE_BASE_CAPABILITIES,
   ...BRIDGE_V1_1_CAPABILITIES,
+  ...BRIDGE_V1_2_CAPABILITIES,
 ] as const;
 
 export const BRIDGE_ACTION_ERROR_CODES = [
@@ -88,6 +102,13 @@ export const BRIDGE_ACTION_ERROR_CODES = [
   "locked",
   "busy",
   "failed",
+  // v1.2 action codes.
+  "app_not_found",
+  "not_launchable",
+  "invalid_url",
+  "no_handler",
+  "no_ime_target",
+  "unsupported",
 ] as const;
 
 export type BridgeActionErrorCode = (typeof BRIDGE_ACTION_ERROR_CODES)[number];
@@ -197,16 +218,48 @@ export type BridgeActionName =
   | "focus"
   | "back"
   | "home"
-  | "recents";
+  | "recents"
+  | "launchApp"
+  | "openUrl"
+  | "notificationShade"
+  | "imeAction";
 
 export type BridgeScrollDirection = "forward" | "backward" | "left" | "right";
+
+/** v1.2 notificationShade modes: open or close the shade; the action never reads notifications. */
+export type BridgeShadeMode = "open" | "dismiss";
+
+const ACTION_CAPABILITIES: Readonly<Partial<Record<BridgeActionName, string>>> = {
+  scroll: "scroll",
+  focus: "focus",
+  launchApp: "launch-app",
+  openUrl: "open-url",
+  notificationShade: "notification-shade",
+  imeAction: "ime-action",
+};
+
+/** Phone capability an action requires, or null for base v1 actions. */
+export function bridgeActionCapability(action: BridgeActionName): string | null {
+  return ACTION_CAPABILITIES[action] ?? null;
+}
+
+/** True for the four capability-gated v1.2 actions. */
+export function isBridgeV12Action(action: BridgeActionName): boolean {
+  return (
+    action === "launchApp" ||
+    action === "openUrl" ||
+    action === "notificationShade" ||
+    action === "imeAction"
+  );
+}
 
 /**
  * Wire action message. For tap/longPress x and y are pixel coordinates; for
  * swipe x and y are [from, to] coordinate pairs ([x1, x2] and [y1, y2]).
  * For scroll, direction is required and the target is ref xor x/y anchor
  * (both optional; absent targets the focused scrollable node). Focus requires
- * ref only.
+ * ref only. v1.2: launchApp requires package, openUrl requires url, and
+ * notificationShade requires mode.
  */
 export interface BridgeActionMessage {
   type: "action";
@@ -218,6 +271,12 @@ export interface BridgeActionMessage {
   text?: string;
   durationMs?: number;
   direction?: BridgeScrollDirection;
+  /** v1.2 launchApp target package (MAIN/LAUNCHER only, own package refused). */
+  package?: string;
+  /** v1.2 openUrl target: absolute http/https URL, no credentials. */
+  url?: string;
+  /** v1.2 notificationShade mode. */
+  mode?: BridgeShadeMode;
 }
 
 export interface BridgeActionResultMessage {

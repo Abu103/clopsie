@@ -1,6 +1,8 @@
 /** Compact agent-facing text for Eye tools. No base64 blobs or secrets in text. */
 
 import { formatEventLine, formatTimestamp } from "./format.js";
+import { EYE_CLIP_MAX_SECONDS } from "./eye-types.js";
+import { translateWeakText } from "./weak-surface.js";
 import type {
   EyeActToolResult,
   EyeAskToolResult,
@@ -15,6 +17,15 @@ import type {
   EyeVideoToolResult,
   EyeWatchToolResult,
 } from "./eye-types.js";
+
+export interface EyeFormatOptions {
+  /** Translate only server-generated prose for the weak phone_* profile; phone data stays verbatim. */
+  weak?: boolean;
+}
+
+function proseFor(options: EyeFormatOptions): (text: string) => string {
+  return options.weak === true ? translateWeakText : (text) => text;
+}
 
 function quote(value: string, maxChars = 120): string {
   const trimmed = value.trim();
@@ -39,7 +50,12 @@ function describeNode(node: EyeNodeSummary): string {
   return line;
 }
 
-export function formatEyeStateText(state: EyeState, deviceName?: string): string {
+export function formatEyeStateText(
+  state: EyeState,
+  deviceName?: string,
+  options: EyeFormatOptions = {},
+): string {
+  const prose = proseFor(options);
   const lines: string[] = [];
   lines.push(
     `Eye state rev ${state.revision} | seq ${state.seq} | ${state.app.package}${state.app.title !== null ? ` (${quote(state.app.title, 80)})` : ""} | ${state.screen.width}x${state.screen.height} | ${formatTimestamp(state.timestamp)}${deviceName !== undefined ? ` | ${deviceName}` : ""}`,
@@ -63,7 +79,7 @@ export function formatEyeStateText(state: EyeState, deviceName?: string): string
   lines.push(
     state.frame !== null
       ? `Frame: seq ${state.frame.seq} ${state.frame.width}x${state.frame.height} ${kb(state.frame.bytes)} | ${formatTimestamp(state.frame.timestamp)}`
-      : "Frame: none yet; call eye_start so screenshots stream, then retry.",
+      : prose("Frame: none yet; call eye_start so screenshots stream, then retry."),
   );
   if (state.truncated) {
     lines.push("Note: lists/text were truncated to Eye size limits; bounded data is in structuredContent.");
@@ -117,13 +133,19 @@ function formatWatchCursor(result: EyeWatchToolResult): string {
   return "now";
 }
 
-export function formatEyeWatchText(result: EyeWatchToolResult): string {
+export function formatEyeWatchText(
+  result: EyeWatchToolResult,
+  options: EyeFormatOptions = {},
+): string {
+  const prose = proseFor(options);
   const lines: string[] = [];
   if (result.timedOut) {
     lines.push(
       `No Eye change after ${formatWatchCursor(result)} before timeout | latest rev ${result.revision} | seq ${result.seq} | ${result.state.app.package} | ${result.state.interactive.length} interactive node(s).`,
     );
-    lines.push("Call eye_watch again with a larger timeoutMs, or call eye_state for the current materialized state.");
+    lines.push(
+      prose("Call eye_watch again with a larger timeoutMs, or call eye_state for the current materialized state."),
+    );
     return lines.join("\n");
   }
   lines.push(
@@ -134,7 +156,11 @@ export function formatEyeWatchText(result: EyeWatchToolResult): string {
   return lines.join("\n");
 }
 
-export function formatEyeActText(result: EyeActToolResult): string {
+export function formatEyeActText(
+  result: EyeActToolResult,
+  options: EyeFormatOptions = {},
+): string {
+  const prose = proseFor(options);
   const lines: string[] = [];
   const settleLabel = result.settled ? "settled" : result.timedOut ? "timed out" : "not settled";
   lines.push(
@@ -144,7 +170,9 @@ export function formatEyeActText(result: EyeActToolResult): string {
     lines.push(formatEyeDiffText(result.diff));
   } else {
     lines.push(
-      "No materialized UI change was observed before the settle timeout. Check eye_state or retry with a larger settleTimeoutMs for slower transitions.",
+      prose(
+        "No materialized UI change was observed before the settle timeout. Check eye_state or retry with a larger settleTimeoutMs for slower transitions.",
+      ),
     );
   }
   lines.push(
@@ -153,14 +181,21 @@ export function formatEyeActText(result: EyeActToolResult): string {
   return lines.join("\n");
 }
 
-export function formatEyeClipText(result: EyeClipToolResult): string {
+export function formatEyeClipText(
+  result: EyeClipToolResult,
+  options: EyeFormatOptions & { maxSeconds?: number } = {},
+): string {
+  const maxSeconds = options.maxSeconds ?? EYE_CLIP_MAX_SECONDS;
+  const prose = proseFor(options);
   const lines: string[] = [];
   lines.push(
     `Eye clip last ${result.window.seconds}s | ${formatTimestamp(result.window.from)}..${formatTimestamp(result.window.to)} | ${result.framesInWindow} frame(s) in window, ${result.totalFramesInRing} in ring | ${result.keyframes.length} keyframe(s) | ${result.timeline.length} timeline entry(ies)${result.truncated ? " | truncated" : ""}`,
   );
   if (result.keyframes.length === 0) {
     lines.push(
-      "Keyframes: none in this window. Call eye_start so screenshots stream, wait for frames, or use a larger seconds value (up to 60).",
+      prose(
+        `Keyframes: none in this window. Call eye_start so screenshots stream, wait for frames, or use a larger seconds value (up to ${maxSeconds}).`,
+      ),
     );
   } else {
     result.keyframes.forEach((keyframe, index) => {
@@ -223,12 +258,16 @@ function formatDaemonStatus(daemon: EyeDaemonStatus): string[] {
   return lines;
 }
 
-export function formatEyeStatusText(result: EyeStatusResult): string {
+export function formatEyeStatusText(
+  result: EyeStatusResult,
+  options: EyeFormatOptions = {},
+): string {
+  const prose = proseFor(options);
   const lines: string[] = [];
   if (!result.running || result.daemon === null) {
     lines.push(`Eye daemon: not running | active daemons: ${result.activeDaemons}`);
     if (result.device !== null) lines.push(`Device: ${result.device.name} [${result.device.id}]`);
-    lines.push("Call bridge_connect, then eye_start to start the Eye daemon.");
+    lines.push(prose("Call bridge_connect, then eye_start to start the Eye daemon."));
     return lines.join("\n");
   }
   lines.push(
@@ -236,19 +275,25 @@ export function formatEyeStatusText(result: EyeStatusResult): string {
   );
   lines.push(...formatDaemonStatus(result.daemon));
   if (result.daemon.ocr.provider === "none") {
-    lines.push("  tip: no OCR provider is configured; eye_state/eye_clip still report accessibility text and frames.");
+    lines.push(
+      prose("  tip: no OCR provider is configured; eye_state/eye_clip still report accessibility text and frames."),
+    );
   }
   return lines.join("\n");
 }
 
-export function formatEyeStartText(result: EyeStartResult): string {
+export function formatEyeStartText(
+  result: EyeStartResult,
+  options: EyeFormatOptions = {},
+): string {
+  const prose = proseFor(options);
   const lines: string[] = [
     `Eye daemon ${result.alreadyRunning ? "already running" : "started"} for ${result.device.name} [${result.device.id}] | screenshots ${result.subscription.includeScreenshots ? "on" : "off"} at ${result.subscription.maxFps} fps | rev ${result.daemon.revision} | seq ${result.daemon.seq}`,
   ];
   if (result.state !== null) {
-    lines.push(formatEyeStateText(result.state, result.device.name));
+    lines.push(formatEyeStateText(result.state, result.device.name, options));
   } else {
-    lines.push("Waiting for the first snapshot; call eye_state after the phone screen updates.");
+    lines.push(prose("Waiting for the first snapshot; call eye_state after the phone screen updates."));
   }
   lines.push(...formatDaemonStatus(result.daemon));
   return lines.join("\n");

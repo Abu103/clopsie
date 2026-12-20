@@ -70,6 +70,8 @@ import {
   BRIDGE_MAX_EVENTS_LIMIT,
   BRIDGE_MAX_FPS_LIMIT,
   BRIDGE_PROTOCOL_VERSION,
+  bridgeActionCapability,
+  isBridgeV12Action,
   type BridgeActionResult,
   type BridgeActionName,
   type BridgeResolvedSnapshot,
@@ -1073,9 +1075,30 @@ export class AgentBridge {
   }
 
   /**
+   * Gate v1.2 actions on the connected phone's advertised hello capabilities
+   * before any safety check or send: an unadvertised action would be a fatal
+   * protocol_error on the phone, which closes the connection.
+   */
+  private assertActionCapability(session: BridgeSession, input: BridgeActionInput): void {
+    if (!isBridgeV12Action(input.action)) return;
+    const capability = bridgeActionCapability(input.action);
+    if (capability === null) return;
+    if (session.phoneHello.capabilities.includes(capability)) return;
+    throw new BridgeError(
+      "unsupported",
+      `the connected phone did not advertise "${capability}", so ${input.action} was not sent`,
+      {
+        reason: capability,
+        details: { action: input.action, capability },
+        hint: `The phone must support Agent Bridge v1.2 ${capability}. Use tap/type to reach the same screen, or update the Clopsie app on the phone.`,
+      },
+    );
+  }
+
+  /**
    * Single choke point for every action the PC sends (bridge tools and Eye):
-   * kill switch, sensitive-package guard, per-device rate limit, then the
-   * audit log for the sent action and its result.
+   * capability gate, kill switch, sensitive-package guard, per-device rate
+   * limit, then the audit log for the sent action and its result.
    */
   private async controlledAction(
     session: BridgeSession,
@@ -1083,12 +1106,16 @@ export class AgentBridge {
     options: { recordEyeAction?: boolean } = {},
   ): Promise<BridgeActionResult> {
     const recordEyeAction = options.recordEyeAction !== false;
+    this.assertActionCapability(session, input);
     const targetNode = input.ref !== undefined ? session.cache.findNode(input.ref) : null;
     const snapshot = session.cache.getSnapshot();
     const context = this.safety.beginAction(session.peer.device, input, {
       ...(snapshot !== null ? { snapshotPackage: snapshot.package } : {}),
       ...(targetNode !== null && targetNode.package !== undefined
         ? { targetPackage: targetNode.package }
+        : {}),
+      ...(input.action === "launchApp" && input.package !== undefined
+        ? { launchPackage: input.package }
         : {}),
     });
     try {
