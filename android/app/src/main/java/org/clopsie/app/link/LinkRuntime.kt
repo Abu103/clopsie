@@ -305,6 +305,35 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
         }
 
     // ---------------------------------------------------------------------
+    // Agent Bridge accessors (read-only; bridge code never reads identity
+    // files or the pair store directly — design sections 5 and 8)
+    // ---------------------------------------------------------------------
+
+    /** The shared Link device identity for the Agent Bridge TLS listener. */
+    fun bridgeIdentity(): LocalLinkIdentity? {
+        ensureInitializedBlocking()
+        return localIdentity
+    }
+
+    /** The paired-peer record for a client certificate fingerprint, or null. */
+    fun bridgePairedPeer(fingerprint: String): PairedPeer? {
+        ensureInitializedBlocking()
+        peerStore.ensureLoadedBlocking()
+        return peerStore.findByFingerprint(fingerprint)
+    }
+
+    @Volatile
+    private var bridgePeerForgotten: ((String) -> Unit)? = null
+
+    /**
+     * The Agent Bridge runtime registers here so forgetting a Link peer also
+     * closes that peer's live bridge sessions.
+     */
+    fun setBridgePeerForgottenListener(listener: (String) -> Unit) {
+        bridgePeerForgotten = listener
+    }
+
+    // ---------------------------------------------------------------------
     // Pairing codes
     // ---------------------------------------------------------------------
 
@@ -460,6 +489,8 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
         peerStore.remove(peerId)
         if (peer != null) {
             server?.closePeerConnections(peer.fingerprint)
+            // The Agent Bridge reuses this pair store: drop its live sessions too.
+            bridgePeerForgotten?.invoke(peer.fingerprint)
         }
         refreshPeers()
         updateState {

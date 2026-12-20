@@ -2,5 +2,5 @@
 <resources>
     <string name="app_name">Clopsie</string>
     <string name="interaction_capture_service_label">Clopsie interaction capture</string>
-    <string name="interaction_capture_service_description">Records taps, scrolls, focus, window changes, and opt-in redacted text changes only while Clopsie is recording. Never reads the clipboard, passwords, or screen content.</string>
+    <string name="interaction_capture_service_description">Records taps, scrolls, focus, window changes, and opt-in redacted text changes only while Clopsie is recording, and feeds the Agent Bridge only while you have it turned on. Never reads the clipboard or passwords.</string>
 </resources>

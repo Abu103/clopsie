@@ -32,6 +32,8 @@ data class AppSettings(
     val recordingBackend: RecordingBackendPreference = RecordingBackendPreference.AUTO,
     val interactionCapture: Boolean = false,
     val interactionTextCapture: Boolean = false,
+    /** Independent of interactionCapture: remote-control consent, off by default. */
+    val agentBridgeEnabled: Boolean = false,
 )
 
 class SettingsStore(context: Context) {
@@ -80,6 +82,7 @@ class SettingsStore(context: Context) {
         mutate { it.copy(recordingBackend = preference) }
     fun setInteractionCapture(enabled: Boolean) = mutate { it.copy(interactionCapture = enabled) }
     fun setInteractionTextCapture(enabled: Boolean) = mutate { it.copy(interactionTextCapture = enabled) }
+    fun setAgentBridgeEnabled(enabled: Boolean) = mutate { it.copy(agentBridgeEnabled = enabled) }
 
     private fun mutate(transform: (AppSettings) -> AppSettings) {
         var persistNow: AppSettings? = null
@@ -123,6 +126,7 @@ class SettingsStore(context: Context) {
             .putString(KEY_BACKEND, settings.recordingBackend.id)
             .putBoolean(KEY_INTERACTION, settings.interactionCapture)
             .putBoolean(KEY_INTERACTION_TEXT, settings.interactionTextCapture)
+            .putBoolean(KEY_AGENT_BRIDGE, settings.agentBridgeEnabled)
             .apply()
     }
 
@@ -134,6 +138,7 @@ class SettingsStore(context: Context) {
         recordingBackend = RecordingBackendPreference.fromId(prefs.getString(KEY_BACKEND, null)),
         interactionCapture = prefs.getBoolean(KEY_INTERACTION, false),
         interactionTextCapture = prefs.getBoolean(KEY_INTERACTION_TEXT, false),
+        agentBridgeEnabled = prefs.getBoolean(KEY_AGENT_BRIDGE, false),
     )
 
     companion object {
@@ -145,5 +150,6 @@ class SettingsStore(context: Context) {
         private const val KEY_BACKEND = "recording_backend"
         private const val KEY_INTERACTION = "interaction_capture"
         private const val KEY_INTERACTION_TEXT = "interaction_text_capture"
+        private const val KEY_AGENT_BRIDGE = "agent_bridge_enabled"
     }
 }

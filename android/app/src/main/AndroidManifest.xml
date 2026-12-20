@@ -88,6 +88,12 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <service
+            android:name=".agentbridge.AgentBridgeService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync"
+            android:stopWithTask="false" />
+
         <!-- Exactly as the upstream Shizuku-API README specifies. -->
         <provider
             android:name="rikka.shizuku.ShizukuProvider"

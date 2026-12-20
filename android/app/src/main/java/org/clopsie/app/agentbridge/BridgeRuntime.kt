@@ -1,0 +1,765 @@
+package org.clopsie.app.agentbridge
+
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.clopsie.app.link.LocalLinkIdentity
+import org.clopsie.app.link.PairedPeer
+import kotlin.concurrent.thread
+
+/** UI-facing bridge state for the Settings card; text is the signal, color is redundant. */
+data class BridgeUiState(
+    val enabled: Boolean = false,
+    val listening: Boolean = false,
+    val port: Int = BridgeProtocol.DEFAULT_PORT,
+    val connectedPeerName: String? = null,
+    val sensorConnected: Boolean = false,
+    val sensorDegraded: Boolean = false,
+    val lastError: String? = null,
+)
+
+/** Count-only telemetry; frame content never reaches the logs or this state. */
+data class BridgeCounters(
+    val snapshotsEmitted: Int = 0,
+    val identicalSkips: Int = 0,
+    val oversizeSkips: Int = 0,
+    val timeoutSkips: Int = 0,
+    val eventsEmitted: Int = 0,
+    /** Accessibility events that passed the consumer gate and marked the snapshot dirty. */
+    val eventsMarked: Int = 0,
+    val actionsOk: Int = 0,
+    val actionsFailed: Int = 0,
+    val screenshotsSent: Int = 0,
+    val screenshotsDropped: Int = 0,
+    val secureWindowSkips: Int = 0,
+)
+
+/** The accessibility sensor the bridge consumes; the Android service registers an implementation. */
+interface BridgeSensor {
+    val windowSource: BridgeWindowSource
+    val frameSource: BridgeFrameSource
+}
+
+/**
+ * Process-wide Agent Bridge coordinator in the LinkRuntime/AppGraph style: owns
+ * the TLS server, the single subscribed session, the snapshot/action/screenshot
+ * workers, and the accessibility sensor gate. Pure JVM (StateFlow plus daemon
+ * threads) so the whole coordination layer is unit-testable; the Android
+ * foreground service only drives [startListening]/[stopListening].
+ *
+ * Start conditions, all required: the setting on and the accessibility service
+ * enabled at start time. Revocation is immediate: turning the setting off,
+ * disabling the accessibility service, or an interrupt stops streaming and
+ * actions; an active session receives `error permission_denied` and is closed.
+ */
+class BridgeRuntime(
+    private val trust: BridgeTrust,
+    private val jpegEncoder: BridgeJpegEncoder? = null,
+    private val clock: () -> Long = System::currentTimeMillis,
+    private val onLog: (String) -> Unit = {},
+) : BridgeSessionHost {
+    private val stateLock = Any()
+    private val _state = MutableStateFlow(BridgeUiState())
+    val state: StateFlow<BridgeUiState> = _state.asStateFlow()
+
+    @Volatile
+    private var enabled = false
+
+    @Volatile
+    private var running = false
+
+    @Volatile
+    private var workersRunning = false
+
+    @Volatile
+    private var sensor: BridgeSensor? = null
+
+    @Volatile
+    private var sensorDegraded = false
+
+    /**
+     * Cheap volatile gate the accessibility service checks before reading any
+     * event metadata (issue #33 invariant): false whenever the setting is off,
+     * no sensor is registered, or the sensor is degraded.
+     */
+    @Volatile
+    var isBridgeConsumerActive: Boolean = false
+        private set
+
+    private var server: BridgeServer? = null
+    private val sessions = ConcurrentHashMap.newKeySet<BridgeSession>()
+
+    @Volatile
+    private var subscribedSession: BridgeSession? = null
+
+    private val coalescer = SnapshotCoalescer()
+
+    @Volatile
+    private var immediateRebuild = false
+
+    @Volatile
+    private var lastWindowTitle: String? = null
+
+    @Volatile
+    private var lastSnapshotPackage: String? = null
+
+    @Volatile
+    private var lastStreamAt = 0L
+
+    @Volatile
+    private var lastDirtyAt = 0L
+
+    private val actionQueue = LinkedBlockingQueue<PendingAction>(MAX_PENDING_ACTIONS)
+    private val pendingCapture = AtomicReference<PendingCapture?>()
+
+    private var snapshotThread: Thread? = null
+    private var actionThread: Thread? = null
+    private var screenshotThread: Thread? = null
+
+    @Volatile
+    private var snapshotsEmitted = 0
+
+    @Volatile
+    private var identicalSkips = 0
+
+    @Volatile
+    private var oversizeSkips = 0
+
+    @Volatile
+    private var timeoutSkips = 0
+
+    @Volatile
+    private var eventsEmitted = 0
+
+    @Volatile
+    private var eventsMarked = 0
+
+    @Volatile
+    private var actionsOk = 0
+
+    @Volatile
+    private var actionsFailed = 0
+
+    @Volatile
+    private var screenshotsSent = 0
+
+    @Volatile
+    private var screenshotsDropped = 0
+
+    @Volatile
+    private var secureWindowSkips = 0
+
+    private class PendingAction(val session: BridgeSession, val action: ActionMessage)
+    private class PendingCapture(val session: BridgeSession, val captureId: String?)
+
+    fun counters(): BridgeCounters = BridgeCounters(
+        snapshotsEmitted = snapshotsEmitted,
+        identicalSkips = identicalSkips,
+        oversizeSkips = oversizeSkips,
+        timeoutSkips = timeoutSkips,
+        eventsEmitted = eventsEmitted,
+        eventsMarked = eventsMarked,
+        actionsOk = actionsOk,
+        actionsFailed = actionsFailed,
+        screenshotsSent = screenshotsSent,
+        screenshotsDropped = screenshotsDropped,
+        secureWindowSkips = secureWindowSkips,
+    )
+
+    fun notificationText(): String =
+        if (running) {
+            "Listening for paired PCs on port ${_state.value.port} · only PCs paired in Link can connect"
+        } else {
+            "Starting the Agent Bridge listener"
+        }
+
+    // ------------------------------------------------------------------
+    // Setting and listener lifecycle
+    // ------------------------------------------------------------------
+
+    /**
+     * The Settings toggle. Turning it off revokes immediately: live sessions
+     * receive `error permission_denied` and are closed, and nothing keeps
+     * listening. Turning it on only arms the gate; the foreground service owns
+     * starting the listener (design section 3.1).
+     */
+    fun setSettingEnabled(value: Boolean) {
+        if (value) {
+            enabled = true
+            refreshGateFlag()
+            updateState { it.copy(enabled = true) }
+            return
+        }
+        enabled = false
+        refreshGateFlag()
+        closeAllSessions(BridgeErrorCodes.PERMISSION_DENIED, "the Agent Bridge setting was turned off")
+        stopListening()
+        updateState { it.copy(enabled = false, listening = false, connectedPeerName = null) }
+    }
+
+    @Synchronized
+    fun startListening(port: Int = BridgeProtocol.DEFAULT_PORT): Boolean {
+        if (running) return true
+        enabled = true
+        refreshGateFlag()
+        val newServer = BridgeServer(
+            trust = trust,
+            sessionFactory = object : BridgeSessionFactory {
+                override fun createSession(
+                    input: InputStream,
+                    output: OutputStream,
+                    peer: PairedPeer,
+                    control: BridgeSessionControl,
+                ): BridgeSession = newSession(input, output, peer, control)
+            },
+            onListening = { boundPort ->
+                updateState { it.copy(listening = true, port = boundPort, lastError = null) }
+                onLog("Agent Bridge listening on port $boundPort")
+            },
+            onLog = onLog,
+        )
+        return try {
+            newServer.start(port)
+            server = newServer
+            running = true
+            startWorkers()
+            updateState { it.copy(enabled = true, listening = true, lastError = null) }
+            true
+        } catch (error: Exception) {
+            try {
+                newServer.stop()
+            } catch (_: Exception) {
+                // ignore
+            }
+            updateState {
+                it.copy(
+                    listening = false,
+                    lastError = "Could not start the Agent Bridge listener: " +
+                        (error.message ?: error.javaClass.simpleName),
+                )
+            }
+            false
+        }
+    }
+
+    @Synchronized
+    fun stopListening() {
+        running = false
+        try {
+            server?.stop()
+        } catch (_: Exception) {
+            // ignore
+        }
+        server = null
+        stopWorkers()
+        closeAllSessions(code = null, message = null)
+        updateState { it.copy(listening = false, connectedPeerName = null) }
+    }
+
+    /** Full teardown for tests and process shutdown. */
+    @Synchronized
+    fun shutdown() {
+        enabled = false
+        refreshGateFlag()
+        closeAllSessions(code = null, message = null)
+        stopListening()
+        sensor = null
+        updateState {
+            it.copy(enabled = false, listening = false, connectedPeerName = null, sensorConnected = false)
+        }
+    }
+
+    /** Link forgot a peer: drop its live bridge sessions (one new call site, design section 8). */
+    fun closePeerConnections(fingerprint: String) {
+        server?.closePeerConnections(fingerprint)
+    }
+
+    private fun newSession(
+        input: InputStream,
+        output: OutputStream,
+        peer: PairedPeer,
+        control: BridgeSessionControl,
+    ): BridgeSession {
+        val identity = trust.localIdentity()
+        val device = BridgeDevice(
+            id = identity?.deviceId ?: "unknown",
+            name = identity?.deviceName ?: "Clopsie device",
+            platform = "android",
+            version = LocalLinkIdentity.APP_VERSION,
+        )
+        val session = BridgeSession(input, output, peer, device, advertisedCapabilities(), this, control, clock)
+        sessions.add(session)
+        return session
+    }
+
+    /**
+     * Duplex hello capabilities: the base set minus `screenshot` below API 30
+     * (takeScreenshot is unavailable there and `capture` then answers
+     * `unavailable`), plus the v1.1 actions and receive-gated fields the phone
+     * implements (design sections 1.3 and 5).
+     */
+    private fun advertisedCapabilities(): List<String> {
+        val frameSupported = sensor?.frameSource?.supported == true
+        val capabilities = BridgeProtocol.BASE_CAPABILITIES
+            .filterNot { it == "screenshot" && !frameSupported }
+            .toMutableList()
+        capabilities += "scroll"
+        capabilities += "focus"
+        capabilities += "capture-id"
+        capabilities += "node-package"
+        capabilities += "snapshot-truncated"
+        capabilities += "action-error-code"
+        return capabilities
+    }
+
+    // ------------------------------------------------------------------
+    // Accessibility sensor registration and gating
+    // ------------------------------------------------------------------
+
+    @Synchronized
+    fun onSensorConnected(newSensor: BridgeSensor) {
+        sensor = newSensor
+        sensorDegraded = false
+        refreshGateFlag()
+        updateState { it.copy(sensorConnected = true, sensorDegraded = false) }
+        if (enabled) {
+            // The sensor arrived: build once so a subscribed session sees the screen.
+            markDirty(immediate = true)
+        }
+    }
+
+    fun onSensorDisconnected() {
+        synchronized(this) {
+            sensor = null
+            refreshGateFlag()
+            updateState { it.copy(sensorConnected = false, sensorDegraded = false) }
+        }
+        // Losing the accessibility service stops streaming and actions immediately;
+        // an active session receives error permission_denied and is closed.
+        closeAllSessions(BridgeErrorCodes.PERMISSION_DENIED, "the Clopsie accessibility service is no longer enabled")
+    }
+
+    /** onInterrupt: mark degraded (no builds, actions fail) until onServiceConnected runs again. */
+    fun onSensorInterrupted() {
+        synchronized(this) {
+            sensorDegraded = true
+            refreshGateFlag()
+            updateState { it.copy(sensorDegraded = true) }
+        }
+    }
+
+    private fun refreshGateFlag() {
+        isBridgeConsumerActive = enabled && sensor != null && !sensorDegraded
+    }
+
+    /**
+     * Called from the accessibility callback thread: primitives only, no window
+     * traversal, no socket I/O, no JSON. The cheap volatile gate answers before
+     * any work, preserving the issue #33 invariant.
+     */
+    fun onBridgeEvent(windowTitle: String?) {
+        if (!isBridgeConsumerActive) return
+        if (windowTitle != null) lastWindowTitle = windowTitle
+        eventsMarked++
+        markDirty(immediate = false)
+    }
+
+    private fun markDirty(immediate: Boolean) {
+        val now = clock()
+        synchronized(coalescer) { coalescer.markDirty(now) }
+        lastDirtyAt = now
+        if (immediate) immediateRebuild = true
+    }
+
+    // ------------------------------------------------------------------
+    // BridgeSessionHost
+    // ------------------------------------------------------------------
+
+    override fun onSessionSubscribeRequest(session: BridgeSession, subscribe: SubscribeMessage): Boolean {
+        synchronized(this) {
+            val current = subscribedSession
+            if (current != null && current !== session) return false
+            subscribedSession = session
+            return true
+        }
+    }
+
+    override fun onSessionSubscribed(session: BridgeSession, subscribe: SubscribeMessage) {
+        lastSnapshotPackage = null
+        lastWindowTitle = null
+        lastStreamAt = 0L
+        updateState { it.copy(connectedPeerName = session.peer.name) }
+        markDirty(immediate = true)
+    }
+
+    override fun onSessionClosed(session: BridgeSession) {
+        sessions.remove(session)
+        val wasSubscribed = synchronized(this) {
+            if (subscribedSession === session) {
+                subscribedSession = null
+                true
+            } else {
+                false
+            }
+        }
+        if (wasSubscribed) {
+            updateState { it.copy(connectedPeerName = null) }
+        }
+    }
+
+    override fun onSessionAction(session: BridgeSession, action: ActionMessage): Boolean {
+        return actionQueue.offer(PendingAction(session, action))
+    }
+
+    override fun onSessionCapture(session: BridgeSession, captureId: String?) {
+        // Requests arriving while one is in flight coalesce to the latest.
+        pendingCapture.set(PendingCapture(session, captureId))
+    }
+
+    override fun onSessionError(session: BridgeSession, code: String, message: String) {
+        onLog("Agent Bridge session error $code")
+    }
+
+    private fun closeAllSessions(code: String?, message: String?) {
+        for (session in sessions.toList()) {
+            try {
+                if (code != null && message != null) {
+                    session.rejectAndClose(code, message)
+                } else {
+                    session.shutdown()
+                }
+            } catch (_: Exception) {
+                // ignore
+            }
+        }
+        sessions.clear()
+    }
+
+    // ------------------------------------------------------------------
+    // Workers: one snapshot, one action, one screenshot (design section 3.2)
+    // ------------------------------------------------------------------
+
+    private fun startWorkers() {
+        if (workersRunning) return
+        workersRunning = true
+        // kotlin.concurrent.thread returns an already-started thread.
+        snapshotThread = thread(name = "clopsie-bridge-snapshot", isDaemon = true) {
+            runWorkerLoop { pumpSnapshot() }
+        }
+        actionThread = thread(name = "clopsie-bridge-action", isDaemon = true) {
+            runActionWorker()
+        }
+        screenshotThread = thread(name = "clopsie-bridge-shot", isDaemon = true) {
+            runWorkerLoop { pumpScreenshots() }
+        }
+    }
+
+    private fun stopWorkers() {
+        if (!workersRunning) return
+        workersRunning = false
+        for (worker in listOf(snapshotThread, actionThread, screenshotThread)) {
+            try {
+                worker?.interrupt()
+            } catch (_: Exception) {
+                // ignore
+            }
+        }
+        snapshotThread = null
+        actionThread = null
+        screenshotThread = null
+        actionQueue.clear()
+    }
+
+    private fun runWorkerLoop(body: () -> Unit) {
+        while (workersRunning) {
+            try {
+                Thread.sleep(WORKER_TICK_MS)
+                body()
+            } catch (_: InterruptedException) {
+                break
+            } catch (_: Exception) {
+                // Keep the worker alive; failures are counted, never fatal.
+            }
+        }
+    }
+
+    private fun runActionWorker() {
+        while (workersRunning) {
+            try {
+                val pending = actionQueue.poll(1L, TimeUnit.SECONDS) ?: continue
+                executeAction(pending)
+            } catch (_: InterruptedException) {
+                break
+            } catch (_: Exception) {
+                // Keep the worker alive.
+            }
+        }
+    }
+
+    /**
+     * One snapshot pass: coalesced dirtiness, build-time backpressure, the
+     * oversize rebuild guard (the #44 deferral: rebuild and resend a smaller
+     * tree rather than sending an oversize frame), and package-change window
+     * events. Tests drive this directly.
+     */
+    fun pumpSnapshot() {
+        if (!enabled || sensorDegraded) return
+        val currentSensor = sensor ?: return
+        val session = subscribedSession ?: return
+        val now = clock()
+        val immediate = immediateRebuild
+        val shouldBuild = synchronized(coalescer) {
+            coalescer.hasPending && coalescer.shouldBuild(now, session.hasOutboundRoom())
+        }
+        if (!immediate && !shouldBuild) return
+        if (!session.hasOutboundRoom()) return
+
+        val built = buildTree(currentSensor.windowSource)
+        if (built == null) {
+            // A build that could not complete is skipped and replaced by the next build.
+            synchronized(coalescer) { coalescer.onBuilt(now) }
+            immediateRebuild = false
+            timeoutSkips++
+            return
+        }
+        var tree: SnapshotTree = built
+        var outcome = session.publishTree(tree, now)
+        var attempt = 0
+        while (outcome == BridgePublishOutcome.OVERSIZE && attempt < MAX_OVERSIZE_ATTEMPTS) {
+            attempt++
+            val smaller = rebuildSmaller(currentSensor.windowSource, tree, attempt) ?: break
+            tree = smaller
+            outcome = session.publishTree(tree, now)
+        }
+        when (outcome) {
+            BridgePublishOutcome.EMITTED -> {
+                snapshotsEmitted++
+                maybePublishWindowEvent(session, tree, now)
+            }
+            BridgePublishOutcome.IDENTICAL -> identicalSkips++
+            BridgePublishOutcome.OVERSIZE -> {
+                // Still oversize after every rebuild: skip this snapshot; the next
+                // dirty build replaces it (design section 2.2 rule 6).
+                oversizeSkips++
+            }
+            else -> Unit
+        }
+        if (outcome == BridgePublishOutcome.EMITTED ||
+            outcome == BridgePublishOutcome.IDENTICAL ||
+            outcome == BridgePublishOutcome.OVERSIZE
+        ) {
+            synchronized(coalescer) { coalescer.onBuilt(now) }
+            immediateRebuild = false
+        }
+    }
+
+    private fun buildTree(source: BridgeWindowSource): SnapshotTree? {
+        val read = try {
+            source.readWindows(SNAPSHOT_READ_BUDGET_MS)
+        } catch (_: Exception) {
+            null
+        }
+        val windows = when (read) {
+            is BridgeWindowRead.Ok -> read.windows
+            else -> return null // TimedOut / Unavailable: skip this build, keep the next dirty
+        }
+        return try {
+            SnapshotBuilder.build(
+                windows,
+                source.screen(),
+                SnapshotOptions(ownPackage = OWN_PACKAGE, lockedSecure = source.isKeyguardLockedSecure()),
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * The oversize rebuild guard: first without text fields, then with a lower
+     * node cap so whole subtrees drop (prefix-closed) and `truncated` reports it.
+     */
+    private fun rebuildSmaller(source: BridgeWindowSource, previous: SnapshotTree, attempt: Int): SnapshotTree? {
+        if (attempt == 1) {
+            return previous.copy(nodes = previous.nodes.map { it.copy(text = null) })
+        }
+        val read = try {
+            source.readWindows(SNAPSHOT_READ_BUDGET_MS)
+        } catch (_: Exception) {
+            return null
+        }
+        val windows = (read as? BridgeWindowRead.Ok)?.windows ?: return null
+        val screen = try {
+            source.screen()
+        } catch (_: Exception) {
+            return null
+        }
+        val cap = (BridgeProtocol.PHONE_MAX_NODES ushr (attempt - 1)).coerceAtLeast(MIN_REBUILD_NODE_CAP)
+        return try {
+            SnapshotBuilder.build(
+                windows,
+                screen,
+                SnapshotOptions(
+                    ownPackage = OWN_PACKAGE,
+                    nodeCap = cap,
+                    lockedSecure = source.isKeyguardLockedSecure(),
+                ),
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun maybePublishWindowEvent(session: BridgeSession, tree: SnapshotTree, now: Long) {
+        val packageName = tree.packageName
+        val previousPackage = lastSnapshotPackage
+        lastSnapshotPackage = packageName
+        if (previousPackage == packageName) return // phase 2 emits window events on package change
+        val title = SnapshotBuilder.sanitize(lastWindowTitle, MAX_WINDOW_TITLE_CHARS) ?: packageName
+        if (session.publishWindowEvent(packageName, title, now)) {
+            eventsEmitted++
+        }
+    }
+
+    private fun executeAction(pending: PendingAction) {
+        val session = pending.session
+        val currentSensor = sensor
+        if (!enabled || currentSensor == null || sensorDegraded) {
+            // Revocation is immediate: the action fails with the accessibility
+            // permission state instead of queueing behind a dead sensor. The
+            // contract code enum has no permission_denied; `failed` carries it
+            // in the human-readable error.
+            session.deliverActionResult(
+                pending.action.id,
+                false,
+                "the Clopsie accessibility service is interrupted or disconnected",
+                BridgeActionCodes.FAILED,
+                null,
+            )
+            actionsFailed++
+            return
+        }
+        val started = clock()
+        val outcome = try {
+            val engine = BridgeActionEngine(currentSensor.windowSource, ownPackage = OWN_PACKAGE)
+            engine.execute(pending.action, session)
+        } catch (error: Exception) {
+            BridgeActionOutcome(false, error.message ?: error.javaClass.simpleName, BridgeActionCodes.FAILED)
+        }
+        val elapsed = (clock() - started).coerceAtLeast(0L)
+        session.deliverActionResult(pending.action.id, outcome.ok, outcome.error, outcome.code, elapsed)
+        if (outcome.ok) {
+            actionsOk++
+            // The result goes out first; then an immediate (non-coalesced) rebuild so
+            // the PC settle sees the change as early as the tree allows (design 2.4).
+            markDirty(immediate = true)
+        } else {
+            actionsFailed++
+        }
+    }
+
+    /** One screenshot pass: pending captures first, then fps-clamped change streaming. */
+    fun pumpScreenshots() {
+        if (!enabled || sensorDegraded) return
+        val currentSensor = sensor ?: return
+        val frameSource = currentSensor.frameSource
+        if (!frameSource.supported) return
+        val capture = pendingCapture.getAndSet(null)
+        if (capture != null) {
+            fulfilCapture(capture, frameSource)
+            return
+        }
+        val session = subscribedSession ?: return
+        val subscribe = session.subscribeMessageOrNull ?: return
+        if (!subscribe.includeScreenshots) return
+        val now = clock()
+        val fps = BridgeScreenshotLadder.effectiveStreamFps(subscribe.maxFps)
+        val minIntervalMs = 1000L / fps.coerceAtLeast(1)
+        if (lastStreamAt != 0L && now - lastStreamAt < minIntervalMs) return
+        if (lastDirtyAt <= lastStreamAt) return // no change since the last streamed frame
+        val grab = try {
+            frameSource.grab()
+        } catch (_: Exception) {
+            BridgeGrabResult.Unavailable("the frame source failed")
+        }
+        when (grab) {
+            is BridgeGrabResult.Success -> {
+                val encoded = encodeGrab(grab, frameSource)
+                if (encoded != null) {
+                    lastStreamAt = clock()
+                    session.offerScreenshot(encoded.bytes, encoded.width, encoded.height, null)
+                    screenshotsSent++
+                } else {
+                    screenshotsDropped++
+                }
+            }
+            is BridgeGrabResult.SecureWindow -> secureWindowSkips++
+            is BridgeGrabResult.Unavailable -> screenshotsDropped++
+        }
+    }
+
+    private fun fulfilCapture(capture: PendingCapture, frameSource: BridgeFrameSource) {
+        val grab = try {
+            frameSource.grab()
+        } catch (_: Exception) {
+            BridgeGrabResult.Unavailable("the frame source failed")
+        }
+        when (grab) {
+            is BridgeGrabResult.Success -> {
+                val encoded = encodeGrab(grab, frameSource)
+                if (encoded != null) {
+                    capture.session.offerScreenshot(encoded.bytes, encoded.width, encoded.height, capture.captureId)
+                    screenshotsSent++
+                } else {
+                    screenshotsDropped++
+                    capture.session.answerCaptureFailure(
+                        BridgeErrorCodes.UNAVAILABLE,
+                        "the screenshot could not be encoded within the frame limit",
+                    )
+                }
+            }
+            is BridgeGrabResult.SecureWindow -> {
+                secureWindowSkips++
+                capture.session.answerCaptureFailure(BridgeErrorCodes.SECURE_WINDOW, "the current window blocks screenshots")
+            }
+            is BridgeGrabResult.Unavailable -> {
+                capture.session.answerCaptureFailure(BridgeErrorCodes.UNAVAILABLE, grab.message)
+            }
+        }
+    }
+
+    private fun encodeGrab(grab: BridgeGrabResult.Success, frameSource: BridgeFrameSource): EncodedJpeg? {
+        val encoded = try {
+            jpegEncoder?.let { BridgeJpegLadder(it).encode(grab) }
+        } catch (_: Exception) {
+            null
+        }
+        try {
+            frameSource.release(grab.handle)
+        } catch (_: Exception) {
+            // ignore
+        }
+        return encoded
+    }
+
+    private fun updateState(transform: (BridgeUiState) -> BridgeUiState) {
+        synchronized(stateLock) {
+            _state.value = transform(_state.value)
+        }
+    }
+
+    companion object {
+        const val OWN_PACKAGE = "org.clopsie.app"
+        private const val WORKER_TICK_MS = 20L
+        private const val SNAPSHOT_READ_BUDGET_MS = 1_000L
+        private const val MAX_OVERSIZE_ATTEMPTS = 5
+        private const val MIN_REBUILD_NODE_CAP = 64
+        private const val MAX_WINDOW_TITLE_CHARS = 256
+        private const val MAX_PENDING_ACTIONS = 8
+    }
+}
