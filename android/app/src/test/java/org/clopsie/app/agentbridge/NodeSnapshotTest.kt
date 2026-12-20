@@ -134,6 +134,52 @@ class NodeSnapshotTest {
     }
 
     @Test
+    fun sanitizeNeverExceedsTheCap() {
+        // Regression: a pending space was appended without a cap check, so
+        // sanitize("ab cd", 3) returned "ab c" (maxChars + 1).
+        assertEquals("ab", SnapshotBuilder.sanitize("ab cd", 3))
+        assertEquals("ab c", SnapshotBuilder.sanitize("ab cd", 4))
+        assertEquals("ab cd", SnapshotBuilder.sanitize("ab cd", 5))
+        assertEquals("ab", SnapshotBuilder.sanitize("ab cd", 2))
+        assertEquals("a", SnapshotBuilder.sanitize("a b", 2))
+        assertEquals("a b", SnapshotBuilder.sanitize("a b", 3))
+        assertEquals("a", SnapshotBuilder.sanitize("a b", 1))
+        for (cap in 1..10) {
+            for (input in listOf("ab cd ef", " a  b ", "abcdef", "a b c d e f")) {
+                val result = SnapshotBuilder.sanitize(input, cap)
+                assertTrue("cap $cap on \"$input\" gave \"$result\"", (result?.length ?: 0) <= cap)
+            }
+        }
+        assertEquals(511, SnapshotBuilder.sanitize("x ".repeat(600), BridgeProtocol.PHONE_LABEL_CHARS)!!.length)
+    }
+
+    @Test
+    fun nodePackageNeverSerializesEmptyWhenWindowPackageIsBlank() {
+        val tree = SnapshotBuilder.build(
+            listOf(rawWindow(packageName = "", root = rawNode(packageName = ""))),
+            screen,
+        )
+        assertEquals("org.clopsie.app", tree.packageName)
+        val node = tree.nodes.single()
+        assertTrue(node.packageName.isNotEmpty())
+        assertEquals(tree.packageName, node.packageName)
+    }
+
+    @Test
+    fun nodePackageFallsBackFromNodeToWindowToSnapshot() {
+        fun singleNodePackage(windowPackage: String, nodePackage: String): String =
+            SnapshotBuilder.build(
+                listOf(rawWindow(packageName = windowPackage, root = rawNode(packageName = nodePackage))),
+                screen,
+            ).nodes.single().packageName
+
+        assertEquals("com.node.app", singleNodePackage("com.window.app", "com.node.app"))
+        assertEquals("com.window.app", singleNodePackage("com.window.app", ""))
+        assertEquals("org.clopsie.app", singleNodePackage("", ""))
+        assertEquals("org.clopsie.app", singleNodePackage("   ", " "))
+    }
+
+    @Test
     fun multipleWindowsMergeUnderASyntheticRoot() {
         val first = rawWindow(
             root = rawNode(className = "android.widget.FrameLayout"),

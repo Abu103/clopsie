@@ -232,6 +232,9 @@ object BridgeValidation {
         if (array.items.size != 4) fail("$context.bounds must be [left, top, right, bottom]")
         val coordinates = array.items.mapIndexed { index, item ->
             val number = item as? JsonValue.Num ?: fail("$context.bounds[$index] must be a number")
+            // Deliberately stricter than the PC, which accepts any finite coordinate:
+            // the phone emits whole pixels and [BridgeBounds] is Int-based, so a
+            // fraction could only be accepted by silently truncating it.
             val long = try {
                 number.asLong()
             } catch (_: JsonException) {
@@ -519,6 +522,14 @@ object BridgeValidation {
         return value
     }
 
+    /**
+     * Timestamps are phone-to-PC fields and the phone always emits whole milliseconds.
+     * The PC validator accepts any finite non-negative number (`requireTimestamp` in
+     * `packages/agent-bridge/src/validation.ts`), but this side is deliberately
+     * stricter: [Long] cannot represent a fraction without silent loss, and no
+     * PC-to-phone message carries a timestamp. `BridgeValidationTest`
+     * `fractionalTimestampAndBoundsAreDeliberatelyRejected` pins this.
+     */
     private fun JsonValue.Obj.timestampField(key: String = "timestamp"): Long {
         val value = longField(key)
         if (value < 0) fail("$key must be a non-negative finite number")

@@ -1,7 +1,11 @@
 package org.clopsie.app.agentbridge
 
+import org.clopsie.app.core.JsonObjectBuilder
 import org.clopsie.app.core.JsonValue
 import org.clopsie.app.core.buildJson
+import org.clopsie.app.core.jsonArr
+import org.clopsie.app.core.jsonInt
+import org.clopsie.app.core.jsonString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -304,5 +308,303 @@ class BridgeValidationTest {
         assertThrows(BridgeProtocolException::class.java) {
             BridgeValidation.validate(bridgeJson(focus), emptySet())
         }
+    }
+
+    private fun assertValid(message: JsonValue.Obj, capabilities: Set<String> = baseCapabilities) {
+        BridgeValidation.validate(message, capabilities)
+    }
+
+    private fun assertInvalid(message: JsonValue.Obj, capabilities: Set<String> = baseCapabilities) {
+        assertThrows(BridgeProtocolException::class.java) { BridgeValidation.validate(message, capabilities) }
+    }
+
+    private fun nodeJson(block: JsonObjectBuilder.() -> Unit = {}): JsonValue.Obj = buildJson {
+        put("ref", "n1")
+        put("role", "window")
+        put("bounds", jsonArr(listOf(jsonInt(0), jsonInt(0), jsonInt(10), jsonInt(10))))
+        block()
+    }
+
+    private fun snapshotJson(
+        node: JsonValue.Obj = nodeJson(),
+        packageName: String = "com.example.app",
+        width: Int = 1080,
+        height: Int = 2400,
+    ): JsonValue.Obj = buildJson {
+        put("type", "snapshot")
+        put("seq", 1)
+        put("timestamp", 1_760_000_000_000L)
+        put("package", packageName)
+        put("screen", buildJson {
+            put("width", width)
+            put("height", height)
+        })
+        put("nodes", jsonArr(listOf(node)))
+    }
+
+    @Test
+    fun nodeLabelAndTextCapsMatchThePcValidator() {
+        assertValid(snapshotJson(nodeJson { put("label", "l".repeat(BridgeProtocol.MAX_LABEL_CHARS)) }))
+        assertInvalid(snapshotJson(nodeJson { put("label", "l".repeat(BridgeProtocol.MAX_LABEL_CHARS + 1)) }))
+        assertValid(snapshotJson(nodeJson { put("text", "t".repeat(BridgeProtocol.MAX_TEXT_CHARS)) }))
+        assertInvalid(snapshotJson(nodeJson { put("text", "t".repeat(BridgeProtocol.MAX_TEXT_CHARS + 1)) }))
+    }
+
+    @Test
+    fun nodeFlagCapsMatchThePcValidator() {
+        assertValid(snapshotJson(nodeJson { put("flags", jsonArr(List(BridgeProtocol.MAX_FLAGS) { jsonString("f") })) }))
+        assertInvalid(
+            snapshotJson(nodeJson { put("flags", jsonArr(List(BridgeProtocol.MAX_FLAGS + 1) { jsonString("f") })) }),
+        )
+        assertValid(
+            snapshotJson(nodeJson { put("flags", jsonArr(listOf(jsonString("f".repeat(BridgeProtocol.MAX_FLAG_CHARS))))) }),
+        )
+        assertInvalid(
+            snapshotJson(
+                nodeJson { put("flags", jsonArr(listOf(jsonString("f".repeat(BridgeProtocol.MAX_FLAG_CHARS + 1))))) },
+            ),
+        )
+        assertInvalid(snapshotJson(nodeJson { put("flags", jsonArr(listOf(jsonString("")))) }))
+    }
+
+    @Test
+    fun eventDetailCapsMatchThePcValidator() {
+        fun event(detail: JsonValue): JsonValue.Obj = buildJson {
+            put("type", "event")
+            put("seq", 1)
+            put("timestamp", 1)
+            put("event", "content")
+            put("package", "com.example.app")
+            put("detail", detail)
+        }
+        // JSON.stringify wraps the string in two quotes, exactly as the PC measures it.
+        assertValid(event(jsonString("x".repeat(BridgeProtocol.MAX_EVENT_DETAIL_BYTES - 2))))
+        assertInvalid(event(jsonString("x".repeat(BridgeProtocol.MAX_EVENT_DETAIL_BYTES - 1))))
+
+        var nested: JsonValue = jsonString("leaf")
+        repeat(8) { nested = jsonArr(listOf(nested)) }
+        assertValid(event(nested))
+        assertInvalid(event(jsonArr(listOf(nested))))
+
+        assertValid(event(jsonArr((1..1000).map { jsonInt(it) })))
+        assertInvalid(event(jsonArr((1..1001).map { jsonInt(it) })))
+
+        assertValid(event(buildJson { repeat(256) { put("k$it", it) } }))
+        assertInvalid(event(buildJson { repeat(257) { put("k$it", it) } }))
+        assertValid(event(buildJson { put("k".repeat(128), 1) }))
+        assertInvalid(event(buildJson { put("k".repeat(129), 1) }))
+    }
+
+    @Test
+    fun screenshotSizeCapMatchesThePcValidator() {
+        fun jpeg(bytes: Int): String {
+            val data = ByteArray(bytes)
+            data[0] = 0xFF.toByte()
+            data[1] = 0xD8.toByte()
+            data[2] = 0xFF.toByte()
+            return java.util.Base64.getEncoder().encodeToString(data)
+        }
+        fun screenshot(data: String): JsonValue.Obj = buildJson {
+            put("type", "screenshot")
+            put("seq", 1)
+            put("timestamp", 1)
+            put("format", "jpeg")
+            put("width", 10)
+            put("height", 10)
+            put("data", data)
+        }
+        assertValid(screenshot(jpeg(BridgeProtocol.MAX_SCREENSHOT_BYTES)))
+        assertInvalid(screenshot(jpeg(BridgeProtocol.MAX_SCREENSHOT_BYTES + 1)))
+        // Exactly the base64 char limit but two bytes over the byte limit: only the
+        // decoded-size check can reject this one.
+        assertInvalid(screenshot(jpeg(BridgeProtocol.MAX_SCREENSHOT_BYTES + 2)))
+        assertInvalid(screenshot(""))
+        assertInvalid(screenshot(jpeg(16) + "A"))
+        assertInvalid(screenshot("!!!!"))
+        assertInvalid(screenshot(java.util.Base64.getEncoder().encodeToString(ByteArray(16))))
+    }
+
+    @Test
+    fun refAndIdPatternsMatchThePcValidator() {
+        assertValid(snapshotJson(nodeJson { put("ref", "n" + "a".repeat(BridgeProtocol.MAX_REF_CHARS - 1)) }))
+        assertInvalid(snapshotJson(nodeJson { put("ref", "n" + "a".repeat(BridgeProtocol.MAX_REF_CHARS)) }))
+        assertInvalid(snapshotJson(nodeJson { put("ref", "bad ref") }))
+        assertInvalid(snapshotJson(nodeJson { put("ref", "bad/ref") }))
+        assertInvalid(snapshotJson(nodeJson { put("parent", "bad ref") }))
+        assertValid(buildJson {
+            put("type", "capture")
+            put("id", "a".repeat(BridgeProtocol.MAX_ID_CHARS))
+        })
+        assertInvalid(buildJson {
+            put("type", "capture")
+            put("id", "a".repeat(BridgeProtocol.MAX_ID_CHARS + 1))
+        })
+        assertInvalid(buildJson {
+            put("type", "capture")
+            put("id", "bad id")
+        })
+    }
+
+    @Test
+    fun screenDimensionCapMatchesThePcValidator() {
+        assertValid(snapshotJson(width = 1, height = BridgeProtocol.MAX_SCREEN_DIMENSION))
+        assertInvalid(snapshotJson(width = 0))
+        assertInvalid(snapshotJson(height = BridgeProtocol.MAX_SCREEN_DIMENSION + 1))
+        assertInvalid(
+            bridgeJson(
+                """{"type":"snapshot","seq":1,"timestamp":1,"package":"p","screen":{"width":10.5,"height":10},"nodes":[]}""",
+            ),
+        )
+    }
+
+    @Test
+    fun stringCapsMatchThePcValidator() {
+        assertValid(snapshotJson(packageName = "p".repeat(BridgeProtocol.MAX_PACKAGE_CHARS)))
+        assertInvalid(snapshotJson(packageName = "p".repeat(BridgeProtocol.MAX_PACKAGE_CHARS + 1)))
+
+        val nodeCaps = baseCapabilities + "node-package"
+        assertValid(
+            snapshotJson(nodeJson { put("package", "p".repeat(BridgeProtocol.MAX_PACKAGE_CHARS)) }),
+            nodeCaps,
+        )
+        assertInvalid(
+            snapshotJson(nodeJson { put("package", "p".repeat(BridgeProtocol.MAX_PACKAGE_CHARS + 1)) }),
+            nodeCaps,
+        )
+        assertInvalid(snapshotJson(nodeJson { put("package", "") }), nodeCaps)
+
+        assertValid(snapshotJson(nodeJson { put("role", "r".repeat(BridgeProtocol.MAX_ROLE_CHARS)) }))
+        assertInvalid(snapshotJson(nodeJson { put("role", "r".repeat(BridgeProtocol.MAX_ROLE_CHARS + 1)) }))
+
+        fun event(name: String): JsonValue.Obj = buildJson {
+            put("type", "event")
+            put("seq", 1)
+            put("timestamp", 1)
+            put("event", name)
+            put("package", "p")
+        }
+        assertValid(event("e".repeat(BridgeProtocol.MAX_EVENT_NAME_CHARS)))
+        assertInvalid(event("e".repeat(BridgeProtocol.MAX_EVENT_NAME_CHARS + 1)))
+
+        assertValid(buildJson {
+            put("type", "ping")
+            put("nonce", "n".repeat(BridgeProtocol.MAX_NONCE_CHARS))
+        })
+        assertInvalid(buildJson {
+            put("type", "ping")
+            put("nonce", "n".repeat(BridgeProtocol.MAX_NONCE_CHARS + 1))
+        })
+
+        assertValid(buildJson {
+            put("type", "error")
+            put("code", "c".repeat(BridgeProtocol.MAX_ERROR_CODE_CHARS))
+            put("message", "m".repeat(BridgeProtocol.MAX_ERROR_MESSAGE_CHARS))
+        })
+        assertInvalid(buildJson {
+            put("type", "error")
+            put("code", "c".repeat(BridgeProtocol.MAX_ERROR_CODE_CHARS + 1))
+            put("message", "m")
+        })
+        assertInvalid(buildJson {
+            put("type", "error")
+            put("code", "c")
+            put("message", "m".repeat(BridgeProtocol.MAX_ERROR_MESSAGE_CHARS + 1))
+        })
+
+        fun hello(capabilities: List<String>): JsonValue.Obj = buildJson {
+            put("type", "hello")
+            put("protocol", 1)
+            put("device", buildJson {
+                put("id", "d")
+                put("name", "n")
+                put("platform", "android")
+                put("version", "1")
+            })
+            put("capabilities", jsonArr(capabilities.map { jsonString(it) }))
+        }
+        assertValid(hello(List(64) { "cap" }))
+        assertInvalid(hello(List(65) { "cap" }))
+        assertValid(hello(listOf("c".repeat(128))))
+        assertInvalid(hello(listOf("c".repeat(129))))
+        assertInvalid(hello(listOf("")))
+    }
+
+    @Test
+    fun boundsAndNumericCapsMatchThePcValidator() {
+        fun bounds(left: Int, top: Int, right: Int, bottom: Int): JsonValue.Obj = snapshotJson(
+            nodeJson {
+                put("bounds", jsonArr(listOf(jsonInt(left), jsonInt(top), jsonInt(right), jsonInt(bottom))))
+            },
+        )
+        assertValid(
+            bounds(
+                -BridgeProtocol.MAX_BOUNDS_VALUE,
+                -BridgeProtocol.MAX_BOUNDS_VALUE,
+                BridgeProtocol.MAX_BOUNDS_VALUE,
+                BridgeProtocol.MAX_BOUNDS_VALUE,
+            ),
+        )
+        assertInvalid(bounds(-BridgeProtocol.MAX_BOUNDS_VALUE - 1, 0, 10, 10))
+        assertInvalid(bounds(0, 0, BridgeProtocol.MAX_BOUNDS_VALUE + 1, 10))
+        assertInvalid(bounds(10, 0, 0, 10))
+
+        assertValid(
+            bridgeJson("""{"type":"action","id":"a1","action":"tap","x":${BridgeProtocol.MAX_ACTION_COORDINATE},"y":0}"""),
+        )
+        assertInvalid(
+            bridgeJson(
+                """{"type":"action","id":"a1","action":"tap","x":${BridgeProtocol.MAX_ACTION_COORDINATE + 1},"y":0}""",
+            ),
+        )
+        assertValid(
+            bridgeJson(
+                """{"type":"action","id":"a1","action":"longPress","ref":"n1","durationMs":${BridgeProtocol.MAX_DURATION_MS}}""",
+            ),
+        )
+        assertInvalid(
+            bridgeJson(
+                """{"type":"action","id":"a1","action":"longPress","ref":"n1","durationMs":${BridgeProtocol.MAX_DURATION_MS + 1}}""",
+            ),
+        )
+        assertValid(buildJson {
+            put("type", "action")
+            put("id", "a1")
+            put("action", "type")
+            put("text", "x".repeat(BridgeProtocol.MAX_ACTION_TEXT_BYTES))
+        })
+        assertInvalid(buildJson {
+            put("type", "action")
+            put("id", "a1")
+            put("action", "type")
+            put("text", "x".repeat(BridgeProtocol.MAX_ACTION_TEXT_BYTES + 1))
+        })
+
+        assertInvalid(bridgeJson("""{"type":"event","seq":9007199254740992,"timestamp":1,"event":"e","package":"p"}"""))
+        assertInvalid(
+            bridgeJson("""{"type":"action.result","id":"a1","ok":false,"elapsedMs":9007199254740992}"""),
+            setOf("action-error-code"),
+        )
+    }
+
+    @Test
+    fun fractionalTimestampAndBoundsAreDeliberatelyRejected() {
+        // The PC validator accepts any finite non-negative timestamp and any finite
+        // bounds coordinate. The Android validator is deliberately stricter: these are
+        // phone-to-PC fields that the phone always emits as whole milliseconds/pixels,
+        // and the Long/Int wire models cannot hold a fraction without silent loss.
+        // This test pins that strictness; see BridgeValidation.timestampField.
+        assertInvalid(bridgeJson("""{"type":"event","seq":1,"timestamp":1.5,"event":"focus","package":"p"}"""))
+        assertInvalid(
+            bridgeJson(
+                """{"type":"snapshot","seq":1,"timestamp":1,"package":"p","screen":{"width":10,"height":10},"nodes":[{"ref":"n1","role":"window","bounds":[0.5,0,10,10]}]}""",
+            ),
+        )
+        // Integral values written as floats still parse, matching the PC's number handling.
+        assertValid(bridgeJson("""{"type":"event","seq":1,"timestamp":1.0,"event":"focus","package":"p"}"""))
+        assertValid(
+            bridgeJson(
+                """{"type":"snapshot","seq":1,"timestamp":1,"package":"p","screen":{"width":10,"height":10},"nodes":[{"ref":"n1","role":"window","bounds":[0,0,10.0,10]}]}""",
+            ),
+        )
     }
 }
