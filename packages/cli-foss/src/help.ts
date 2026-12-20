@@ -37,11 +37,11 @@ Link commands:
   clopsie link devices [--json] [--explain] [--manual <host[:port]>]... [--no-mdns] [--no-adb] [--no-broadcast] [--no-sweep] [--no-tailscale] [--cidr <a.b.c.d/24>] [--timeout-ms <ms>] [--reverse-port <n>]
   clopsie link pair [--port ${LINK_DEFAULT_PORT}] [--code-length <4-12>] [--ttl-ms <ms>] [--timeout-ms <ms>] [--qr] [--sas [<digits>]] [--reverse-port <n>]
   clopsie link pair --host <host> --code <code> [--fingerprint <sha256>] [--transport auto|adb|lan] [--sas [<digits>]]
-  clopsie link pair --manual <host:port> --code <code> | --tailscale <name> --code <code> | --qr <payload> | --serial <serial> --code <code>
-  clopsie link listen [--port ${LINK_DEFAULT_PORT}] [--out <dir>] [--timeout-ms <ms>] [--reverse-port <n>]
-  clopsie link watch [--adb] [--interval-ms <ms>] [--timeout-ms <ms>] [--once] [--out <dir>] [--reverse-port <n>]
+  clopsie link pair --manual <host:port> --code <code> | --tailscale <name> --code <code> | --qr <payload> [--trust-qr-sas] | --serial <serial> --code <code>
+  clopsie link listen [--port ${LINK_DEFAULT_PORT}] [--out <dir>] [--timeout-ms <ms>] [--reverse-port <n>] [--auto-accept] [--max-transfer-bytes <bytes>] [--max-pending-offers <n>]
+  clopsie link watch [--adb] [--interval-ms <ms>] [--timeout-ms <ms>] [--once] [--out <dir>] [--reverse-port <n>] [--auto-accept] [--max-transfer-bytes <bytes>] [--max-pending-offers <n>]
   clopsie link send <path> --to <device> [--transport auto|adb|lan] [--bundle]
-  clopsie link pull --to <device> [--latest|--all] [--transport auto|adb|lan] [--timeout-ms <ms>]
+  clopsie link pull --to <device> [--latest|--all] [--transport auto|adb|lan] [--timeout-ms <ms>] [--auto-accept] [--max-transfer-bytes <bytes>] [--max-pending-offers <n>]
   clopsie link text <message> --to <device> [--transport auto|adb|lan]
   Pull in Link v1 is peer-initiated; see clopsie link --help for the limitation.
 
@@ -90,11 +90,11 @@ Usage:
   clopsie link devices [--json] [--explain] [--manual <host[:port]>]... [--no-mdns] [--no-adb] [--no-broadcast] [--no-sweep] [--no-tailscale] [--cidr <a.b.c.d/24>] [--timeout-ms <ms>] [--reverse-port <n>]
   clopsie link pair [--port ${LINK_DEFAULT_PORT}] [--code-length <4-12>] [--ttl-ms <ms>] [--timeout-ms <ms>] [--qr] [--sas [<digits>]] [--reverse-port <n>]
   clopsie link pair --host <host> [--port ${LINK_DEFAULT_PORT}] --code <code> [--fingerprint <sha256>] [--transport auto|adb|lan] [--sas [<digits>]]
-  clopsie link pair --manual <host:port> --code <code> | --tailscale <name> --code <code> | --qr <payload> | --serial <serial> --code <code>
-  clopsie link listen [--port ${LINK_DEFAULT_PORT}] [--out <dir>] [--timeout-ms <ms>] [--reverse-port <n>]
-  clopsie link watch [--adb] [--interval-ms <ms>] [--timeout-ms <ms>] [--once] [--out <dir>] [--reverse-port <n>]
+  clopsie link pair --manual <host:port> --code <code> | --tailscale <name> --code <code> | --qr <payload> [--trust-qr-sas] | --serial <serial> --code <code>
+  clopsie link listen [--port ${LINK_DEFAULT_PORT}] [--out <dir>] [--timeout-ms <ms>] [--reverse-port <n>] [--auto-accept] [--max-transfer-bytes <bytes>] [--max-pending-offers <n>]
+  clopsie link watch [--adb] [--interval-ms <ms>] [--timeout-ms <ms>] [--once] [--out <dir>] [--reverse-port <n>] [--auto-accept] [--max-transfer-bytes <bytes>] [--max-pending-offers <n>]
   clopsie link send <path> --to <device> [--transport auto|adb|lan] [--bundle]
-  clopsie link pull --to <device> [--latest|--all] [--transport auto|adb|lan] [--timeout-ms <ms>] [--out <dir>]
+  clopsie link pull --to <device> [--latest|--all] [--transport auto|adb|lan] [--timeout-ms <ms>] [--out <dir>] [--auto-accept] [--max-transfer-bytes <bytes>] [--max-pending-offers <n>]
   clopsie link text <message> --to <device> [--transport auto|adb|lan]
 
 Common options:
@@ -108,6 +108,16 @@ Common options:
   --cidr <cidr>        Subnet sweep target (default: local /24)
   --manual <host:port> Manual endpoint when multicast/broadcast is blocked
   --tailscale <name>   Resolve a Tailscale peer name/MagicDNS name
+  --auto-accept        Accept incoming files without prompting. Default: prompt in
+                       an interactive terminal, decline otherwise.
+  --max-transfer-bytes <bytes>
+                       Reject one incoming file or bundle member above this size
+                       (default: 1073741824, 1 GiB).
+  --max-pending-offers <n>
+                       Maximum incoming offers held open at once (default: 8).
+  --trust-qr-sas       With --qr <payload> only: skip SAS confirmation for
+                       unattended pairing. The default shows the SAS and asks you
+                       to confirm it; --sas <digits> checks it without a prompt.
 
 ADB tunnel directions:
   PC to phone (unchanged): adb -s <serial> forward tcp:0 tcp:${LINK_DEFAULT_PORT}
@@ -126,6 +136,9 @@ Pairing (SPAKE2, RFC 9382):
   can compare it with the phone. --sas <digits> aborts before saving the peer
   unless the derived SAS matches; --sas (or an interactive terminal) prompts
   you to type the SAS shown on the phone, and a mismatch aborts first.
+  QR pairing always needs that confirmation: the SAS is shown and prompted by
+  default, --sas <digits> checks a known value, and --trust-qr-sas is the
+  explicit opt-in for unattended pairing.
   Client mode connects with --host/--port, --manual <host:port>, --tailscale
   <name>, --qr <payload>, or an ADB --serial, using --code or the QR secret.
 
@@ -141,6 +154,9 @@ Windows firewall and network profile:
 
 Receive and transfer:
   listen accepts incoming files, bundles, and text into the destination dir.
+  An incoming offer is accepted only after an explicit prompt (or with
+  --auto-accept), up to --max-transfer-bytes each and --max-pending-offers at
+  once, and only when the destination volume has room for it.
   send uses sendBundle automatically for a directory and sendFile for a file.
   watch polls discovery and calls LinkNode.pull for paired peers.
 

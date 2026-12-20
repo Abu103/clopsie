@@ -80,6 +80,7 @@ describe("LinkNode SPAKE2 pairing and QR", () => {
     expect(invite.qr).toContain("clopsie://pair/v1?");
     const record = await client.pairWithPeer({
       qr: invite.qr as string,
+      trustQrSas: true,
       onSas: (sas) => clientSas.push(sas),
     });
     expect(record.device.id).toBe(phoneDevice.id);
@@ -92,6 +93,34 @@ describe("LinkNode SPAKE2 pairing and QR", () => {
     expect(clientSas).toHaveLength(1);
     expect(hostSas[0]).toBe(clientSas[0]);
     expect(hostSas[0]).toMatch(/^\d{6}$/);
+  });
+
+  it("requires SAS confirmation for QR pairing unless trustQrSas is set explicitly", async () => {
+    const host = await makeNode(phoneDevice);
+    const client = await makeNode(pcDevice);
+    const listen = await host.listen({ host: "127.0.0.1", port: 0 });
+    const invite = host.beginPairing({ qr: { host: "127.0.0.1", port: listen.port } });
+    await expect(client.pairWithPeer({ qr: invite.qr as string })).rejects.toMatchObject({
+      code: "sas_confirmation_required",
+    });
+    expect(client.peerStore.list()).toEqual([]);
+    expect(host.peerStore.list()).toEqual([]);
+
+    // The default path shows the SAS and asks the user to confirm it; the
+    // host derives the same value.
+    let prompted = "";
+    const hostSas: string[] = [];
+    host.on("pairingSas", (event: { sas: string }) => hostSas.push(event.sas));
+    const record = await client.pairWithPeer({
+      qr: invite.qr as string,
+      confirmSas: (sas) => {
+        prompted = sas;
+        return true;
+      },
+    });
+    expect(record.device.id).toBe(phoneDevice.id);
+    expect(prompted).toMatch(/^\d{6}$/);
+    expect(hostSas).toEqual([prompted]);
   });
 
   it("persists the client endpoint on the host so a fresh host process can send to the client", async () => {
@@ -164,7 +193,7 @@ describe("LinkNode SPAKE2 pairing and QR", () => {
       fingerprint: "f".repeat(64),
       secret: invite.secret as string,
     });
-    await expect(client.pairWithPeer({ qr: tampered })).rejects.toMatchObject({ code: "fingerprint_mismatch" });
+    await expect(client.pairWithPeer({ qr: tampered, trustQrSas: true })).rejects.toMatchObject({ code: "fingerprint_mismatch" });
     expect(client.peerStore.list()).toEqual([]);
     expect(host.peerStore.list()).toEqual([]);
   });
@@ -361,6 +390,47 @@ describe("LinkNode SPAKE2 pairing and QR", () => {
     await expect(spoofClient.sendText(phoneDevice.id, "sealed")).rejects.toBeInstanceOf(Error);
     await delay(40);
     expect(rogueTexts).toEqual([]);
+    await rogueListen.close();
+  });
+
+  it("does not let a spoofed beacon endpoint into a paired peer's LAN cache", async () => {
+    const host = await makeNode(phoneDevice);
+    const client = await makeNode(pcDevice);
+    const rogue = await makeNode(rogueDevice);
+    const listen = await host.listen({ host: "127.0.0.1", port: 0 });
+    const rogueListen = await rogue.listen({ host: "127.0.0.1", port: 0 });
+    const invite = host.beginPairing();
+    const paired = await client.pairWithPeer({
+      host: "127.0.0.1",
+      port: listen.port,
+      code: invite.code,
+      fingerprint: host.fingerprint,
+    });
+    const spoofedMdns: MdnsDiscoveryService = {
+      async discover(): Promise<DiscoveredPeer[]> {
+        return [
+          {
+            transport: "lan",
+            id: phoneDevice.id,
+            name: phoneDevice.name,
+            host: "127.0.0.1",
+            port: rogueListen.port,
+            fingerprint: "f".repeat(64),
+            protocolVersion: 1,
+            lastSeenAt: Date.now(),
+          },
+        ];
+      },
+      advertise() {},
+      stop() {},
+    };
+    const spoofClient = await makeNode(pcDevice, { mdns: spoofedMdns });
+    // No stored LAN endpoint: only the discovery cache could supply one.
+    await spoofClient.peerStore.add({ device: paired.device, fingerprint: paired.fingerprint, pairedAt: 1 });
+    await spoofClient.discover({ timeoutMs: 1, includeAdb: false });
+    await expect(spoofClient.sendText(phoneDevice.id, "sealed")).rejects.toMatchObject({
+      code: "transport_unavailable",
+    });
     await rogueListen.close();
   });
 

@@ -5,17 +5,35 @@ import { BridgeError, toBridgeError } from "./errors.js";
 import { BridgeFrameDecoder, encodeBridgeFrame } from "./frames.js";
 import type { BridgeMessage } from "./protocol.js";
 
+/** Default cap on decoded messages buffered while the reader is busy. */
+export const BRIDGE_MAX_QUEUED_MESSAGES = 1024;
+
+export interface BridgeFrameStreamOptions {
+  /**
+   * Maximum decoded messages buffered before the stream is failed. The peer
+   * must not be able to grow PC memory without bound by sending frames faster
+   * than the session consumes them (default BRIDGE_MAX_QUEUED_MESSAGES).
+   */
+  maxQueuedMessages?: number;
+}
+
 export class BridgeFrameStream {
   private readonly readable: Duplex;
   private readonly writable: Duplex;
   private readonly decoder = new BridgeFrameDecoder();
   private readonly queue: BridgeMessage[] = [];
+  private readonly maxQueuedMessages: number;
   private waiter: { resolve: (message: BridgeMessage) => void; reject: (error: Error) => void } | null = null;
   private closedError: BridgeError | null = null;
   private writeChain: Promise<void> = Promise.resolve();
   private disposed = false;
 
-  constructor(readable: Duplex, writable: Duplex = readable) {
+  constructor(readable: Duplex, writable: Duplex = readable, options: BridgeFrameStreamOptions = {}) {
+    const maxQueuedMessages = options.maxQueuedMessages ?? BRIDGE_MAX_QUEUED_MESSAGES;
+    if (!Number.isInteger(maxQueuedMessages) || maxQueuedMessages < 1) {
+      throw new BridgeError("invalid_argument", "maxQueuedMessages must be a positive integer");
+    }
+    this.maxQueuedMessages = maxQueuedMessages;
     this.readable = readable;
     this.writable = writable;
     readable.on("data", this.onData);
@@ -62,9 +80,20 @@ export class BridgeFrameStream {
       const waiter = this.waiter;
       this.waiter = null;
       waiter.resolve(message);
-    } else {
-      this.queue.push(message);
+      return;
     }
+    if (this.queue.length >= this.maxQueuedMessages) {
+      this.fail(
+        new BridgeError(
+          "protocol_error",
+          `bridge frame queue exceeded ${this.maxQueuedMessages} messages`,
+          { reason: "queue_overflow" },
+        ),
+        true,
+      );
+      return;
+    }
+    this.queue.push(message);
   }
 
   private rejectWaiter(error: Error): void {

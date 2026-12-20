@@ -6,6 +6,7 @@ import { LinkError } from "./errors.js";
 import { isValidFingerprint, normalizeFingerprint } from "./fingerprint.js";
 import { computeBroadcastAddresses, listLocalInterfaces, LIMITED_BROADCAST_ADDRESS } from "./network.js";
 import { LINK_DEFAULT_PORT, LINK_PROTOCOL_VERSION, LINK_UDP_BEACON_PORT } from "./protocol.js";
+import { hasControlChars, sanitizeDisplayText } from "./text.js";
 
 export const BEACON_PROTOCOL_MAGIC = "clopsie-link-beacon";
 export const BEACON_MAX_BYTES = 4096;
@@ -37,6 +38,9 @@ export function encodeBeaconMessage(message: BeaconMessage): Uint8Array {
     type: message.type,
   };
   if (message.type === "announce") {
+    if (hasControlChars(message.id) || hasControlChars(message.name)) {
+      throw new LinkError("beacon_invalid", "beacon announcement id and name must not contain control characters");
+    }
     payload.id = message.id;
     payload.name = message.name;
     payload.port = message.port;
@@ -69,6 +73,14 @@ export function decodeBeaconMessage(bytes: Uint8Array | string): BeaconMessage {
   }
   if (typeof parsed.name !== "string" || parsed.name.length === 0 || parsed.name.length > 256) {
     throw new LinkError("beacon_invalid", "beacon announce name is invalid");
+  }
+  // Remote identity text is printed to terminals and used in discovery keys:
+  // reject control characters instead of passing escape sequences through.
+  if (hasControlChars(parsed.id)) {
+    throw new LinkError("beacon_invalid", "beacon announce id contains control characters");
+  }
+  if (hasControlChars(parsed.name)) {
+    throw new LinkError("beacon_invalid", "beacon announce name contains control characters");
   }
   if (
     typeof parsed.port !== "number" ||
@@ -248,6 +260,9 @@ export class BroadcastBeaconDiscovery {
     if (!advertisement.id || !advertisement.name) {
       throw new LinkError("beacon_invalid", "beacon advertisement needs id and name");
     }
+    if (hasControlChars(advertisement.id) || advertisement.id.length > 128) {
+      throw new LinkError("beacon_invalid", "beacon advertisement id is invalid");
+    }
     if (
       !Number.isInteger(advertisement.port) ||
       advertisement.port < 1 ||
@@ -257,6 +272,7 @@ export class BroadcastBeaconDiscovery {
     }
     this.advertisement = {
       ...advertisement,
+      name: sanitizeDisplayText(advertisement.name, 128) || "clopsie",
       ...(advertisement.fingerprint ? { fingerprint: normalizeFingerprint(advertisement.fingerprint) } : {}),
       protocolVersion: advertisement.protocolVersion ?? LINK_PROTOCOL_VERSION,
     };

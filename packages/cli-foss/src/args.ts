@@ -95,6 +95,7 @@ export type LinkCommand =
       fingerprint?: string;
       timeoutMs?: number;
       sas?: boolean | string;
+      trustQrSas?: boolean;
     }
   | {
       kind: "link";
@@ -105,6 +106,9 @@ export type LinkCommand =
       reversePort?: number;
       out?: string;
       timeoutMs?: number;
+      autoAccept?: boolean;
+      maxTransferBytes?: number;
+      maxPendingOffers?: number;
     }
   | {
       kind: "link";
@@ -117,6 +121,9 @@ export type LinkCommand =
       intervalMs: number;
       timeoutMs?: number;
       once: boolean;
+      autoAccept?: boolean;
+      maxTransferBytes?: number;
+      maxPendingOffers?: number;
     }
   | {
       kind: "link";
@@ -138,6 +145,9 @@ export type LinkCommand =
       reversePort?: number;
       out?: string;
       timeoutMs?: number;
+      autoAccept?: boolean;
+      maxTransferBytes?: number;
+      maxPendingOffers?: number;
     }
   | {
       kind: "link";
@@ -373,6 +383,21 @@ function optionalReversePort(scanned: ScannedLinkArgs): number | undefined {
   return raw === undefined ? undefined : portNumber(raw, "--reverse-port");
 }
 
+/** Receive-side options shared by listen, watch, and pull. */
+function receiveOptions(scanned: ScannedLinkArgs): {
+  autoAccept?: boolean;
+  maxTransferBytes?: number;
+  maxPendingOffers?: number;
+} {
+  const maxRaw = lastValue(scanned, "--max-transfer-bytes");
+  const pendingRaw = lastValue(scanned, "--max-pending-offers");
+  return {
+    ...(scanned.flags.has("--auto-accept") ? { autoAccept: true } : {}),
+    ...(maxRaw === undefined ? {} : { maxTransferBytes: positiveInteger(maxRaw, "--max-transfer-bytes") }),
+    ...(pendingRaw === undefined ? {} : { maxPendingOffers: positiveInteger(pendingRaw, "--max-pending-offers") }),
+  };
+}
+
 function parsePairArgs(rest: string[]): Command {
   const normalized: string[] = [];
   for (let i = 0; i < rest.length; i += 1) {
@@ -431,7 +456,7 @@ function parsePairArgs(rest: string[]): Command {
       "--sas-value",
       "--reverse-port",
     ],
-    ["--qr", "--sas"],
+    ["--qr", "--sas", "--trust-qr-sas"],
   );
   requireNoPositionals(scanned, "pair");
   const portRaw = lastValue(scanned, "--port");
@@ -456,6 +481,10 @@ function parsePairArgs(rest: string[]): Command {
   const sas: boolean | string | undefined = sasValue ?? (sasFlag ? true : undefined);
   const code = lastValue(scanned, "--code");
   const fingerprint = lastValue(scanned, "--fingerprint");
+  const trustQrSas = scanned.flags.has("--trust-qr-sas");
+  if (trustQrSas && qrPayload === undefined) {
+    throw new Error("--trust-qr-sas is only valid with --qr <payload> in client pairing mode");
+  }
   const clientMode =
     host !== undefined ||
     serial !== undefined ||
@@ -520,6 +549,7 @@ function parsePairArgs(rest: string[]): Command {
       ...(fingerprint === undefined ? {} : { fingerprint }),
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
       ...(sas === undefined ? {} : { sas }),
+      ...(trustQrSas ? { trustQrSas: true } : {}),
     };
   }
 
@@ -603,8 +633,17 @@ function parseLinkArgs(args: string[]): Command {
   if (action === "listen") {
     const scanned = scanLinkArgs(
       rest,
-      ["--port", "--state-dir", "--transport", "--out", "--timeout-ms", "--reverse-port"],
-      [],
+      [
+        "--port",
+        "--state-dir",
+        "--transport",
+        "--out",
+        "--timeout-ms",
+        "--reverse-port",
+        "--max-transfer-bytes",
+        "--max-pending-offers",
+      ],
+      ["--auto-accept"],
     );
     requireNoPositionals(scanned, "listen");
     const portRaw = lastValue(scanned, "--port");
@@ -621,14 +660,24 @@ function parseLinkArgs(args: string[]): Command {
       ...(reversePort === undefined ? {} : { reversePort }),
       ...(out === undefined ? {} : { out }),
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      ...receiveOptions(scanned),
     };
   }
 
   if (action === "watch") {
     const scanned = scanLinkArgs(
       rest,
-      ["--state-dir", "--transport", "--out", "--interval-ms", "--timeout-ms", "--reverse-port"],
-      ["--adb", "--once"],
+      [
+        "--state-dir",
+        "--transport",
+        "--out",
+        "--interval-ms",
+        "--timeout-ms",
+        "--reverse-port",
+        "--max-transfer-bytes",
+        "--max-pending-offers",
+      ],
+      ["--adb", "--once", "--auto-accept"],
     );
     requireNoPositionals(scanned, "watch");
     const stateDir = lastValue(scanned, "--state-dir");
@@ -653,6 +702,7 @@ function parseLinkArgs(args: string[]): Command {
       intervalMs,
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
       once: scanned.flags.has("--once"),
+      ...receiveOptions(scanned),
     };
   }
 
@@ -679,8 +729,17 @@ function parseLinkArgs(args: string[]): Command {
   if (action === "pull") {
     const scanned = scanLinkArgs(
       rest,
-      ["--to", "--state-dir", "--transport", "--out", "--timeout-ms", "--reverse-port"],
-      ["--latest", "--all"],
+      [
+        "--to",
+        "--state-dir",
+        "--transport",
+        "--out",
+        "--timeout-ms",
+        "--reverse-port",
+        "--max-transfer-bytes",
+        "--max-pending-offers",
+      ],
+      ["--latest", "--all", "--auto-accept"],
     );
     requireNoPositionals(scanned, "pull");
     const to = lastValue(scanned, "--to");
@@ -702,6 +761,7 @@ function parseLinkArgs(args: string[]): Command {
       ...(reversePort === undefined ? {} : { reversePort }),
       ...(out === undefined ? {} : { out }),
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      ...receiveOptions(scanned),
     };
   }
 

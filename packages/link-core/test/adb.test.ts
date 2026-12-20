@@ -140,6 +140,14 @@ describe("ADB tunnel management", () => {
     const badOutput = new FakeAdbRunner(() => ok("not-a-port\n"));
     await expect(allocateAdbForward(badOutput, "R58M123")).rejects.toMatchObject({ code: "adb_port_alloc_failed" });
     await expect(allocateAdbForward(badOutput, "")).rejects.toMatchObject({ code: "adb_invalid_serial" });
+    // A serial must never be parseable as an adb option, carry control bytes,
+    // or be unbounded: adb parses the token after -s itself.
+    for (const badSerial of ["-s", "--help", "serial with space", "serial\nnext", "bad\u001b[31m", "x".repeat(129)]) {
+      await expect(allocateAdbForward(badOutput, badSerial), JSON.stringify(badSerial)).rejects.toMatchObject({
+        code: "adb_invalid_serial",
+      });
+    }
+    await expect(allocateAdbReverse(badOutput, "-s")).rejects.toMatchObject({ code: "adb_invalid_serial" });
     await expect(allocateAdbForward(badOutput, "R58M123", 0)).rejects.toMatchObject({ code: "adb_invalid_port" });
     await expect(allocateAdbReverse(badOutput, "R58M123", 70000)).rejects.toMatchObject({ code: "adb_invalid_port" });
     await expect(allocateAdbReverse(badOutput, "R58M123", 47923, 0)).rejects.toMatchObject({

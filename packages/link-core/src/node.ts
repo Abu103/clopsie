@@ -30,7 +30,7 @@ import {
 } from "./discovery.js";
 import { ConnectionError, LinkError, PairingError } from "./errors.js";
 import type { LinkFrame } from "./frames.js";
-import { fingerprintMatches, normalizeFingerprint } from "./fingerprint.js";
+import { fingerprintMatches, isValidFingerprint, normalizeFingerprint } from "./fingerprint.js";
 import { measureThroughputMbps, StickyTransportSelector, TransportHealthTracker } from "./health.js";
 import {
   mergeAndOrderPeers,
@@ -75,6 +75,8 @@ import {
   exchangeHello,
   FrameStream,
   hashFileSha256,
+  LINK_DEFAULT_MAX_PENDING_OFFERS,
+  LINK_DEFAULT_MAX_TRANSFER_BYTES,
   SyncSession,
   TransferLedger,
   type CancelEvent,
@@ -225,6 +227,8 @@ export interface LinkNodeOptions {
   tailscale?: { runner?: TailscaleRunner };
   autoAccept?: boolean | ((offer: OfferMessage, remoteDevice?: LinkDevice) => boolean | Promise<boolean>);
   maxTransferBytes?: number;
+  maxPendingOffers?: number;
+  minFreeDiskBytes?: number;
   ledger?: TransferLedger;
   chunkSize?: number;
   controlTimeoutMs?: number;
@@ -288,6 +292,12 @@ export interface PairWithPeerOptions {
    * either peer persists the pairing.
    */
   confirmSas?: (sas: string) => boolean | Promise<boolean>;
+  /**
+   * Explicit opt-in for unattended QR/secret pairing without SAS confirmation.
+   * Without it, pairing with a QR payload or high-entropy secret requires
+   * `confirmSas` or `expectedSas`.
+   */
+  trustQrSas?: boolean;
 }
 
 export interface DiscoverOptions {
@@ -462,7 +472,9 @@ export class LinkNode extends EventEmitter {
   private readonly tailscaleRunner: TailscaleRunner;
   private readonly discoveryDiagnostics?: LinkDiscoveryDiagnosticsOptions;
   private readonly autoAccept: boolean | ((offer: OfferMessage, remoteDevice?: LinkDevice) => boolean | Promise<boolean>);
-  private readonly maxTransferBytes?: number;
+  private readonly maxTransferBytes: number;
+  private readonly maxPendingOffers?: number;
+  private readonly minFreeDiskBytes?: number;
   private readonly chunkSize?: number;
   private readonly controlTimeoutMs: number;
   private readonly connectTimeoutMs: number;
@@ -515,8 +527,10 @@ export class LinkNode extends EventEmitter {
       options.adb?.devicePort ?? LINK_DEFAULT_PORT,
       options.adb?.reversePort ?? LINK_ADB_REVERSE_PORT,
     );
-    this.autoAccept = options.autoAccept ?? true;
-    this.maxTransferBytes = options.maxTransferBytes;
+    this.autoAccept = options.autoAccept ?? false;
+    this.maxTransferBytes = options.maxTransferBytes ?? LINK_DEFAULT_MAX_TRANSFER_BYTES;
+    this.maxPendingOffers = options.maxPendingOffers;
+    this.minFreeDiskBytes = options.minFreeDiskBytes;
     this.chunkSize = options.chunkSize;
     this.controlTimeoutMs = options.controlTimeoutMs ?? 60_000;
     this.connectTimeoutMs = options.connectTimeoutMs ?? 8000;
@@ -636,9 +650,14 @@ export class LinkNode extends EventEmitter {
   private cacheLanPeer(peer: DiscoveredPeer): void {
     if (peer.transport !== "lan") return;
     if (!peer.host || !peer.port) return;
+    // Discovery hints are only useful for a peer whose certificate is already
+    // pinned: key the cache by id/name AND fingerprint so a spoofed beacon
+    // cannot overwrite the endpoint remembered for a paired device.
+    if (!peer.fingerprint || !isValidFingerprint(peer.fingerprint)) return;
+    const fingerprint = normalizeFingerprint(peer.fingerprint);
     const entry = { host: peer.host, port: peer.port };
-    if (peer.id) this.lanCache.set(`id:${peer.id.toLowerCase()}`, entry);
-    if (peer.name) this.lanCache.set(`name:${peer.name.toLowerCase()}`, entry);
+    if (peer.id) this.lanCache.set(`id:${peer.id.toLowerCase()}:${fingerprint}`, entry);
+    if (peer.name) this.lanCache.set(`name:${peer.name.toLowerCase()}:${fingerprint}`, entry);
   }
 
   async discover(options: DiscoverOptions = {}): Promise<DiscoveredPeer[]> {
@@ -1288,6 +1307,16 @@ export class LinkNode extends EventEmitter {
     if (passwordKind === "secret" && password.length < 16) {
       throw new PairingError("invalid_code", "pairing secret must be high-entropy (at least 16 characters)");
     }
+    // A QR payload is self-contained, so a substituted (evil-twin) QR passes
+    // every cryptographic check on its own. Out-of-band SAS comparison is the
+    // only check that binds the scanned code to the device the user sees:
+    // require it for QR/secret pairing unless the caller explicitly opts out.
+    if (passwordKind === "secret" && options.expectedSas === undefined && !options.confirmSas && options.trustQrSas !== true) {
+      throw new PairingError(
+        "sas_confirmation_required",
+        "QR pairing requires SAS confirmation: provide confirmSas or expectedSas, or set trustQrSas to skip it explicitly",
+      );
+    }
     let tunnel: AdbTunnel | null = null;
     let adbSerialUsed = options.serial;
     let targetHost = host;
@@ -1506,9 +1535,10 @@ export class LinkNode extends EventEmitter {
       for (const endpoint of record.endpoints ?? []) {
         if (endpoint.transport === "lan") add(endpoint.host, endpoint.port);
       }
+      const cachedFingerprint = normalizeFingerprint(record.fingerprint);
       const cached =
-        this.lanCache.get(`id:${record.device.id.toLowerCase()}`) ??
-        this.lanCache.get(`name:${record.device.name.toLowerCase()}`);
+        this.lanCache.get(`id:${record.device.id.toLowerCase()}:${cachedFingerprint}`) ??
+        this.lanCache.get(`name:${record.device.name.toLowerCase()}:${cachedFingerprint}`);
       if (cached) add(cached.host, cached.port);
       result.set("lan", endpoints);
     }
@@ -1559,7 +1589,9 @@ export class LinkNode extends EventEmitter {
       destinationDir: this.destinationDir,
       remoteDevice: record.device,
       autoAccept: this.autoAccept,
-      ...(this.maxTransferBytes !== undefined ? { maxTransferBytes: this.maxTransferBytes } : {}),
+      maxTransferBytes: this.maxTransferBytes,
+      ...(this.maxPendingOffers !== undefined ? { maxPendingOffers: this.maxPendingOffers } : {}),
+      ...(this.minFreeDiskBytes !== undefined ? { minFreeDiskBytes: this.minFreeDiskBytes } : {}),
       ledger: this.ledger,
       ...(this.chunkSize !== undefined ? { chunkSize: this.chunkSize } : {}),
       controlTimeoutMs: this.controlTimeoutMs,
@@ -1591,7 +1623,9 @@ export class LinkNode extends EventEmitter {
       destinationDir: this.destinationDir,
       remoteDevice: record.device,
       autoAccept: this.autoAccept,
-      ...(this.maxTransferBytes !== undefined ? { maxTransferBytes: this.maxTransferBytes } : {}),
+      maxTransferBytes: this.maxTransferBytes,
+      ...(this.maxPendingOffers !== undefined ? { maxPendingOffers: this.maxPendingOffers } : {}),
+      ...(this.minFreeDiskBytes !== undefined ? { minFreeDiskBytes: this.minFreeDiskBytes } : {}),
       ledger: this.ledger,
       ...(this.chunkSize !== undefined ? { chunkSize: this.chunkSize } : {}),
       controlTimeoutMs: this.controlTimeoutMs,

@@ -5,6 +5,8 @@ import {
   ConnectionError,
   exchangeHello,
   FrameStream,
+  LINK_DEFAULT_MAX_PENDING_OFFERS,
+  LINK_DEFAULT_MAX_TRANSFER_BYTES,
   LINK_MAX_TEXT_BYTES,
   LinkError,
   ProtocolError,
@@ -44,8 +46,8 @@ async function createSessions(
   const streamA = new FrameStream(socketA, socketA);
   const streamB = new FrameStream(socketB, socketB);
   await Promise.all([exchangeHello(streamA, deviceA), exchangeHello(streamB, deviceB)]);
-  const sessionA = new SyncSession(streamA, { destinationDir: dirA, remoteDevice: deviceB, ...optionsA });
-  const sessionB = new SyncSession(streamB, { destinationDir: dirB, remoteDevice: deviceA, ...optionsB });
+  const sessionA = new SyncSession(streamA, { destinationDir: dirA, remoteDevice: deviceB, autoAccept: true, ...optionsA });
+  const sessionB = new SyncSession(streamB, { destinationDir: dirB, remoteDevice: deviceA, autoAccept: true, ...optionsB });
   sessionA.start();
   sessionB.start();
   return {
@@ -332,6 +334,22 @@ describe("SyncSession file transfers", () => {
       await pair.close();
     }
   });
+
+  it("declines incoming offers by default when no auto-accept decision is configured", async () => {
+    const dirA = await makeTempDir();
+    const dirB = await makeTempDir();
+    tempDirs.push(dirA, dirB);
+    const pair = await createSessions(dirA, dirB, { autoAccept: undefined });
+    try {
+      await expect(
+        pair.sessionB.sendFile({ buffer: Buffer.from("data"), name: "default.bin" }),
+      ).rejects.toMatchObject({ code: "rejected", message: "declined" });
+      expect(await exists(join(dirA, "default.bin"))).toBe(false);
+      expect(await exists(join(dirA, ".clopsie-default.bin.part"))).toBe(false);
+    } finally {
+      await pair.close();
+    }
+  });
 });
 
 describe("SyncSession protocol errors", () => {
@@ -345,6 +363,7 @@ describe("SyncSession protocol errors", () => {
     const receiverStream = new FrameStream(receiverSocket, receiverSocket);
     const receiver = new SyncSession(receiverStream, {
       destinationDir: dirA,
+      autoAccept: true,
       onError: (error) => receiverError.resolve(error),
     });
     receiver.start();
@@ -385,6 +404,7 @@ describe("SyncSession protocol errors", () => {
     const receiverStream = new FrameStream(receiverSocket, receiverSocket);
     const receiver = new SyncSession(receiverStream, {
       destinationDir: dirA,
+      autoAccept: true,
       onError: (error) => receiverError.resolve(error),
     });
     receiver.start();
@@ -443,6 +463,121 @@ describe("SyncSession protocol errors", () => {
       await receiver.close().catch(() => {});
       receiverStream.close();
       raw.close();
+    }
+  });
+});
+
+describe("SyncSession receive limits", () => {
+  async function createRawReceiver(
+    dir: string,
+    options: Partial<ConstructorParameters<typeof SyncSession>[1]> = {},
+  ): Promise<{ raw: FrameStream; close: () => Promise<void> }> {
+    const [rawSocket, receiverSocket] = await createSocketPair();
+    const raw = new FrameStream(rawSocket, rawSocket);
+    const receiverStream = new FrameStream(receiverSocket, receiverSocket);
+    const receiver = new SyncSession(receiverStream, { destinationDir: dir, ...options });
+    receiver.start();
+    return {
+      raw,
+      close: async () => {
+        await receiver.close().catch(() => {});
+        receiverStream.close();
+        raw.close();
+      },
+    };
+  }
+
+  const sha256 = "e".repeat(64);
+
+  it("caps a single incoming transfer at LINK_DEFAULT_MAX_TRANSFER_BYTES", async () => {
+    expect(LINK_DEFAULT_MAX_TRANSFER_BYTES).toBe(1024 * 1024 * 1024);
+    const dir = await makeTempDir();
+    tempDirs.push(dir);
+    const { raw, close } = await createRawReceiver(dir, { autoAccept: true });
+    try {
+      await raw.sendControl({
+        type: "offer",
+        transferId: "11111111-1111-4111-8111-111111111111",
+        name: "huge.bin",
+        size: LINK_DEFAULT_MAX_TRANSFER_BYTES + 1,
+        sha256,
+        kind: "file",
+      });
+      const reply = await raw.nextFrame();
+      expect(reply.kind).toBe("J");
+      if (reply.kind === "J" && reply.message.type === "reject") {
+        expect(reply.message.reason).toBe("transfer_too_large");
+      } else {
+        throw new Error("expected the oversized offer to be rejected");
+      }
+    } finally {
+      await close();
+    }
+  });
+
+  it("caps pending offers so a peer cannot hold an unbounded number of transfers open", async () => {
+    expect(LINK_DEFAULT_MAX_PENDING_OFFERS).toBeGreaterThan(0);
+    const dir = await makeTempDir();
+    tempDirs.push(dir);
+    const { raw, close } = await createRawReceiver(dir, { autoAccept: true, maxPendingOffers: 1 });
+    try {
+      await raw.sendControl({
+        type: "offer",
+        transferId: "22222222-2222-4222-8222-222222222222",
+        name: "one.bin",
+        size: 4,
+        sha256,
+        kind: "file",
+      });
+      const first = await raw.nextFrame();
+      expect(first.kind).toBe("J");
+      if (first.kind === "J") expect(first.message.type).toBe("accept");
+      await raw.sendControl({
+        type: "offer",
+        transferId: "33333333-3333-4333-8333-333333333333",
+        name: "two.bin",
+        size: 4,
+        sha256,
+        kind: "file",
+      });
+      const second = await raw.nextFrame();
+      expect(second.kind).toBe("J");
+      if (second.kind === "J" && second.message.type === "reject") {
+        expect(second.message.reason).toBe("too_many_pending_offers");
+      } else {
+        throw new Error("expected the offer beyond the pending cap to be rejected");
+      }
+    } finally {
+      await close();
+    }
+  });
+
+  it("rejects an offer that does not fit in the free disk space reserve", async () => {
+    const dir = await makeTempDir();
+    tempDirs.push(dir);
+    const { raw, close } = await createRawReceiver(dir, {
+      autoAccept: true,
+      freeDiskBytes: async () => 100,
+      minFreeDiskBytes: 50,
+    });
+    try {
+      await raw.sendControl({
+        type: "offer",
+        transferId: "44444444-4444-4444-8444-444444444444",
+        name: "no-space.bin",
+        size: 60,
+        sha256,
+        kind: "file",
+      });
+      const reply = await raw.nextFrame();
+      expect(reply.kind).toBe("J");
+      if (reply.kind === "J" && reply.message.type === "reject") {
+        expect(reply.message.reason).toBe("insufficient_space");
+      } else {
+        throw new Error("expected the offer to be rejected for lack of free space");
+      }
+    } finally {
+      await close();
     }
   });
 });

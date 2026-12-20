@@ -1,5 +1,6 @@
 /** Compact, plain-text agent-facing formatting. No secrets or base64 blobs in text. */
 
+import { sanitizeDisplayText } from "@clopsie/link-core";
 import type {
   BridgeActionResult,
   BridgeEventMessage,
@@ -27,7 +28,7 @@ export function formatSnapshotText(
 ): string {
   const maxNodes = options.maxNodes ?? 120;
   const lines: string[] = [
-    `Snapshot seq ${snapshot.seq} | ${snapshot.package} | ${snapshot.screen.width}x${snapshot.screen.height} | ${snapshot.nodes.length} nodes | ${formatTimestamp(snapshot.timestamp)}`,
+    `Snapshot seq ${snapshot.seq} | ${sanitizeDisplayText(snapshot.package, 200)} | ${snapshot.screen.width}x${snapshot.screen.height} | ${snapshot.nodes.length} nodes | ${formatTimestamp(snapshot.timestamp)}`,
   ];
   for (const node of snapshot.nodes.slice(0, maxNodes)) {
     let line = `${node.ref} ${node.role}`;
@@ -45,7 +46,7 @@ export function formatSnapshotText(
 }
 
 export function formatEventLine(event: BridgeEventMessage): string {
-  let line = `seq ${event.seq} | ${event.event} | ${event.package}`;
+  let line = `seq ${event.seq} | ${sanitizeDisplayText(event.event, 64)} | ${sanitizeDisplayText(event.package, 200)}`;
   if (event.detail !== undefined) {
     line += ` | ${quoteText(JSON.stringify(event.detail), 240)}`;
   }

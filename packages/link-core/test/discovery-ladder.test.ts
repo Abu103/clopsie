@@ -168,6 +168,14 @@ describe("UDP broadcast beacon", () => {
     });
     expect(() => decodeBeaconMessage("{")).toThrow();
     expect(() => decodeBeaconMessage(JSON.stringify({ magic: "other", v: 1, type: "query" }))).toThrow();
+    // Beacon identity fields are remote input printed to terminals and used in
+    // discovery keys: control characters and oversized values are rejected.
+    const announcePacket = (id: string, name: string) =>
+      JSON.stringify({ magic: "clopsie-link-beacon", v: 1, type: "announce", id, name, port: 47923 });
+    expect(() => decodeBeaconMessage(announcePacket("phone\u0007", "Pixel"))).toThrow();
+    expect(() => decodeBeaconMessage(announcePacket("phone-1", "Pixel\u001b[31m"))).toThrow();
+    expect(() => decodeBeaconMessage(announcePacket("p".repeat(129), "Pixel"))).toThrow();
+    expect(() => decodeBeaconMessage(announcePacket("phone-1", "n".repeat(257)))).toThrow();
   });
 
   it("queries directed subnet broadcasts and 255.255.255.255 and discovers announced peers", async () => {

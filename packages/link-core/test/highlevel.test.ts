@@ -94,6 +94,7 @@ describe("LinkNode pairing and transfer API", () => {
     const hostTransfers: { path: string; bundleId?: string }[] = [];
     const host = await makeNode(phoneDevice, {
       adb: { enabled: false },
+      autoAccept: true,
       onText: (event) => hostTexts.push(event.message.body),
       onTransfer: (event) => hostTransfers.push({ path: event.path, bundleId: event.bundleId }),
     });
@@ -174,6 +175,28 @@ describe("LinkNode pairing and transfer API", () => {
     expect(hostStatus.pairedPeers.map((peer) => peer.device.id)).toContain(pcDevice.id);
     await listen.close();
   });
+
+  it("declines incoming transfers by default (autoAccept is opt-in)", async () => {
+    const host = await makeNode(phoneDevice, { adb: { enabled: false } });
+    const client = await makeNode(pcDevice, { adb: { enabled: false } });
+    const listen = await host.listen({ host: "127.0.0.1", port: 0 });
+    const invite = host.beginPairing();
+    await client.pairWithPeer({
+      host: "127.0.0.1",
+      port: listen.port,
+      code: invite.code,
+      fingerprint: host.fingerprint,
+    });
+    const sourceDir = await makeTempDir();
+    tempDirs.push(sourceDir);
+    const sourceFile = join(sourceDir, "note.txt");
+    await writeFile(sourceFile, "note", "utf8");
+    await expect(client.sendFile(phoneDevice.id, sourceFile, { preference: "lan" })).rejects.toMatchObject({
+      code: "rejected",
+    });
+    await expect(readFile(join(host.destinationDir, "note.txt"), "utf8")).rejects.toThrow();
+    await listen.close();
+  }, 10_000);
 
   it("rejects unpaired peers before accepting link data", async () => {
     const hostTexts: string[] = [];
@@ -377,6 +400,7 @@ describe("LinkNode ADB transport and failover", () => {
     const hostTransfers: { path: string; bundleId?: string }[] = [];
     const host = await makeNode(phoneDevice, {
       adb: { enabled: false },
+      autoAccept: true,
       onTransfer: (event) => hostTransfers.push({ path: event.path, bundleId: event.bundleId }),
     });
     const listen = await host.listen({ host: "127.0.0.1", port: 0 });
@@ -535,7 +559,7 @@ async function createTcpProxy(options: ProxyOptions): Promise<{
 describe("LinkNode pull", () => {
   it("collects pushed text and files during the pull window", async () => {
     const host = await makeNode(phoneDevice, { adb: { enabled: false } });
-    const client = await makeNode(pcDevice, { adb: { enabled: false } });
+    const client = await makeNode(pcDevice, { adb: { enabled: false }, autoAccept: true });
     const listen = await host.listen({ host: "127.0.0.1", port: 0 });
     const invite = host.beginPairing();
     await client.pairWithPeer({

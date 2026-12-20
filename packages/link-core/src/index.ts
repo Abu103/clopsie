@@ -8,6 +8,7 @@ export * from "./protocol.js";
 export * from "./errors.js";
 export * from "./fingerprint.js";
 export * from "./control.js";
+export * from "./text.js";
 export * from "./frames.js";
 export * from "./atomic.js";
 export * from "./paths.js";
