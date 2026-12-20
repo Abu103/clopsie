@@ -648,7 +648,9 @@ class BridgeRuntimeLoopbackTest {
             harness.start()
             client = harness.connect()
             assertNotNull(harness.subscribe(client, includeScreenshots = true))
-            val frames = (0 until 4).map {
+            val frames = (0 until 4).map { index ->
+                // The clock is fake: advance one fps slot (5 fps -> 200 ms) per frame.
+                if (index > 0) harness.now += 200
                 harness.readMatching(client, 2_000) { message -> message is ScreenshotMessage }
             }.filterNotNull()
             assertEquals("time-based streaming must not depend on accessibility events", 4, frames.size)
