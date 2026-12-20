@@ -14,7 +14,8 @@ export * from "./transport.js";
 export * from "./state.js";
 export * from "./session.js";
 export * from "./bridge.js";
-export * from "./mock-bridge.js";
+// MockBridge is test-only: import it from "@clopsie/agent-bridge/testing" or src/mock-bridge.js,
+// never from the public entry.
 export * from "./mcp-server.js";
 export * from "./format.js";
 export * from "./eye-types.js";

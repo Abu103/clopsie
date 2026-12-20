@@ -84,6 +84,7 @@ export interface MockBridgeInitialSnapshot {
 export interface MockBridgeOptions {
   device?: LinkDevice;
   identity?: DeviceIdentity;
+  /** Bind host, loopback by default. A non-loopback host requires pairedClientFingerprints. */
   host?: string;
   port?: number;
   /** When non-empty, only these PC certificate fingerprints are accepted. */
@@ -165,6 +166,13 @@ function cloneAction(action: BridgeActionMessage): BridgeActionMessage {
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
+}
+
+/** True for hosts Node binds to the loopback interface only. */
+function isLoopbackHost(host: string): boolean {
+  const value = host.trim().toLowerCase();
+  if (value === "localhost" || value === "::1" || value === "[::1]") return true;
+  return /^127(?:\.\d{1,3}){3}$/.test(value);
 }
 
 function nextMockMessage(stream: BridgeFrameStream, timeoutMs: number): Promise<BridgeMessage> {
@@ -285,6 +293,12 @@ export class MockBridge {
   async listen(port: number = this.requestedPort): Promise<MockBridgeAddress> {
     if (this.server !== null) {
       throw new BridgeError("invalid_argument", "mock bridge is already listening");
+    }
+    if (!isLoopbackHost(this.host) && this.pairedClientFingerprints.length === 0) {
+      throw new BridgeError(
+        "invalid_argument",
+        "mock bridge refuses a non-loopback bind without a pairedClientFingerprints allowlist",
+      );
     }
     const server = createLinkTlsServer(this.identity, (socket) => this.handleSocket(socket));
     await new Promise<void>((resolvePromise, rejectPromise) => {

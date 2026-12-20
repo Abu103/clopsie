@@ -213,7 +213,7 @@ Conformance fixtures live in `test/fixtures/agent-bridge-v1.json` and are consum
 
 ## Mock phone bridge
 
-`MockBridge` in `src/mock-bridge.ts` listens on loopback (`127.0.0.1`, ephemeral port by default) with Link TLS 1.3 mutual certificates and implements:
+`MockBridge` in `src/mock-bridge.ts` is test-only: it is not part of the public entry (`src/index.ts`) and is exposed only through the `@clopsie/agent-bridge/testing` subpath. It listens on loopback (`127.0.0.1`, ephemeral port by default) with Link TLS 1.3 mutual certificates, refuses a non-loopback bind unless `pairedClientFingerprints` is set, and implements:
 
 - `hello`, `ping`/`pong`, repeat `subscribe` with immediate full snapshot.
 - `updateSnapshot` (full broadcast), `pushDiff` (diff broadcast), `pushEvent`, `pushScreenshot`, `pushError`.
