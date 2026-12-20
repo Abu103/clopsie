@@ -2,6 +2,7 @@ package org.clopsie.app.agentbridge
 
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.LinkedBlockingQueue
@@ -44,6 +45,10 @@ class BridgeRuntimeLoopbackTest {
          * off-caller dispatch passes a recording executor instead.
          */
         teardown: Executor = Executor { it.run() },
+        /** Encoded JPEG size per encode call; changing values simulate changing pixels. */
+        encodedSize: () -> Int = { 100_000 },
+        /** Drives the monotonic spacing clock separately from the wall clock. */
+        separateMonotonicClock: Boolean = false,
     ) {
         val phoneIdentity = testIdentity("phone")
         val pcIdentity = testIdentity("pc")
@@ -56,11 +61,18 @@ class BridgeRuntimeLoopbackTest {
         @Volatile
         var now = 1_000_000L
 
+        /** Only used when [separateMonotonicClock] is set. */
+        @Volatile
+        var monotonicNow = 1_000_000L
+
+        val encoder = FakeJpegEncoder { _, _ -> encodedSize() }
+
         val runtime = BridgeRuntime(
             trust,
-            FakeJpegEncoder { _, _ -> 100_000 },
+            encoder,
             { now },
             teardownExecutor = teardown,
+            monotonicClock = { if (separateMonotonicClock) monotonicNow else now },
         )
         var port = 0
             private set
@@ -563,6 +575,243 @@ class BridgeRuntimeLoopbackTest {
     }
 
     @Test
+    fun aThrottledCaptureIsRetriedInsteadOfFailed() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.subscribe(client, includeScreenshots = true))
+            harness.frames.resultProvider = { BridgeGrabResult.RetryLater }
+            client.send(CaptureMessage("cap-throttled"))
+            // The platform throttle leaves the capture queued: no error frame.
+            assertNull("a throttled capture must not fail", harness.readMatching(client, 400) { it is ErrorMessage })
+            harness.frames.resultProvider = { BridgeGrabResult.Success("handle", 720, 1_600) }
+            harness.now += 400
+            val shot = harness.readMatching(client, 3_000) {
+                it is ScreenshotMessage && it.captureId == "cap-throttled"
+            } as? ScreenshotMessage
+            assertNotNull("a throttled capture must be retried and answered", shot)
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun aCaptureThrottledPastTheDeadlineIsAnsweredAndTheQueueAdvances() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.subscribe(client, includeScreenshots = true))
+            stopRuntimeWorkers(harness.runtime)
+            awaitNoBridgeWorkers()
+            val session = subscribedSessionOf(harness.runtime)
+            harness.frames.resultProvider = { BridgeGrabResult.RetryLater }
+            harness.runtime.onSessionCapture(session, "cap-stuck")
+            // First platform grab is throttled; the capture starts its retry budget.
+            harness.now += 400
+            val beforeFirst = harness.frames.grabCount
+            harness.runtime.pumpScreenshots()
+            assertEquals("the capture must try the platform", beforeFirst + 1, harness.frames.grabCount)
+            val retryStart = harness.now
+            // Still inside the 2 s budget: another throttle retry, no error yet.
+            harness.now += 400
+            harness.runtime.pumpScreenshots()
+            assertEquals("the capture must keep retrying", beforeFirst + 2, harness.frames.grabCount)
+            assertNull(
+                "a throttled capture must not fail before the deadline",
+                harness.readMatching(client, 300) { it is ErrorMessage },
+            )
+            // Past the retry deadline the capture is answered and the queue advances.
+            harness.now = retryStart + 2_100
+            harness.runtime.pumpScreenshots()
+            val error = harness.readMatching(client, 3_000) {
+                it is ErrorMessage && it.message.contains("cap-stuck")
+            } as? ErrorMessage
+            assertNotNull("a capture throttled past the deadline must be answered", error)
+            assertEquals(BridgeErrorCodes.BUSY, error!!.code)
+
+            // The stuck capture no longer heads the queue: the next one is served.
+            harness.frames.resultProvider = { BridgeGrabResult.Success("handle", 720, 1_600) }
+            harness.now += 400
+            harness.runtime.onSessionCapture(session, "cap-next")
+            harness.runtime.pumpScreenshots()
+            val shot = harness.readMatching(client, 3_000) {
+                it is ScreenshotMessage && it.captureId == "cap-next"
+            } as? ScreenshotMessage
+            assertNotNull("the queue must advance after the deadline answer", shot)
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun aCaptureQueuedDuringAStreamGrabSkipsTheStreamEncode() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.subscribe(client, includeScreenshots = true))
+            stopRuntimeWorkers(harness.runtime)
+            awaitNoBridgeWorkers()
+            val session = subscribedSessionOf(harness.runtime)
+            // A capture arrives while the stream grab is in flight.
+            harness.frames.beforeGrab = {
+                harness.frames.beforeGrab = null
+                harness.runtime.onSessionCapture(session, "cap-during-stream")
+            }
+            harness.now += 400
+            val encodesBefore = harness.encoder.calls.size
+            harness.runtime.pumpScreenshots()
+            assertEquals(
+                "a stream grab that raced a queued capture must not spend an encode",
+                encodesBefore,
+                harness.encoder.calls.size,
+            )
+            harness.now += 400
+            harness.runtime.pumpScreenshots()
+            val shot = harness.readMatching(client, 3_000) {
+                it is ScreenshotMessage && it.captureId == "cap-during-stream"
+            } as? ScreenshotMessage
+            assertNotNull("the capture is answered by the next grab", shot)
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun aStreamFrameHeldBehindACaptureAnswerIsStillDelivered() {
+        var size = 100_000
+        val harness = Harness(encodedSize = { size })
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.subscribe(client, includeScreenshots = true))
+            stopRuntimeWorkers(harness.runtime)
+            awaitNoBridgeWorkers()
+            val session = subscribedSessionOf(harness.runtime)
+            val lock = outboundLock(session)
+            // A different JPEG guarantees the stream frame below is a change, not
+            // a repeat suppressed by an earlier subscribe-time fingerprint.
+            size = 120_000
+            synchronized(lock) {
+                harness.now += 400
+                harness.runtime.onSessionCapture(session, "cap-pending")
+                harness.runtime.pumpScreenshots() // the capture answer is offered
+                harness.now += 400
+                harness.runtime.pumpScreenshots() // stream grab while the answer waits
+                harness.now += 400
+                harness.runtime.pumpScreenshots() // static screen: unchanged frame skipped
+                size = 130_000
+                harness.now += 400
+                harness.runtime.pumpScreenshots() // changed frame replaces the held stream frame
+            }
+            val capture = harness.readMatching(client, 3_000) {
+                it is ScreenshotMessage && it.captureId == "cap-pending"
+            }
+            assertNotNull("the pending capture answer is delivered", capture)
+            val streamed = harness.readMatching(client, 1_500) {
+                it is ScreenshotMessage && it.captureId == null
+            } as? ScreenshotMessage
+            assertNotNull("the stream frame held behind the capture answer must still be sent", streamed)
+            assertEquals(
+                "a static frame must not suppress the next changed stream frame",
+                130_000,
+                Base64.getDecoder().decode(streamed!!.data).size,
+            )
+            assertEquals(1, harness.runtime.counters().streamUnchangedSkips)
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun degradingTheSensorAnswersQueuedCapturesInsteadOfLeavingThem() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.subscribe(client, includeScreenshots = true))
+            harness.frames.resultProvider = { BridgeGrabResult.RetryLater }
+            client.send(CaptureMessage("cap-degraded"))
+            assertTrue(waitUntil(3_000) { harness.frames.grabCount >= 1 })
+            harness.runtime.onSensorInterrupted()
+            val error = harness.readMatching(client, 3_000) {
+                it is ErrorMessage && it.message.contains("cap-degraded")
+            } as? ErrorMessage
+            assertNotNull("a degraded sensor must answer queued captures", error)
+            assertEquals(BridgeErrorCodes.UNAVAILABLE, error!!.code)
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun grabSpacingKeepsAMarginOverThePlatformFloor() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.subscribe(client, includeScreenshots = true))
+            assertTrue("the stream must grab once", waitUntil(2_000) { harness.frames.grabCount >= 1 })
+            stopRuntimeWorkers(harness.runtime)
+            awaitNoBridgeWorkers()
+            // The platform floors takeScreenshot at 333 ms: 350 ms leaves 17 ms of
+            // margin and still hits error 3. 360 ms must be refused, 400 ms allowed.
+            harness.now += 360
+            val grabs = harness.frames.grabCount
+            harness.runtime.pumpScreenshots()
+            assertEquals("360 ms is still inside the grab spacing", grabs, harness.frames.grabCount)
+            harness.now += 200
+            harness.runtime.pumpScreenshots()
+            assertTrue("400 ms spacing allows the next grab", harness.frames.grabCount > grabs)
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun grabSpacingUsesTheMonotonicClockNotTheWallClock() {
+        val harness = Harness(separateMonotonicClock = true)
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.subscribe(client, includeScreenshots = true))
+            assertTrue("the stream must grab once", waitUntil(2_000) { harness.frames.grabCount >= 1 })
+            stopRuntimeWorkers(harness.runtime)
+            awaitNoBridgeWorkers()
+            // The wall clock jumps 10 s (NTP or a manual time change) while the
+            // monotonic clock moved 100 ms, still inside the platform spacing.
+            harness.now += 10_000
+            harness.monotonicNow += 100
+            val grabs = harness.frames.grabCount
+            harness.runtime.pumpScreenshots()
+            assertEquals("a wall-clock jump must not shorten the grab spacing", grabs, harness.frames.grabCount)
+            // Once the monotonic interval passes, the grab is allowed again.
+            harness.monotonicNow += 400
+            harness.now += 200 // the fps slot itself is wall-clock based
+            harness.runtime.pumpScreenshots()
+            assertTrue("the monotonic interval allows the next grab", harness.frames.grabCount > grabs)
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
     fun secureWindowCaptureAnswersWithTheContractCode() {
         val harness = Harness()
         var client: LinkConnection? = null
@@ -574,6 +823,7 @@ class BridgeRuntimeLoopbackTest {
             client.send(CaptureMessage("cap-sec"))
             val error = harness.readMatching(client, 3_000) { it is ErrorMessage && it.code == BridgeErrorCodes.SECURE_WINDOW } as? ErrorMessage
             assertNotNull("secure window must answer secure_window", error)
+            assertTrue("the failure must carry the capture id: ${error?.message}", error?.message?.contains("cap-sec") == true)
             assertEquals(1, harness.runtime.counters().secureWindowSkips)
         } finally {
             client?.close()
@@ -603,7 +853,7 @@ class BridgeRuntimeLoopbackTest {
     }
 
     @Test
-    fun streamingFramesCarryNoCaptureIdAndTheChangeGateHolds() {
+    fun streamingFramesCarryNoCaptureIdAndUnchangedFramesAreNotResent() {
         val harness = Harness()
         var client: LinkConnection? = null
         try {
@@ -611,20 +861,167 @@ class BridgeRuntimeLoopbackTest {
             client = harness.connect()
             val snapshot = harness.subscribe(client, includeScreenshots = true)
             assertNotNull(snapshot)
-            // The subscribe dirty flag streams one frame without a captureId.
-            val streamed = harness.readMatching(client, 3_000) { it is ScreenshotMessage && it.captureId == null } as? ScreenshotMessage
+            // The first grabbed frame streams without a captureId. The screenshot
+            // may arrive before the subscribe snapshot, so match on type only.
+            val streamed = harness.readMatching(client, 3_000) { it is ScreenshotMessage } as? ScreenshotMessage
             assertNotNull("a streamed frame on change", streamed)
-            // With the clock frozen there is no new change: the change gate holds.
-            assertNull(
-                "no second frame without a new change",
-                harness.readMatching(client, 600) { it is ScreenshotMessage },
-            )
-            // A new change past the fps interval streams the next frame.
+            assertNull(streamed!!.captureId)
+            val grabsAfterFirst = harness.frames.grabCount
+            // Time passes and an accessibility event arrives, but the pixels are
+            // unchanged: the fps slot grabs again, the frame is not resent.
             harness.now += 1_000
             harness.runtime.onBridgeEvent(null)
-            val second = harness.readMatching(client, 3_000) { it is ScreenshotMessage && it.captureId == null } as? ScreenshotMessage
-            assertNotNull("a new change streams again", second)
+            assertTrue(
+                "the fps slot must still grab to detect change",
+                waitUntil(2_000) { harness.frames.grabCount > grabsAfterFirst },
+            )
+            assertTrue(
+                "the unchanged frame must be fingerprinted and skipped",
+                waitUntil(2_000) { harness.runtime.counters().streamUnchangedSkips == 1 },
+            )
+            assertNull(
+                "unchanged frames are not resent",
+                harness.readMatching(client, 300) { it is ScreenshotMessage },
+            )
+            assertEquals(1, harness.runtime.counters().streamUnchangedSkips)
         } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun eventlessChangingFramesStreamAtTheEffectiveFps() {
+        // Each encode returns a different JPEG: the pixels keep changing even
+        // though no accessibility event ever fires (video, games, canvas).
+        var encodes = 0
+        val harness = Harness(encodedSize = { 100_000 + (encodes++ % 2) })
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.subscribe(client, includeScreenshots = true))
+            val baseline = harness.frames.grabCount
+            val delivered = mutableListOf<ScreenshotMessage>()
+            // Four fps slots. The screenshot slot is latest-wins by design, so
+            // a slow runner may replace one frame; the stream must still flow.
+            repeat(4) { index ->
+                harness.now += 400 // one stream slot (200 ms) plus the shared grab interval
+                assertTrue(
+                    "the fps slot must grab without any accessibility event (step $index)",
+                    waitUntil(2_000) { harness.frames.grabCount > baseline + index },
+                )
+                val frame = harness.readMatching(client, 500) { it is ScreenshotMessage } as? ScreenshotMessage
+                if (frame != null) delivered.add(frame)
+            }
+            assertTrue("eventless changing frames must stream: delivered ${delivered.size}", delivered.size >= 2)
+            assertTrue(
+                "every grab must be offered to the stream: ${harness.runtime.counters().screenshotsSent}",
+                waitUntil(2_000) { harness.runtime.counters().screenshotsSent >= 4 },
+            )
+            assertEquals(0, harness.runtime.counters().eventsMarked)
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun captureRoundTripStaysWellUnderTheOldSenderPoll() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.subscribe(client))
+            val startedAt = System.nanoTime()
+            client.send(CaptureMessage("cap-latency"))
+            val shot = harness.readMatching(client, 3_000) {
+                it is ScreenshotMessage && it.captureId == "cap-latency"
+            } as? ScreenshotMessage
+            val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L
+            assertNotNull(shot)
+            // Design p95 budget is 400 ms; the loopback bound is looser only to
+            // absorb CI scheduling, and is still far below the old 1 s poll path.
+            assertTrue("capture round trip took ${elapsedMs}ms", elapsedMs < 750)
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun unsubscribedSecondSessionCaptureIsRefusedBusyWithItsId() {
+        val harness = Harness()
+        var first: LinkConnection? = null
+        var second: LinkConnection? = null
+        try {
+            harness.start()
+            first = harness.connect()
+            assertNotNull(harness.subscribe(first))
+            second = harness.connect()
+            assertNotNull(harness.readMatching(second) { it is HelloMessage })
+            second.send(
+                HelloMessage(
+                    protocol = BridgeProtocol.VERSION,
+                    device = BridgeDevice(harness.pcIdentity.deviceId, "Test PC", "windows", "0.1.0"),
+                    capabilities = FakePc.PC_CAPABILITIES.toList(),
+                ),
+            )
+            second.send(CaptureMessage("cap-second"))
+            val error = harness.readMatching(second, 3_000) { it is ErrorMessage } as? ErrorMessage
+            assertEquals(BridgeErrorCodes.BUSY, error?.code)
+            assertTrue("the refusal must carry the id: ${error?.message}", error?.message?.contains("cap-second") == true)
+            assertEquals("an unsubscribed session must not grab frames", 0, harness.frames.grabCount)
+        } finally {
+            second?.close()
+            first?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun overlappingCapturesAreAllAnsweredWithTheirIds() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        try {
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.subscribe(client))
+            // The runtime's single subscribed session, reached directly so the
+            // overlapping captures do not depend on read-thread timing.
+            val field = BridgeRuntime::class.java.getDeclaredField("subscribedSession")
+            field.isAccessible = true
+            val session = field.get(harness.runtime) as BridgeSession
+            // Hold the worker inside the first grab so the next captures queue up.
+            harness.frames.resultProvider = {
+                if (entered.count > 0) {
+                    entered.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                }
+                BridgeGrabResult.Success("handle", 720, 1_600)
+            }
+            harness.runtime.onSessionCapture(session, "cap-1")
+            assertTrue("the first capture starts", entered.await(5, TimeUnit.SECONDS))
+            harness.runtime.onSessionCapture(session, "cap-2")
+            harness.runtime.onSessionCapture(session, "cap-3")
+            release.countDown()
+            val ids = ArrayList<String?>()
+            for (index in 1..3) {
+                // The platform allows one grab at a time: let the shared
+                // interval pass before the next queued capture is retried.
+                if (index > 1) harness.now += 400
+                val shot = harness.readMatching(client, 3_000) {
+                    it is ScreenshotMessage && it.captureId == "cap-$index"
+                } as? ScreenshotMessage
+                ids.add(shot?.captureId)
+            }
+            assertEquals("every overlapping capture keeps its correlation", listOf("cap-1", "cap-2", "cap-3"), ids)
+            assertEquals(3, harness.frames.grabCount)
+        } finally {
+            release.countDown()
             client?.close()
             harness.stop()
         }
@@ -701,4 +1098,39 @@ class BridgeRuntimeLoopbackTest {
     /** Live threads named for the snapshot worker; the generation test counts survivors. */
     private fun liveSnapshotThreads(): Int =
         Thread.getAllStackTraces().keys.count { it.isAlive && it.name == "clopsie-bridge-snapshot" }
+
+    /**
+     * Stops the runtime's background workers so a test can drive the pump by
+     * hand without the worker tick racing it. Production code is untouched:
+     * the pump is the same function the worker calls.
+     */
+    private fun stopRuntimeWorkers(runtime: BridgeRuntime) {
+        val method = BridgeRuntime::class.java.getDeclaredMethod("stopWorkers")
+        method.isAccessible = true
+        method.invoke(runtime)
+    }
+
+    private fun awaitNoBridgeWorkers() {
+        assertTrue(
+            "the bridge workers must stop before the test drives the pump",
+            waitUntil(5_000) {
+                Thread.getAllStackTraces().keys.none { thread ->
+                    thread.isAlive &&
+                        (thread.name == "clopsie-bridge-snapshot" || thread.name == "clopsie-bridge-shot")
+                }
+            },
+        )
+    }
+
+    private fun subscribedSessionOf(runtime: BridgeRuntime): BridgeSession {
+        val field = BridgeRuntime::class.java.getDeclaredField("subscribedSession")
+        field.isAccessible = true
+        return field.get(runtime) as BridgeSession
+    }
+
+    private fun outboundLock(session: BridgeSession): Any {
+        val field = BridgeSession::class.java.getDeclaredField("lock")
+        field.isAccessible = true
+        return field.get(session) ?: error("session lock is missing")
+    }
 }

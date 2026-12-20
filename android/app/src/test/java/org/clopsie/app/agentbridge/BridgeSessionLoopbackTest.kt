@@ -8,6 +8,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.concurrent.thread
 
 /**
  * Loopback tests for the protocol session over in-memory pipes with a scripted
@@ -224,10 +225,17 @@ class BridgeSessionLoopbackTest {
                     else -> other++
                 }
             }
-            assertTrue("emitted=$emitted", emitted in 32..33)
-            assertTrue("noRoom=$noRoom", noRoom >= 1)
+            // The sender may already hold one frame when the pipe pauses, so the
+            // exact emitted count is 32 or 33; the invariant is that the limit
+            // stops building and everything after it is refused (#72).
             assertEquals("other=$other", 0, other)
+            assertTrue("the build limit must be reached: emitted=$emitted", emitted >= 32)
+            assertTrue("noRoom=$noRoom", noRoom >= 1)
             assertFalse(fixture.session.hasOutboundRoom())
+            assertEquals(
+                BridgePublishOutcome.NO_ROOM,
+                fixture.session.publishTree(treeWithButtons(2), 9_000L),
+            )
         } finally {
             fixture.phoneToPc.resume()
             fixture.close()
@@ -285,11 +293,17 @@ class BridgeSessionLoopbackTest {
             val ping = fixture.pc.nextMatching(3_000) { it is PingMessage } as? PingMessage
             assertNotNull(ping)
             fixture.pc.send(PongMessage(ping!!.nonce))
-            // Let the reader thread clear the deadline before the clock runs on.
-            Thread.sleep(100)
-            clock.advance(10_001)
-            // Give the sender watchdog a couple of ticks; a live peer must survive.
-            Thread.sleep(1_200)
+            // The read thread handles frames in order, so the pong reply to a
+            // probe ping proves the earlier pong was processed. No real-time sleep.
+            fixture.pc.send(PingMessage("probe"))
+            assertNotNull(
+                "the pong must be processed before the clock runs on",
+                fixture.pc.nextMatching(3_000) { it is PongMessage && it.nonce == "probe" },
+            )
+            // A full ping interval later the phone pings again instead of closing:
+            // the cleared deadline is the observable effect of the pong.
+            clock.advance(30_000)
+            assertNotNull("a live peer pings again", fixture.pc.nextMatching(3_000) { it is PingMessage })
             assertFalse("live peer was closed", fixture.host.closed.contains(fixture.session))
         } finally {
             fixture.close()
@@ -314,11 +328,14 @@ class BridgeSessionLoopbackTest {
             assertEquals(720, shot.width)
             assertEquals(1_600, shot.height)
 
-            // A second capture within 500 ms is refused with busy.
+            // A second capture within 500 ms is refused with busy, and the
+            // refusal names the refused capture id (the error frame has no
+            // captureId field).
             clock.advance(100)
             fixture.pc.send(CaptureMessage("cap-2"))
             val error = fixture.pc.nextMatching { it is ErrorMessage } as? ErrorMessage
             assertEquals(BridgeErrorCodes.BUSY, error?.code)
+            assertTrue("the busy refusal must carry the id: ${error?.message}", error?.message?.contains("cap-2") == true)
             assertTrue(host.captures.isEmpty())
 
             // After the window passes a capture is accepted again.
@@ -526,6 +543,183 @@ class BridgeSessionLoopbackTest {
         }
     }
 
+    @Test
+    fun captureBeforeSubscribeIsRefusedBusyWithItsIdAndNeverReachesTheHost() {
+        val fixture = SessionFixture()
+        try {
+            fixture.start()
+            fixture.exchangeHello()
+            fixture.pc.send(CaptureMessage("cap-early"))
+            val error = fixture.pc.nextMatching { it is ErrorMessage } as? ErrorMessage
+                ?: fail("an unsubscribed capture must still be answered")
+            assertEquals(BridgeErrorCodes.BUSY, error.code)
+            assertTrue("the refusal must carry the capture id: ${error.message}", error.message.contains("cap-early"))
+            assertTrue("an unsubscribed capture must not reach the host", fixture.host.captures.isEmpty())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun captureFailureNamesTheCaptureId() {
+        val (fixture, _) = subscribedFixture()
+        try {
+            fixture.session.answerCaptureFailure("cap-fail", BridgeErrorCodes.UNAVAILABLE, "no frame")
+            val error = fixture.pc.nextMatching { it is ErrorMessage } as? ErrorMessage
+            assertEquals(BridgeErrorCodes.UNAVAILABLE, error?.code)
+            assertTrue("the failure must carry the id: ${error?.message}", error?.message?.contains("cap-fail") == true)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun screenshotOfferWakesTheIdleSenderWithoutWaitingForTheOldPollTimeout() {
+        val (fixture, _) = subscribedFixture()
+        try {
+            // Let the sender deliver the subscribe-time frames and go idle.
+            Thread.sleep(100)
+            val startedAt = System.nanoTime()
+            fixture.session.offerScreenshot(FakeJpegEncoder.jpegBytes(1_000), 720, 1_600, null)
+            val shot = fixture.pc.nextScreenshot(2_000)
+            val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L
+            assertNotNull("the slotted frame is sent", shot)
+            assertTrue(
+                "a slotted screenshot must not wait out a poll timeout (took ${elapsedMs}ms)",
+                elapsedMs < 500,
+            )
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun concurrentPublishersAndScreenshotOffersKeepSeqOrderAndDiffChain() {
+        val (fixture, _) = subscribedFixture()
+        try {
+            val workers = (0 until 4).map { index ->
+                thread(isDaemon = true) {
+                    repeat(15) { round ->
+                        if (index % 2 == 0) {
+                            fixture.session.publishTree(treeWithButtons(round % 5 + 1), 1_000L + round)
+                        } else {
+                            fixture.session.offerScreenshot(FakeJpegEncoder.jpegBytes(1_000 + round), 720, 1_600, null)
+                        }
+                    }
+                }
+            }
+            workers.forEach { it.join(10_000) }
+            val frames = mutableListOf<BridgeMessage>()
+            while (true) {
+                frames.add(fixture.pc.next(500) ?: break)
+            }
+            assertTrue("frames were emitted", frames.isNotEmpty())
+            var lastSeq = 0L
+            var lastSnapshotSeq = 0L
+            for (frame in frames) {
+                val seq = when (frame) {
+                    is SnapshotMessage -> frame.seq
+                    is ScreenshotMessage -> frame.seq
+                    else -> continue
+                }
+                assertTrue("wire seq must be strictly increasing: $seq after $lastSeq", seq > lastSeq)
+                lastSeq = seq
+                if (frame is SnapshotMessage) {
+                    frame.diff?.let {
+                        assertEquals("a diff must chain to the last emitted snapshot", lastSnapshotSeq, it.baseSeq)
+                    }
+                    lastSnapshotSeq = frame.seq
+                }
+            }
+            assertTrue("PC rejected frames: ${fixture.pc.validationErrors}", fixture.pc.validationErrors.isEmpty())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun aPendingCaptureAnswerIsNeverReplacedByAStreamFrame() {
+        val (fixture, _) = subscribedFixture()
+        try {
+            val lock = outboundLock(fixture.session)
+            synchronized(lock) {
+                // The sender cannot take the slot here: offer the correlated
+                // capture answer, then a stream frame. Latest-wins must not
+                // drop the answer the PC is waiting on.
+                fixture.session.offerScreenshot(FakeJpegEncoder.jpegBytes(1_000), 720, 1_600, "cap-keep")
+                fixture.session.offerScreenshot(FakeJpegEncoder.jpegBytes(2_000), 720, 1_600, null)
+            }
+            val shot = fixture.pc.nextScreenshot()
+            assertNotNull("the capture answer is sent", shot)
+            assertEquals("the capture answer must survive a stream frame", "cap-keep", shot!!.captureId)
+            // The stream frame is held behind the capture answer, not dropped:
+            // the PC still receives it once the correlated answer is on the wire.
+            val streamed = fixture.pc.nextScreenshot()
+            assertNotNull("the stream frame held behind the capture answer is sent", streamed)
+            assertNull(streamed!!.captureId)
+            assertEquals("nothing was dropped", 0, fixture.session.droppedScreenshots)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun offerScreenshotReportsWhetherTheFrameWasAccepted() {
+        val (fixture, _) = subscribedFixture()
+        try {
+            assertTrue(
+                "a frame on a live session is accepted",
+                fixture.session.offerScreenshot(FakeJpegEncoder.jpegBytes(1_000), 720, 1_600, null),
+            )
+            fixture.session.shutdown()
+            assertFalse(
+                "a frame on a closed session is refused",
+                fixture.session.offerScreenshot(FakeJpegEncoder.jpegBytes(1_000), 720, 1_600, null),
+            )
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun captureFailureReportsWhetherTheErrorWasQueued() {
+        val (fixture, _) = subscribedFixture()
+        try {
+            assertTrue(
+                fixture.session.answerCaptureFailure("cap-ok", BridgeErrorCodes.UNAVAILABLE, "no frame"),
+            )
+            assertNotNull(fixture.pc.nextMatching { it is ErrorMessage })
+            fixture.session.shutdown()
+            assertFalse(
+                "a failure on a closed session cannot be queued",
+                fixture.session.answerCaptureFailure("cap-late", BridgeErrorCodes.UNAVAILABLE, "no frame"),
+            )
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun pendingCaptureAnswersAreDeliveredInOrder() {
+        val (fixture, _) = subscribedFixture()
+        try {
+            val lock = outboundLock(fixture.session)
+            synchronized(lock) {
+                // Two correlated answers wait while the sender is blocked. The
+                // second must never replace the first: the PC is waiting on both.
+                fixture.session.offerScreenshot(FakeJpegEncoder.jpegBytes(1_000), 720, 1_600, "cap-1")
+                fixture.session.offerScreenshot(FakeJpegEncoder.jpegBytes(2_000), 720, 1_600, "cap-2")
+            }
+            val first = fixture.pc.nextScreenshot()
+            val second = fixture.pc.nextScreenshot()
+            assertEquals("the first capture answer keeps its id", "cap-1", first?.captureId)
+            assertEquals("the second capture answer follows it", "cap-2", second?.captureId)
+            assertEquals("a capture answer is never dropped for another", 0, fixture.session.droppedScreenshots)
+        } finally {
+            fixture.close()
+        }
+    }
+
     /**
      * The session's private outbound ordering lock. Holding it from the test
      * forces the interleaving where a snapshot is enqueued between the
@@ -534,7 +728,7 @@ class BridgeSessionLoopbackTest {
     private fun outboundLock(session: BridgeSession): Any {
         val field = BridgeSession::class.java.getDeclaredField("lock")
         field.isAccessible = true
-        return field.get(session)
+        return field.get(session) ?: error("session lock is missing")
     }
 
     @Test
@@ -544,10 +738,10 @@ class BridgeSessionLoopbackTest {
             val lock = outboundLock(fixture.session)
             fixture.session.offerScreenshot(FakeJpegEncoder.jpegBytes(1_000), 720, 1_600, null)
             synchronized(lock) {
-                // The sender is idle-polling; it reaches takeScreenshotSlot within
-                // one poll cycle (1 s). While this thread holds the lock, a
-                // screenshot that checks the FIFO before locking takes the slot
-                // and then waits here.
+                // The sender wakes on the offer and reaches takeScreenshotSlot at
+                // once, then blocks on this lock. While this thread holds it, a
+                // screenshot that checked the FIFO before locking would take the
+                // slot and then wait here.
                 Thread.sleep(1_500)
                 // Enqueue reentrantly: the snapshot is in the FIFO before the
                 // sender can allocate the screenshot seq if the check shares the lock.

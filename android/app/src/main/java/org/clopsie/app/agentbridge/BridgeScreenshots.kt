@@ -20,6 +20,12 @@ sealed interface BridgeGrabResult {
 
     /** Capture is unavailable (API below 30, internal error, timeout): reported as unavailable. */
     data class Unavailable(val message: String) : BridgeGrabResult
+
+    /**
+     * The platform throttled this capture (too soon after the previous one):
+     * nothing failed, so the runtime retries later instead of answering an error.
+     */
+    data object RetryLater : BridgeGrabResult
 }
 
 interface BridgeFrameSource {
@@ -48,7 +54,12 @@ object BridgeScreenshotLadder {
     val QUALITIES: IntArray = intArrayOf(80, 65, 50, 35)
     val DOWNSCALED_WIDTHS: IntArray = intArrayOf(540, 360)
 
-    /** Phone-side stream clamp: Eye ring/clips/video work at 5 fps regardless of the wire max 60. */
+    /**
+     * Stream cap, not an achievable phone rate: the PC Eye ring/clips/video
+     * pipeline accepts 5 fps, but the platform takeScreenshot interval floor
+     * (333 ms) and the shared 400 ms grab spacing cap sustained phone output at
+     * about 2.5 fps (measured ~1.5 fps on A03). Captures take priority.
+     */
     const val MAX_STREAM_FPS = 5
 
     fun effectiveStreamFps(maxFps: Int): Int = maxFps.coerceAtMost(MAX_STREAM_FPS)
@@ -105,5 +116,24 @@ class IntervalRateLimiter(private val minIntervalMs: Long) {
         if (nowMs - lastAt < minIntervalMs) return false
         lastAt = nowMs
         return true
+    }
+}
+
+/**
+ * 64-bit FNV-1a over encoded frame bytes: the stream resends a frame only when
+ * its fingerprint changes. A hash instead of the bytes keeps the retained
+ * memory at eight bytes, far under the design's one-frame budget.
+ */
+object FrameFingerprint {
+    private const val FNV_OFFSET_BASIS = -0x340d631b7bdddcdbL // 0xcbf29ce484222325
+    private const val FNV_PRIME = 0x100000001b3L // 1099511628211
+
+    fun of(bytes: ByteArray): Long {
+        var hash = FNV_OFFSET_BASIS
+        for (byte in bytes) {
+            hash = hash xor (byte.toLong() and 0xFFL)
+            hash *= FNV_PRIME
+        }
+        return hash
     }
 }
