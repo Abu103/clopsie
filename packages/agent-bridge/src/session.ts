@@ -773,7 +773,12 @@ export class BridgeSession {
     }
     // Phone-supplied action error text reaches MCP results and logs; sanitize it the
     // same way as remote error messages so control characters cannot be embedded.
-    const remote = message.error !== undefined ? stripControlChars(message.error) : undefined;
+    // openUrl values can carry tokens or personal data in path, query, or fragment,
+    // so never propagate phone error text for that action: keep only the closed code.
+    const remote =
+      pending.actionName !== "openUrl" && message.error !== undefined
+        ? stripControlChars(message.error)
+        : undefined;
     const details: Record<string, unknown> = {
       id: message.id,
       action: pending.actionName,
@@ -781,12 +786,15 @@ export class BridgeSession {
       elapsedMs,
     };
     if (message.code !== undefined) details.code = message.code;
+    const codeSuffix = message.code !== undefined ? ` (${message.code})` : "";
     // Keep the wire code as the structured reason so reason-aware hints work
     // for v1.1 and v1.2 action.result codes.
     pending.reject(
       new BridgeError(
         "action_failed",
-        remote ? `phone rejected ${pending.actionName}: ${remote}` : `phone rejected ${pending.actionName}`,
+        remote
+          ? `phone rejected ${pending.actionName}: ${remote}`
+          : `phone rejected ${pending.actionName}${codeSuffix}`,
         { details, ...(message.code !== undefined ? { reason: message.code } : {}) },
       ),
     );

@@ -61,9 +61,8 @@ import {
   BRIDGE_MAX_EVENTS_LIMIT,
   BRIDGE_MAX_FPS_LIMIT,
   BRIDGE_REF_PATTERN,
-  bridgeActionCapability,
-  isBridgeV12Action,
 } from "./protocol.js";
+import { translateWeakSchema, weakBridgeErrorHint, weakErrorMessage } from "./weak-surface.js";
 
 export type JsonRpcId = string | number | null;
 
@@ -167,7 +166,7 @@ const FULL_PROFILE_INSTRUCTIONS =
   "Clopsie Agent Bridge v1: pair the phone with `clopsie link pair` first, call bridge_devices, then bridge_connect (optionally includeScreenshots). Use screen_snapshot for raw refs, wait_for_change after UI changes, and actions with refs from the latest snapshot. Every action is rate limited per device, guarded against sensitive packages, and recorded in the local redacted audit log; bridge_kill_switch blocks actions and disconnects immediately, and bridge_status shows all PC safety state. For low-turn phone vision/control call eye_start, then eye_state or eye_watch, and eye_act with stable refs; eye_clip/eye_video give recent keyframes/video and eye_ask answers over the materialized state. Local only: no telemetry or Clopsie hosted service.";
 
 const WEAK_PROFILE_INSTRUCTIONS =
-  "Clopsie Agent Bridge v1.2 weak profile: pair the phone with `clopsie link pair`, then use phone_devices, phone_connect, phone_observe, and phone_act. phone_connect connects and starts Eye in one call; phone_observe returns the current state or waits on sinceRevision; phone_act performs one action with a stable E ref or coordinates (including launchApp, openUrl, notificationShade, and imeAction when the phone advertises the capability) and returns the settled diff and state. phone_screenshot returns one JPEG, phone_clip returns recent keyframes, phone_status shows diagnostics, and phone_disconnect tears the session down. Every action is rate limited per device, guarded against sensitive packages, and recorded in the local redacted audit log; the kill switch blocks control. Local only: no telemetry or Clopsie hosted service.";
+  "Clopsie Agent Bridge v1.2 weak profile: pair the phone with `clopsie link pair`, then use phone_devices, phone_connect, phone_observe, and phone_act. phone_connect connects and starts Eye in one call; phone_observe returns the current state or waits on sinceRevision; phone_act performs one action with a stable E ref or coordinates (including launchApp, openUrl, notificationShade, and imeAction when the phone advertises the capability) and returns the settled diff and state. phone_screenshot returns one JPEG, phone_clip returns recent keyframes, phone_status shows diagnostics, and phone_disconnect tears the session down. Every action is rate limited per device, guarded against sensitive packages, and recorded in the local redacted audit log; the local kill switch is the operator's control (released through the Clopsie CLI/API or the full profile, CLOPSIE_BRIDGE_PROFILE=full), and phone_status reports its state. Local only: no telemetry or Clopsie hosted service.";
 
 const EYE_ACT_SCHEMA: Record<string, unknown> = {
   type: "object",
@@ -215,6 +214,27 @@ const EYE_ACT_SCHEMA: Record<string, unknown> = {
   required: ["action"],
   additionalProperties: false,
 };
+
+/** phone_act schema: the shared action schema with weak-profile descriptions. */
+const PHONE_ACT_SCHEMA: Record<string, unknown> = translateWeakSchema(EYE_ACT_SCHEMA);
+
+function attachCleanupFailure(error: unknown, cleanupError: unknown): BridgeError {
+  const original = toBridgeError(error, "internal_error");
+  const cleanup = toBridgeError(cleanupError, "internal_error");
+  return new BridgeError(
+    original.code,
+    `${original.message} (cleanup also failed: ${cleanup.message})`,
+    {
+      ...(original.hint !== undefined ? { hint: original.hint } : {}),
+      ...(original.reason !== undefined ? { reason: original.reason } : {}),
+      details: {
+        ...(original.details ?? {}),
+        cleanupError: { code: cleanup.code, message: cleanup.message },
+      },
+      cause: original,
+    },
+  );
+}
 
 interface ToolPayload {
   content: McpContent[];
@@ -1205,7 +1225,7 @@ export class McpServer {
         properties: {
           device: DEVICE_PROPERTY,
           transport: { type: "string", enum: ["auto", "adb", "lan"], description: "Endpoint preference (default auto)." },
-          maxFps: { type: "integer", minimum: 1, maximum: BRIDGE_MAX_FPS_LIMIT, description: "Screenshot stream rate for Eye (default 5)." },
+          maxFps: { type: "integer", minimum: 1, maximum: BRIDGE_MAX_FPS_LIMIT, description: "Frame stream rate for Eye (default 5)." },
         },
         additionalProperties: false,
       },
@@ -1223,15 +1243,21 @@ export class McpServer {
         });
         let eye: EyeStartResult;
         try {
-          eye = await this.bridge.eyeStart(device, { ...(maxFps !== undefined ? { maxFps } : {}) });
+          eye = await this.bridge.eyeStart(connection.device.id, {
+            ...(maxFps !== undefined ? { maxFps } : {}),
+          });
         } catch (error) {
           // All-or-nothing: never leave a connected bridge without the Eye half.
-          await this.bridge.disconnect(device).catch(() => {});
+          try {
+            await this.bridge.disconnect(connection.device.id);
+          } catch (cleanupError) {
+            throw attachCleanupFailure(error, cleanupError);
+          }
           throw error;
         }
         const endpointSerial =
           connection.endpoint.serial !== undefined ? ` (${sanitizeDisplayText(connection.endpoint.serial)})` : "";
-        const text = `Connected to ${sanitizeDisplayText(connection.device.name)} [${sanitizeDisplayText(connection.device.id)}] via ${connection.transport} ${sanitizeDisplayText(connection.endpoint.host)}:${connection.endpoint.port}${endpointSerial} | ${connection.latencyMs} ms | protocol ${connection.phone.protocol}\n${formatEyeStartText(eye)}`;
+        const text = `Connected to ${sanitizeDisplayText(connection.device.name)} [${sanitizeDisplayText(connection.device.id)}] via ${connection.transport} ${sanitizeDisplayText(connection.endpoint.host)}:${connection.endpoint.port}${endpointSerial} | ${connection.latencyMs} ms | protocol ${connection.phone.protocol}\n${formatEyeStartText(eye, { weak: true })}`;
         return {
           content: [{ type: "text", text }],
           structuredContent: asStructured({ device: eye.device, connection, eye }),
@@ -1269,12 +1295,16 @@ export class McpServer {
             changed: false,
             timedOut: false,
             diff: null,
+            sinceSeq: null,
             sinceRevision: null,
             revision: result.state.revision,
             seq: result.state.seq,
+            timestamp: result.state.timestamp,
           };
           return {
-            content: [{ type: "text", text: formatEyeStateText(result.state, result.device.name) }],
+            content: [
+              { type: "text", text: formatEyeStateText(result.state, result.device.name, { weak: true }) },
+            ],
             structuredContent: asStructured(shaped),
           };
         }
@@ -1283,7 +1313,7 @@ export class McpServer {
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         });
         return {
-          content: [{ type: "text", text: formatEyeWatchText(result) }],
+          content: [{ type: "text", text: formatEyeWatchText(result, { weak: true }) }],
           structuredContent: asStructured(result),
         };
       },
@@ -1292,30 +1322,13 @@ export class McpServer {
     this.register(
       "phone_act",
       "Perform one action (tap, longPress, swipe, type, scroll, focus, back, home, recents, launchApp, openUrl, notificationShade, imeAction), wait for the UI to settle, and return the resulting diff and current state. v1.2 actions require the connected phone to advertise the matching capability; otherwise phone_act returns unsupported without sending.",
-      EYE_ACT_SCHEMA,
+      PHONE_ACT_SCHEMA,
       async (args) => {
         const device = optionalStringArg(args, "device", { maxChars: 256 });
         const input = parseEyeActInput(args, { ignoreKeys: ["device"] });
-        if (isBridgeV12Action(input.action)) {
-          const capability = bridgeActionCapability(input.action);
-          if (capability !== null) {
-            const connected = this.bridge.connectedPhoneCapabilities(device);
-            if (!connected.capabilities.includes(capability)) {
-              throw new BridgeError(
-                "unsupported",
-                `the connected phone did not advertise "${capability}", so ${input.action} was not sent`,
-                {
-                  reason: capability,
-                  details: { action: input.action, capability },
-                  hint: `The phone must support Agent Bridge v1.2 ${capability}. Use tap/type to reach the same screen, or update the Clopsie app on the phone.`,
-                },
-              );
-            }
-          }
-        }
         const result = await this.bridge.eyeAct(device, input);
         return {
-          content: [{ type: "text", text: formatEyeActText(result) }],
+          content: [{ type: "text", text: formatEyeActText(result, { weak: true }) }],
           structuredContent: asStructured(result),
         };
       },
@@ -1323,7 +1336,7 @@ export class McpServer {
 
     this.register(
       "phone_screenshot",
-      "Request one fresh JPEG screenshot from the phone and return it as an image plus metadata. Use when pixels decide the question.",
+      "Request one fresh JPEG frame from the phone and return it as an image plus metadata. Use when pixels decide the question.",
       {
         type: "object",
         properties: { device: DEVICE_PROPERTY },
@@ -1365,7 +1378,12 @@ export class McpServer {
           ...(seconds !== undefined ? { seconds } : {}),
           ...(maxKeyframes !== undefined ? { maxKeyframes } : {}),
         });
-        const content: McpContent[] = [{ type: "text", text: formatEyeClipText(result) }];
+        const content: McpContent[] = [
+          {
+            type: "text",
+            text: formatEyeClipText(result, { maxSeconds: PHONE_CLIP_MAX_SECONDS, weak: true }),
+          },
+        ];
         const keyframes = result.keyframes.map((keyframe) => {
           const { dataBase64, ...meta } = keyframe;
           if (dataBase64 !== undefined) {
@@ -1564,16 +1582,18 @@ export class McpServer {
   }
 
   private errorToolResult(error: BridgeError): McpToolResult {
-    const hint = bridgeErrorHint(error);
+    const weak = this.profile === "weak";
+    const message = weak ? weakErrorMessage(error) : error.message;
+    const hint = weak ? weakBridgeErrorHint(error) : bridgeErrorHint(error);
     const errorBody: Record<string, unknown> = {
       code: error.code,
-      message: error.message,
+      message,
       hint,
     };
     if (error.reason !== undefined) errorBody.reason = error.reason;
     if (error.details !== undefined) errorBody.details = error.details;
     return {
-      content: [{ type: "text", text: formatBridgeError(error) }],
+      content: [{ type: "text", text: `${error.code}: ${message}\nHint: ${hint}` }],
       structuredContent: { error: errorBody },
       isError: true,
     };
