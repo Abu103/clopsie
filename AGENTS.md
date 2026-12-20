@@ -24,7 +24,7 @@ These rules apply to every session and child session working in this repository.
 ## Android skills
 
 - The official `android/skills` guidance selected for this project is vendored under `.opencode/skills/` (`adaptive`, `agp-9-upgrade`, `android-cli`, `edge-to-edge`, `navigation-3`, `r8-analyzer`, `styles`, `testing-setup`). Read the relevant `SKILL.md` before Android changes.
-- The `android-skills` MCP server is also registered in the user's OpenCode config. If it is not yet visible in a session, use the vendored skills until OpenCode is restarted.
+- The `android-skills` MCP server is registered and connected. Use its `list_skills`, `search_skills`, and `get_skill` tools for Android questions instead of guessing; the vendored `SKILL.md` files are the fallback when a session lacks the MCP tools.
 
 ## Device access
 
@@ -51,9 +51,28 @@ Every session, at every stage, loads and applies these skills:
 - `$design-taste-frontend`: the taste bar for anything visual. For Android or CLI work apply its principles (hierarchy, one system, real content, no slop, accessibility); do not run its web gate or Chrome tooling outside web work.
 - `$ponytail-audit`: audit your own diff before each commit like the senior who inherits it: bugs, security, data loss, behavior at expected load, missing tests, speed, and lean code. Fix each finding or explicitly waive it with a reason in your report.
 
-Skills live in `C:\Users\mudas\.agents\skills`. Use the skill tool when the session has it, otherwise read the relevant `SKILL.md` directly.
+Skills live in `C:\Users\mudas\.config\opencode\skills` and the project `.opencode/skills`. Invoke the `skill` tool by skill ID when the session has it; read the relevant `SKILL.md` directly only when the skill tool is unavailable.
 
 Every session also runs a security pass over its change: dependency advisories/CVEs, TLS and pairing, secret handling and redaction, path traversal, permissions, and untrusted input. Report findings, and never leave a known CVE unreported.
+
+## Child session dispatch standard
+
+Use OpenChamber child sessions (`session.create` with `ownWork: true`) for delegated work, and pick an ECC agent instead of the generic `build` agent:
+
+- `tdd-guide` for implementation and bug fixes, tests first.
+- `planner`, `architect`, or `code-architect` for design and decomposition.
+- `kotlin-reviewer`, `typescript-reviewer`, `code-reviewer`, `security-reviewer`, or `pr-test-analyzer` for review.
+- `build-error-resolver`, `kotlin-build-resolver`, or the matching language build resolver for CI-red fixes.
+- `docs-lookup` for library/API research and `refactor-cleaner` for dead-code cleanup.
+
+Every child prompt must explicitly tell the agent to:
+
+1. Call the `skill` tool for the named ECC skills before editing (for example `skill("kotlin-patterns")`, `skill("tdd-workflow")`, `skill("security-review")`, `skill("verification-loop")`). Do not substitute reading `SKILL.md` with shell unless the skill tool is unavailable.
+2. Use the named MCP server tools for the task: `android-skills` (`list_skills`, `search_skills`, `get_skill`) and the vendored `.opencode/skills` for Android; `context7` for current library and API docs; `github` for issue, CI, and PR state; `phonedriver` or `adb-kit` for device work; `openchamber` tools for coordination.
+3. Honor the ECC plugin hooks (`ecc-hooks`) and the ECC gates (TDD, security review, verification before completion, `$ponytail-audit`), and not disable them.
+4. Report which skills and MCP tools it actually used, alongside files, tests, and CI evidence.
+
+Do not launch children on the generic `build` agent for ECC work, and do not accept a report that only says it "applied" skills without invoking them.
 
 ## Shared contracts
 
