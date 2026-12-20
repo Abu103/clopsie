@@ -307,6 +307,17 @@ function formatStatusText(status: BridgeStatus): string {
     `PC: ${sanitizeDisplayText(status.server.device.name)} [${sanitizeDisplayText(status.server.device.id)}] | fingerprint ${sanitizeDisplayText(status.server.fingerprint, 64)}`,
     `State dir: ${sanitizeDisplayText(status.server.stateDir, 260)}`,
     `ADB: ${status.adb.enabled ? "enabled" : "disabled"} | available: ${status.adb.available === null ? "unknown" : status.adb.available ? "yes" : "no"}${status.adb.error ? ` | error: ${sanitizeDisplayText(status.adb.error, 200)}` : ""}`,
+    `Kill switch: ${
+      status.killSwitch.engaged
+        ? `ENGAGED${status.killSwitch.at !== null ? ` since ${new Date(status.killSwitch.at).toISOString()}` : ""}${status.killSwitch.reason !== null ? ` (${sanitizeDisplayText(status.killSwitch.reason, 120)})` : ""}; actions and new control connections are blocked`
+        : "released"
+    }`,
+    `PC action limit: ${status.rateLimit !== null ? `${status.rateLimit.perSecond}/s per device, burst ${status.rateLimit.burst}` : "disabled"} | sensitive packages: ${status.sensitivePackages.length > 0 ? status.sensitivePackages.map((entry) => sanitizeDisplayText(entry, 128)).join(", ") : "none"}`,
+    `Action audit: ${
+      status.audit.enabled
+        ? `${sanitizeDisplayText(status.audit.path ?? "", 260)} | ${status.audit.entriesWritten} entr${status.audit.entriesWritten === 1 ? "y" : "ies"} | ${status.audit.rotations} rotation(s) | ${status.audit.bytes}/${status.audit.maxBytes} bytes | ${status.audit.maxFiles} backup(s)${status.audit.lastError !== null ? ` | last error: ${sanitizeDisplayText(status.audit.lastError, 200)}` : ""}`
+        : "disabled"
+    }`,
     `Paired phones: ${status.devices.length} | active connections: ${status.activeConnections}`,
   ];
   if (status.devices.length === 0) {
@@ -758,6 +769,54 @@ export class McpServer {
     );
 
     this.register(
+      "bridge_kill_switch",
+      'Engage or release the local kill switch. Engaging immediately blocks every further action, disconnects active phone control sessions, and shows as engaged in bridge_status. Release does not reconnect: call bridge_connect again. Sent actions and their results are recorded in the local action audit log.',
+      {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            enum: ["engage", "release"],
+            description: "engage (default) blocks actions and disconnects; release allows actions again.",
+          },
+          reason: { type: "string", description: "Optional short reason recorded in status and the audit log (engage only)." },
+        },
+        additionalProperties: false,
+      },
+      async (args) => {
+        rejectUnknownArgs(args, ["action", "reason"], "bridge_kill_switch");
+        const action = optionalStringArg(args, "action", { maxChars: 16 }) ?? "engage";
+        if (action !== "engage" && action !== "release") {
+          throw new BridgeError("invalid_argument", 'action must be "engage" or "release"');
+        }
+        const reason = optionalStringArg(args, "reason", { maxChars: 200 });
+        if (action === "release") {
+          const killSwitch = this.bridge.releaseKillSwitch();
+          return {
+            content: [
+              {
+                type: "text",
+                text: "Kill switch released. Actions are allowed again after bridge_connect.",
+              },
+            ],
+            structuredContent: asStructured({ killSwitch }),
+          };
+        }
+        const result = await this.bridge.engageKillSwitch(reason);
+        const names = result.disconnected
+          .map((entry) => `${sanitizeDisplayText(entry.name)} [${sanitizeDisplayText(entry.id)}]`)
+          .join(", ");
+        const text = `Kill switch ENGAGED${reason !== undefined ? ` (${sanitizeDisplayText(reason, 200)})` : ""}. Further actions and new control connections are blocked. ${
+          result.disconnected.length > 0 ? `Disconnected: ${names}.` : "No control session was active."
+        } Active connections: ${result.activeConnections}. Release with bridge_kill_switch action "release", then bridge_connect.`;
+        return {
+          content: [{ type: "text", text }],
+          structuredContent: asStructured(result),
+        };
+      },
+    );
+
+    this.register(
       "eye_state",
       "Return the current materialized Eye state for the phone: app, screen, focused node, visible text, interactive nodes with stable refs (use these with eye_act), OCR text, frame metadata, timestamp, and seq. Call eye_start first.",
       {
@@ -1079,7 +1138,7 @@ export class McpServer {
             capabilities: { tools: { listChanged: false } },
             serverInfo: { name: "clopsie-agent-bridge", version: this.version },
             instructions:
-              "Clopsie Agent Bridge v1: pair the phone with `clopsie link pair` first, call bridge_devices, then bridge_connect (optionally includeScreenshots). Use screen_snapshot for raw refs, wait_for_change after UI changes, and actions with refs from the latest snapshot. For low-turn phone vision/control call eye_start, then eye_state or eye_watch, and eye_act with stable refs; eye_clip/eye_video give recent keyframes/video and eye_ask answers over the materialized state. Local only: no telemetry or Clopsie hosted service.",
+              "Clopsie Agent Bridge v1: pair the phone with `clopsie link pair` first, call bridge_devices, then bridge_connect (optionally includeScreenshots). Use screen_snapshot for raw refs, wait_for_change after UI changes, and actions with refs from the latest snapshot. Every action is rate limited per device, guarded against sensitive packages, and recorded in the local redacted audit log; bridge_kill_switch blocks actions and disconnects immediately, and bridge_status shows all PC safety state. For low-turn phone vision/control call eye_start, then eye_state or eye_watch, and eye_act with stable refs; eye_clip/eye_video give recent keyframes/video and eye_ask answers over the materialized state. Local only: no telemetry or Clopsie hosted service.",
           });
         }
         case "ping":

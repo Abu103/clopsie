@@ -22,7 +22,10 @@ export type BridgeErrorCode =
   | "eye_not_started"
   | "no_frames"
   | "video_unavailable"
-  | "model_unavailable";
+  | "model_unavailable"
+  | "kill_switch"
+  | "rate_limited"
+  | "package_denied";
 
 export interface BridgeErrorOptions {
   /** Specific next step shown to the agent or user. */
@@ -60,6 +63,12 @@ const DEFAULT_HINTS: Record<BridgeErrorCode, string> = {
     "Install FFmpeg 6+ and ensure `ffmpeg` is on PATH (or set CLOPSIE_FFMPEG / configure an Eye video encoder), then retry eye_video.",
   model_unavailable:
     "Check the configured local Eye ask provider or model endpoint, then retry eye_ask (the built-in local extractive provider needs no model).",
+  kill_switch:
+    'The local kill switch is engaged and active control sessions were disconnected. Release it with bridge_kill_switch (action "release"), then reconnect with bridge_connect.',
+  rate_limited:
+    "The PC-side per-device action rate limit was hit. Wait for retryAfterMs (see details), then retry; actions already sent are unaffected.",
+  package_denied:
+    "The target package is on the sensitive-package denylist (package manager, permission controller, Settings). Use back, home, or recents to leave; an operator can change CLOPSIE_BRIDGE_SENSITIVE_PACKAGES.",
 };
 
 export class BridgeError extends Error {

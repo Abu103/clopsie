@@ -329,6 +329,7 @@ describe("Eye MCP tools over the loopback mock bridge", () => {
     "events_since",
     "bridge_status",
     "bridge_disconnect",
+    "bridge_kill_switch",
     "eye_state",
     "eye_watch",
     "eye_act",

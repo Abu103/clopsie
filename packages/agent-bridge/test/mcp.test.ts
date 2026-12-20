@@ -25,6 +25,7 @@ const EXPECTED_TOOLS = [
   "events_since",
   "bridge_status",
   "bridge_disconnect",
+  "bridge_kill_switch",
   "eye_state",
   "eye_watch",
   "eye_act",
@@ -102,7 +103,7 @@ async function callTool(
 }
 
 describe("Agent Bridge MCP server", () => {
-  it("implements initialize, notifications, ping, and lists exactly the 22 contract tools", async () => {
+  it("implements initialize, notifications, ping, and lists exactly the 23 contract tools", async () => {
     const fixture = await makeFixture();
     const server = new McpServer({ bridge: fixture.bridge, version: "0.1.0" });
 
@@ -266,7 +267,7 @@ describe("Agent Bridge MCP server", () => {
     expect(initializeResponse).toBeDefined();
     expect("result" in (initializeResponse as JsonRpcResponse)).toBe(true);
     const listResponse = responses.find((response) => response.id === 11) as JsonRpcSuccess;
-    expect((listResponse.result as { tools: unknown[] }).tools).toHaveLength(22);
+    expect((listResponse.result as { tools: unknown[] }).tools).toHaveLength(23);
     const parseError = responses.find((response) => response.id === null);
     expect(parseError).toBeDefined();
     if (parseError !== undefined && "error" in parseError) {

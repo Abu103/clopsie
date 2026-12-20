@@ -16,7 +16,7 @@ This package implements the PC side and a loopback mock of the phone side:
 - Event-driven `wait_for_change(sinceSeq, timeoutMs)` resolved by incoming frames, never by device polling.
 - Serialized per-peer action queue with `action.result` id correlation and ref validation against the latest tree before sending.
 - Eye v1 daemon per peer: materialized state with stable refs, state diffs, 5-minute event log, 60-second encoded-frame ring with synchronous drop-oldest backpressure, OCR cache keyed by region hash, bounded settle waits, clip/timeline transcript, MP4 export (FFmpeg 6+ external runtime or injected encoder), and optional local ask provider.
-- Minimal hand-rolled MCP JSON-RPC stdio server exposing all 22 contract tools (13 bridge tools + 9 Eye tools).
+- Minimal hand-rolled MCP JSON-RPC stdio server exposing all 23 tools (14 bridge tools including the local kill switch + 9 Eye tools).
 - Loopback mock phone bridge and Vitest unit tests.
 
 **The Android accessibility service is not in this package.** It is a separate future session in the Android app. The mock bridge is test-only. A real phone will not answer on port 47924 until the Android side implements the phone side of the contract described below (including the Eye v1 additions).
@@ -53,6 +53,7 @@ The installed binary name is `clopsie-agent-bridge` (pointing at `dist/mcp-serve
 Environment:
 
 - `CLOPSIE_LINK_STATE_DIR` overrides the Link state directory. Default is `~/.clopsie/link`, the same directory used by `clopsie link`.
+- `CLOPSIE_BRIDGE_SENSITIVE_PACKAGES` overrides the sensitive-package denylist as a comma-separated list (an empty value disables the guard; unset keeps the default package-manager, permission-controller, and Settings list).
 - `CLOPSIE_EYE_OUTPUT_DIR` overrides where `eye_video` writes generated MP4 files. Default is `<OS temp>/clopsie-eye-exports`.
 - `CLOPSIE_FFMPEG` overrides the `ffmpeg` executable name or path used by `eye_video`.
 - `CLOPSIE_EYE_ASK_URL` + `CLOPSIE_EYE_ASK_MODEL` (optional, plus optional `CLOPSIE_EYE_ASK_API_KEY`) configure the optional local OpenAI-compatible `eye_ask` provider in the MCP server. The URL must be loopback (`localhost`, `127.0.0.1`, or `::1`); no hosted model calls are made. Without these variables `eye_ask` uses the built-in deterministic `local-extractive` provider (no network).
@@ -90,7 +91,7 @@ Endpoint selection probes available ADB and LAN candidates, scores them with `St
 
 All tools return compact text plus `structuredContent`. Tool-level failures set `isError: true` and return `{ error: { code, message, hint, reason?, details? } }` with actionable next steps.
 
-### Bridge tools (13)
+### Bridge tools (14)
 
 | Tool | Parameters | Result |
 | --- | --- | --- |
@@ -105,8 +106,9 @@ All tools return compact text plus `structuredContent`. Tool-level failures set 
 | `press_key` | `key` (`back` \| `home` \| `recents`), `device?` | Serialized navigation key action. |
 | `screenshot` | `device?` | Sends `capture`, waits for fresh JPEG `screenshot`, returns MCP image content plus metadata. |
 | `events_since` | `sinceSeq`, `device?` | Events from the ring buffer with `seq > sinceSeq`; reports eviction truncation. |
-| `bridge_status` | none | Server identity/fingerprint, state dir, ADB availability, paired devices, active connections, cached state and transport health. |
+| `bridge_status` | none | Server identity/fingerprint, state dir, ADB availability, paired devices, active connections, cached state and transport health, plus kill-switch state, PC rate limit, sensitive packages, and action-audit status. |
 | `bridge_disconnect` | `device?` | Closes one connection or all, releases ADB tunnels, stops attached Eye daemons. |
+| `bridge_kill_switch` | `action?` (`engage` \| `release`, default `engage`), `reason?` | Engage: blocks every further action and new control connection, disconnects active sessions, and returns the disconnected devices. Release: allows control again without reconnecting. State is shown in `bridge_status`. |
 
 ### Eye tools (9)
 
@@ -123,6 +125,17 @@ All tools return compact text plus `structuredContent`. Tool-level failures set 
 | `eye_stop` | `device?` | Stops the Eye daemon for one or all phones, clears its buffers and waiters; the bridge connection stays open. |
 
 `device` accepts paired device id, name, or fingerprint. When exactly one phone is connected (or paired for `bridge_connect`), `device` can be omitted. Eye state/act/clip/video/ask require `eye_start`; `eye_status` and `eye_stop` work while stopped.
+
+## PC safety controls
+
+Every action (bridge tools and `eye_act`) passes one choke point in `AgentBridge` before it is queued: kill switch, sensitive-package guard, per-device rate limit, then the audit log. Refusals throw actionable errors (`kill_switch`, `package_denied`, `rate_limited`) and are audited too.
+
+- **Action audit log:** append-only JSONL at `<state dir>/audit/actions.jsonl` (mode 0600, directory 0700). Each action writes a `sent` entry and a `result` entry with the same correlation id: timestamp, device id/name, action name, target ref or coordinates, and result code (plus the phone-side code when available). `type` actions record only `textBytes`; typed text, passwords, and screenshot bytes are never written. The file rotates at `maxBytes` (default 1 MiB) into numbered backups, keeping `maxFiles` (default 3) of them; old lines are never rewritten. Writes are asynchronous and serialized, and an audit failure appears in `bridge_status` instead of breaking control. Configure with `AgentBridgeOptions.audit` (`enabled`, `dir`, `maxBytes`, `maxFiles`).
+- **Kill switch:** `bridge_kill_switch` (or `AgentBridge.engageKillSwitch`) sets the local switch, disconnects every active control session, rejects pending actions, and blocks actions, new connections, and Eye control until `releaseKillSwitch`. It is in-memory (a restart starts released) and is always visible in `bridge_status.killSwitch`.
+- **Per-device rate limit:** token bucket per paired device, default 10 actions/s with burst 20 (`AgentBridgeOptions.rateLimit: { perSecond, burst }`, `false` disables). It is defense in depth on top of the phone's own limit; refusals include `retryAfterMs`.
+- **Sensitive-package guard:** by default actions are refused while the current snapshot (or the target node, when the phone advertises `node-package`) belongs to `com.android.packageinstaller`, `com.google.android.packageinstaller`, `com.android.permissioncontroller`, `com.google.android.permissioncontroller`, or `com.android.settings`. `back`, `home`, and `recents` stay allowed as the way out. Override with `AgentBridgeOptions.sensitivePackages` or `CLOPSIE_BRIDGE_SENSITIVE_PACKAGES` (empty disables).
+
+Audit, kill switch, limit, and denylist state are exposed only through `bridge_status` and local files: there is no network endpoint for them.
 
 ## Eye daemon behavior
 
@@ -207,7 +220,7 @@ Conformance fixtures live in `test/fixtures/agent-bridge-v1.json` and are consum
 - Eye video: generated files only under the fixed output directory (`CLOPSIE_EYE_OUTPUT_DIR` or OS temp), sanitized/random file names, resolved-path containment check, `ftyp` validation, max 32 MiB video, max 16 MiB embedded base64, 20 s encode timeout, no shell, no phone-supplied paths. FFmpeg 6+ is an external runtime dependency (same family as the Windows CLI), not an npm dependency.
 - Eye ask: local state only; default provider has no network; optional provider is restricted to loopback HTTP(S) and `/chat/completions`; API keys are only placed in the Authorization header and never logged. OCR/ask outputs are bounded and sanitized.
 - Redaction: typed action text content is never stored in Eye timelines/transcripts (byte count + `text redacted` only); password/secret/token/pin-like event detail keys and text-values on text events are redacted in timelines.
-- No phone-supplied paths are ever used. The only state writes are the fixed `device.json` under the Link state dir with atomic mode 0600 writes, plus generated Eye video files under the fixed video output directory (mode 0600 where supported). OCR results/state stay in memory.
+- No phone-supplied paths are ever used. The only state writes are the fixed `device.json` under the Link state dir with atomic mode 0600 writes, the append-only action audit JSONL (and its rotated backups) under the state dir, plus generated Eye video files under the fixed video output directory (mode 0600 where supported). OCR results/state stay in memory.
 - No telemetry, ads, or Clopsie hosted-service calls. Network access occurs only on explicit connect/action/capture requests to the paired phone endpoint and, when configured with a loopback `CLOPSIE_EYE_ASK_URL`, to that local model server.
 - No new third-party dependencies were added; the only dependency is the workspace `@clopsie/link-core`. Dev dependencies match the repo baseline (TypeScript, Vitest, `@types/node`). FFmpeg is an optional external runtime for `eye_video`.
 
@@ -229,6 +242,7 @@ Conformance fixtures live in `test/fixtures/agent-bridge-v1.json` and are consum
 - `test/eye-daemon.test.ts`: settle semantics (change, quiet reset, no-change timeout, continuous-change timeout, failure, stale refs, stable ref resolution, redaction), watch, OCR integration, clip, video export/validation, local and loopback model ask providers.
 - `test/eye-integration.test.ts`: `eye_start`/`eye_state`/`eye_watch`/`eye_act`/`eye_clip`/`eye_ask`/`eye_status`/`eye_stop` lifecycle over the mock bridge, OCR cache over the daemon feed, disconnect/reconnect cleanup, and all nine Eye MCP tools including image/video content and error mapping.
 - `test/eye-perf.test.ts`: local query, action round trip, and model-turn measurements printed as `EYE_PERF {...}` in CI logs.
+- `test/safety.test.ts`: audit redaction (typed text never written, byte count only), append-only prefix preservation, rotation into bounded numbered backups, audit-failure status, kill switch (blocks actions/connect/Eye, disconnects, MCP tool, bridge_status), per-device rate limit refill, and sensitive-package refusal with navigation escape.
 
 ## What the Android accessibility service must implement next
 

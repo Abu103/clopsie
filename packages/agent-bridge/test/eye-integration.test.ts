@@ -376,7 +376,7 @@ describe("Eye OCR and MCP tools over the loopback mock bridge", () => {
         "eye_stop",
       ]),
     );
-    expect(tools.tools).toHaveLength(22);
+    expect(tools.tools).toHaveLength(23);
 
     expect((await call("bridge_connect")).isError).toBe(false);
     const beforeStart = await call("eye_state");
