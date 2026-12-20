@@ -891,13 +891,27 @@ class BridgeRuntimeLoopbackTest {
         try {
             harness.start()
             client = harness.connect()
-            val snapshot = harness.subscribe(client, includeScreenshots = true)
-            assertNotNull(snapshot)
-            // The first grabbed frame streams without a captureId. The screenshot
-            // may arrive before the subscribe snapshot, so match on type only.
-            val streamed = harness.readMatching(client, 3_000) { it is ScreenshotMessage } as? ScreenshotMessage
+            // The first streamed frame can reach the wire before the subscribe
+            // snapshot, so collect both in whatever order they arrive instead of
+            // letting the snapshot read swallow the frame.
+            harness.subscribe(client, includeScreenshots = true, awaitSnapshot = false)
+            var snapshot: SnapshotMessage? = null
+            var streamed: ScreenshotMessage? = null
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (System.nanoTime() < deadline && (snapshot == null || streamed == null)) {
+                when (val read = harness.readFrame(client)) {
+                    is ClientRead.Message -> when (val message = read.message) {
+                        is SnapshotMessage -> if (snapshot == null) snapshot = message
+                        is ScreenshotMessage -> if (streamed == null) streamed = message
+                        else -> Unit
+                    }
+                    is ClientRead.Eof -> break
+                    is ClientRead.Timeout -> Unit
+                }
+            }
+            assertNotNull("subscribe snapshot", snapshot)
             assertNotNull("a streamed frame on change", streamed)
-            assertNull(streamed!!.captureId)
+            assertNull("a streamed frame carries no capture id", streamed!!.captureId)
             val grabsAfterFirst = harness.frames.grabCount
             // Time passes and an accessibility event arrives, but the pixels are
             // unchanged: the fps slot grabs again, the frame is not resent.
