@@ -154,12 +154,9 @@ class BridgeSession(
         // the PC hello is required as the first inbound frame.
         enqueueControl(HelloMessage(BridgeProtocol.VERSION, localDevice, advertisedCapabilities))
         val index = THREAD_COUNTER.incrementAndGet()
-        val reader = thread(name = "clopsie-bridge-read-$index", isDaemon = true) { runReadLoop() }
-        val sender = thread(name = "clopsie-bridge-send-$index", isDaemon = true) { runSendLoop() }
-        readThread = reader
-        sendThread = sender
-        reader.start()
-        sender.start()
+        // kotlin.concurrent.thread returns an already-started thread.
+        readThread = thread(name = "clopsie-bridge-read-$index", isDaemon = true) { runReadLoop() }
+        sendThread = thread(name = "clopsie-bridge-send-$index", isDaemon = true) { runSendLoop() }
     }
 
     /** Close without an error frame: the listener is stopping or the peer was revoked silently. */

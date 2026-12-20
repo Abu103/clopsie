@@ -145,12 +145,14 @@ class BridgeActionEngineTest {
                     children = listOf(
                         rawNode(
                             className = "android.widget.Button",
+                            packageName = "com.other.app",
                             text = "Save",
                             clickable = true,
                             bounds = BridgeBounds(0, 100, 200, 200),
                         ),
                         rawNode(
                             className = "android.widget.EditText",
+                            packageName = "com.other.app",
                             editable = true,
                             focused = true,
                             hintText = "Search",

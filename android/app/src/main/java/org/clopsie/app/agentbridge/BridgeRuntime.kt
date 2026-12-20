@@ -448,6 +448,7 @@ class BridgeRuntime(
     private fun startWorkers() {
         if (workersRunning) return
         workersRunning = true
+        // kotlin.concurrent.thread returns an already-started thread.
         snapshotThread = thread(name = "clopsie-bridge-snapshot", isDaemon = true) {
             runWorkerLoop { pumpSnapshot() }
         }
@@ -457,9 +458,6 @@ class BridgeRuntime(
         screenshotThread = thread(name = "clopsie-bridge-shot", isDaemon = true) {
             runWorkerLoop { pumpScreenshots() }
         }
-        snapshotThread?.start()
-        actionThread?.start()
-        screenshotThread?.start()
     }
 
     private fun stopWorkers() {

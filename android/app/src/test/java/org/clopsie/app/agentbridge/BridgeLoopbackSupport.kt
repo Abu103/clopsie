@@ -374,30 +374,12 @@ class FakeWindowSource(
         }
     }
 
-    override fun focusedEditableTarget(): BridgeFocusedTarget {
-        var found: RawNode? = null
-        visitAll { node ->
-            if (found == null && node.editable && (node.focused || node.accessibilityFocused)) {
-                found = node
-            }
-        }
-        val target = found ?: return BridgeFocusedTarget.NONE
-        return if (target.password) BridgeFocusedTarget.PASSWORD else BridgeFocusedTarget.EDITABLE
-    }
+    override fun focusedEditableTarget(): BridgeFocusedTarget = focusedTarget
 
-    override fun performFocusedSetText(text: String): BridgeNodeOpResult {
-        var target: RawNode? = null
-        visitAll { node ->
-            if (target == null && node.editable && (node.focused || node.accessibilityFocused)) {
-                target = node
-            }
-        }
-        val node = target ?: return BridgeNodeOpResult.NOT_OFFERED
-        return if (node.password) {
-            BridgeNodeOpResult.PASSWORD
-        } else {
-            focusedSetTextResult
-        }
+    override fun performFocusedSetText(text: String): BridgeNodeOpResult = when (focusedTarget) {
+        BridgeFocusedTarget.NONE -> BridgeNodeOpResult.NOT_OFFERED
+        BridgeFocusedTarget.PASSWORD -> BridgeNodeOpResult.PASSWORD
+        BridgeFocusedTarget.EDITABLE -> focusedSetTextResult
     }
 
     override fun performScrollFromPoint(x: Int, y: Int, op: BridgeNodeOp): BridgeNodeOpResult {

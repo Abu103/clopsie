@@ -429,8 +429,8 @@ class BridgeSessionLoopbackTest {
                     root = rawNode(
                         packageName = "com.other.app",
                         children = listOf(
-                            rawNode(className = "android.widget.Button", text = "Save", clickable = true, bounds = BridgeBounds(0, 100, 200, 200)),
-                            rawNode(className = "android.widget.EditText", editable = true, focused = true, bounds = BridgeBounds(0, 200, 400, 300)),
+                            rawNode(className = "android.widget.Button", packageName = "com.other.app", text = "Save", clickable = true, bounds = BridgeBounds(0, 100, 200, 200)),
+                            rawNode(className = "android.widget.EditText", packageName = "com.other.app", editable = true, focused = true, bounds = BridgeBounds(0, 200, 400, 300)),
                         ),
                     ),
                 ),

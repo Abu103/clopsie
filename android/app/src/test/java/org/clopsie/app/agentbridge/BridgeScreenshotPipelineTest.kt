@@ -48,11 +48,13 @@ class BridgeScreenshotPipelineTest {
 
     @Test
     fun ladderDownscalesWhenEveryNativeQualityIsTooBig() {
+        // 800 KiB JPEGs exceed the 900 KiB frame budget once base64-encoded
+        // without allocating unrealistic test buffers.
         val encoder = FakeJpegEncoder { maxWidth, _ ->
             when (maxWidth) {
-                null -> Int.MAX_VALUE / 2
+                null -> 800_000
                 540 -> 400_000
-                else -> Int.MAX_VALUE / 2
+                else -> 800_000
             }
         }
         val ladder = BridgeJpegLadder(encoder)
@@ -66,7 +68,7 @@ class BridgeScreenshotPipelineTest {
 
     @Test
     fun ladderSkipsDownscalesWiderThanNative() {
-        val encoder = FakeJpegEncoder { _, _ -> Int.MAX_VALUE / 2 }
+        val encoder = FakeJpegEncoder { _, _ -> 800_000 }
         val ladder = BridgeJpegLadder(encoder)
         // Native 400: 540 is wider than native and must not be tried; 360 is.
         ladder.encode(BridgeGrabResult.Success("handle", 400, 800))
@@ -75,7 +77,7 @@ class BridgeScreenshotPipelineTest {
 
     @Test
     fun ladderGivesUpInsteadOfSendingOversize() {
-        val encoder = FakeJpegEncoder { _, _ -> Int.MAX_VALUE / 2 }
+        val encoder = FakeJpegEncoder { _, _ -> 800_000 }
         val ladder = BridgeJpegLadder(encoder)
         assertNull(ladder.encode(BridgeGrabResult.Success("handle", 720, 1600)))
         // The full ladder ran: 3 widths x 4 qualities.
