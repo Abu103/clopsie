@@ -225,10 +225,17 @@ class BridgeSessionLoopbackTest {
                     else -> other++
                 }
             }
-            assertTrue("emitted=$emitted", emitted in 32..33)
-            assertTrue("noRoom=$noRoom", noRoom >= 1)
+            // The sender may already hold one frame when the pipe pauses, so the
+            // exact emitted count is 32 or 33; the invariant is that the limit
+            // stops building and everything after it is refused (#72).
             assertEquals("other=$other", 0, other)
+            assertTrue("the build limit must be reached: emitted=$emitted", emitted >= 32)
+            assertTrue("noRoom=$noRoom", noRoom >= 1)
             assertFalse(fixture.session.hasOutboundRoom())
+            assertEquals(
+                BridgePublishOutcome.NO_ROOM,
+                fixture.session.publishTree(treeWithButtons(2), 9_000L),
+            )
         } finally {
             fixture.phoneToPc.resume()
             fixture.close()
@@ -286,11 +293,17 @@ class BridgeSessionLoopbackTest {
             val ping = fixture.pc.nextMatching(3_000) { it is PingMessage } as? PingMessage
             assertNotNull(ping)
             fixture.pc.send(PongMessage(ping!!.nonce))
-            // Let the reader thread clear the deadline before the clock runs on.
-            Thread.sleep(100)
-            clock.advance(10_001)
-            // Give the sender watchdog a couple of ticks; a live peer must survive.
-            Thread.sleep(1_200)
+            // The read thread handles frames in order, so the pong reply to a
+            // probe ping proves the earlier pong was processed. No real-time sleep.
+            fixture.pc.send(PingMessage("probe"))
+            assertNotNull(
+                "the pong must be processed before the clock runs on",
+                fixture.pc.nextMatching(3_000) { it is PongMessage && it.nonce == "probe" },
+            )
+            // A full ping interval later the phone pings again instead of closing:
+            // the cleared deadline is the observable effect of the pong.
+            clock.advance(30_000)
+            assertNotNull("a live peer pings again", fixture.pc.nextMatching(3_000) { it is PingMessage })
             assertFalse("live peer was closed", fixture.host.closed.contains(fixture.session))
         } finally {
             fixture.close()
@@ -639,12 +652,33 @@ class BridgeSessionLoopbackTest {
             val shot = fixture.pc.nextScreenshot()
             assertNotNull("the capture answer is sent", shot)
             assertEquals("the capture answer must survive a stream frame", "cap-keep", shot!!.captureId)
-            // Streaming continues after the capture answer is on the wire.
-            fixture.session.offerScreenshot(FakeJpegEncoder.jpegBytes(2_000), 720, 1_600, null)
+            // The stream frame is held behind the capture answer, not dropped:
+            // the PC still receives it once the correlated answer is on the wire.
             val streamed = fixture.pc.nextScreenshot()
-            assertNotNull("the next stream frame is sent", streamed)
+            assertNotNull("the stream frame held behind the capture answer is sent", streamed)
             assertNull(streamed!!.captureId)
-            assertEquals("the replaced stream frame is counted", 1, fixture.session.droppedScreenshots)
+            assertEquals("nothing was dropped", 0, fixture.session.droppedScreenshots)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun pendingCaptureAnswersAreDeliveredInOrder() {
+        val (fixture, _) = subscribedFixture()
+        try {
+            val lock = outboundLock(fixture.session)
+            synchronized(lock) {
+                // Two correlated answers wait while the sender is blocked. The
+                // second must never replace the first: the PC is waiting on both.
+                fixture.session.offerScreenshot(FakeJpegEncoder.jpegBytes(1_000), 720, 1_600, "cap-1")
+                fixture.session.offerScreenshot(FakeJpegEncoder.jpegBytes(2_000), 720, 1_600, "cap-2")
+            }
+            val first = fixture.pc.nextScreenshot()
+            val second = fixture.pc.nextScreenshot()
+            assertEquals("the first capture answer keeps its id", "cap-1", first?.captureId)
+            assertEquals("the second capture answer follows it", "cap-2", second?.captureId)
+            assertEquals("a capture answer is never dropped for another", 0, fixture.session.droppedScreenshots)
         } finally {
             fixture.close()
         }

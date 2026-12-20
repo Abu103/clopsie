@@ -523,8 +523,12 @@ class FakeFrameSource(
     var grabCount = 0
     val released = mutableListOf<Any?>()
 
+    /** Runs at the start of a grab; a test can enqueue work while the grab is in flight. */
+    var beforeGrab: (() -> Unit)? = null
+
     override fun grab(): BridgeGrabResult {
         grabCount++
+        beforeGrab?.invoke()
         return resultProvider()
     }
 
