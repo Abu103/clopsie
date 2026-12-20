@@ -179,11 +179,11 @@ Methodology (`test/eye-perf.test.ts`, runs in CI with `pnpm --filter @clopsie/ag
 - Local query: 25 warm-up + 250 synchronous `eye_state` calls, wall-clock `performance.now()`; 5 warm-up + 50 local extractive `eye_ask` calls.
 - Action round trip: 8 `eye_act` `tap` calls with stable ref `e2`; the mock `actionHandler` pushes a label diff on `n2` before returning `action.result`; timer includes TLS action, diff materialization, quiet window, and final state clone. Average must stay <= 300 ms and local p95 < 10 ms.
 - Model turns: scripted policy for "tap Save and confirm the label changed" counts Eye tool calls: `eye_state` -> `eye_act` = 2 turns; direct `eye_act` with a known ref = 1 turn.
-- Measured values from the CI run are recorded here after the workflow run (see `docs/contracts/agent-bridge-v1.md` Eye v1 section for the measurement contract and run methodology):
+- Measured values from the loopback mock CI run (mock-derived: the `eye_act` figure mainly measures the configured 100 ms quiet window, not a phone; see `docs/contracts/agent-bridge-v1.md` Eye v1 section). No on-device A03 latency or fps evidence exists yet (issues #58 and #68):
 
 - Measured on GitHub Actions (`ubuntu-latest`, Node v24.24.0) in run 50458662920 (`EYE_PERF` line in `test/eye-perf.test.ts`):
 
-| Metric | Target | Measured (GitHub Actions, ubuntu-latest, Node 24) |
+| Metric | Target | Measured on mock loopback (ubuntu-latest, Node 24) |
 | --- | --- | --- |
 | `eye_state` local query (250 calls) | < 10 ms | avg 0.003 ms, p50 0.003 ms, p95 0.004 ms, max 0.019 ms |
 | local extractive `eye_ask` (50 calls) | < 10 ms | avg 0.011 ms, p50 0.008 ms, p95 0.028 ms, max 0.065 ms |
