@@ -5,6 +5,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { BridgeError } from "../src/errors.js";
 import * as publicEntry from "../src/index.js";
+import { McpServer, type JsonRpcResponse, type JsonRpcSuccess, type McpToolResult } from "../src/mcp-server.js";
 import { MockBridge } from "../src/mock-bridge.js";
 import { mapRemoteError } from "../src/session.js";
 import { setupBridge, waitFor, type BridgeFixture, type SetupBridgeOptions } from "./helpers.js";
@@ -82,6 +83,58 @@ describe("issue 48 remote error control characters", () => {
     expect(bridgeError.message).toBe("phone rejected tap: bad ref [0m");
     expect(bridgeError.details?.remoteError).toBe("bad ref [0m");
     expect(bridgeError.message).not.toMatch(CONTROL_CHARS);
+  });
+});
+
+describe("issue 73 v1.2 URL and package hardening", () => {
+  it("rejects unsafe or oversized URLs and packages before any action is sent", async () => {
+    const fixture = await makeFixture();
+    const server = new McpServer({ bridge: fixture.bridge });
+    let nextId = 1;
+    const rpc = async (method: string, params?: Record<string, unknown>): Promise<JsonRpcResponse> => {
+      const response = await server.handle({ jsonrpc: "2.0", id: nextId++, method, ...(params ? { params } : {}) });
+      if (response === null) throw new Error("expected a response");
+      return response;
+    };
+    const call = async (name: string, args: Record<string, unknown> = {}): Promise<McpToolResult> => {
+      const response = await rpc("tools/call", { name, arguments: args });
+      if (!("result" in response)) throw new Error(`expected a result, got ${JSON.stringify(response)}`);
+      return (response as JsonRpcSuccess).result as McpToolResult;
+    };
+
+    const initialized = await rpc("initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name: "vitest", version: "1.0.0" },
+    });
+    expect("result" in initialized).toBe(true);
+    const connected = await call("phone_connect");
+    expect(connected.isError, JSON.stringify(connected.structuredContent)).toBe(false);
+
+    const cases: Array<Record<string, unknown>> = [
+      { action: "openUrl", url: "https://example.com/a\u0000b" },
+      { action: "openUrl", url: "https://example.com/a b" },
+      { action: "openUrl", url: "https://example.com/a\tb" },
+      { action: "openUrl", url: "https://user:pass@example.com" },
+      { action: "openUrl", url: "https://example.com\\@evil.example" },
+      { action: "openUrl", url: "javascript:alert(1)" },
+      { action: "openUrl", url: "file:///sdcard/x" },
+      { action: "openUrl", url: "content://com.example/x" },
+      { action: "openUrl", url: "intent:#Intent;end" },
+      { action: "openUrl", url: `https://example.com/${"a".repeat(2048)}` },
+      { action: "launchApp", package: `com.${"a".repeat(252)}` },
+      { action: "launchApp", package: "com.example\n" },
+      { action: "launchApp", package: "com.1example" },
+    ];
+    for (const args of cases) {
+      const result = await call("phone_act", args);
+      expect(result.isError, JSON.stringify(args)).toBe(true);
+      expect((result.structuredContent as { error: { code: string } }).error.code).toBe("invalid_argument");
+    }
+
+    expect(fixture.mock.receivedActions).toHaveLength(0);
+    expect(fixture.bridge.listDevices().devices[0].connected).toBe(true);
+    expect(fixture.bridge.eyeStatus().running).toBe(true);
   });
 });
 

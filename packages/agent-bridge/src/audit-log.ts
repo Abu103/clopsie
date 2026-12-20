@@ -17,6 +17,7 @@
 import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, rename, rm, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { redactUrlToOrigin } from "./action-policy.js";
 
 /** Minimal structural view of an action; BridgeActionInput satisfies it. */
 export interface BridgeAuditActionInput {
@@ -27,6 +28,12 @@ export interface BridgeAuditActionInput {
   durationMs?: number;
   direction?: string;
   text?: string;
+  /** v1.2 launchApp target package. */
+  package?: string;
+  /** v1.2 openUrl target; only its origin is recorded. */
+  url?: string;
+  /** v1.2 notificationShade mode. */
+  mode?: string;
 }
 
 export interface BridgeAuditTarget {
@@ -37,6 +44,12 @@ export interface BridgeAuditTarget {
   direction?: string;
   /** UTF-8 byte length of typed text. The text itself is never recorded. */
   textBytes?: number;
+  /** v1.2 launchApp package. */
+  package?: string;
+  /** v1.2 openUrl origin only; path, query, and fragment are never recorded. */
+  urlOrigin?: string;
+  /** v1.2 notificationShade mode. */
+  mode?: string;
 }
 
 export interface BridgeAuditDevice {
@@ -150,6 +163,9 @@ export function auditTargetForAction(input: BridgeAuditActionInput): BridgeAudit
   }
   if (input.direction !== undefined) target.direction = sanitizeAuditField(input.direction, 16);
   if (input.text !== undefined) target.textBytes = Buffer.byteLength(input.text, "utf8");
+  if (input.package !== undefined) target.package = sanitizeAuditField(input.package, 255);
+  if (input.url !== undefined) target.urlOrigin = redactUrlToOrigin(input.url);
+  if (input.mode !== undefined) target.mode = sanitizeAuditField(input.mode, 16);
   return target;
 }
 

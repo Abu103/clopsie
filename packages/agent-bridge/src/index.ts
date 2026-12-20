@@ -5,6 +5,7 @@
  */
 
 export * from "./protocol.js";
+export * from "./action-policy.js";
 export * from "./errors.js";
 export * from "./validation.js";
 export * from "./frames.js";

@@ -1,5 +1,6 @@
 /** Strict validators for Agent Bridge v1 messages. Any violation is a protocol error. */
 
+import { validateLaunchPackage, validateOpenUrl, validateShadeMode } from "./action-policy.js";
 import { BridgeError } from "./errors.js";
 import {
   BRIDGE_DEFAULT_CAPABILITIES,
@@ -27,6 +28,7 @@ import {
   BRIDGE_MAX_TEXT_CHARS,
   BRIDGE_PROTOCOL_VERSION,
   BRIDGE_REF_PATTERN,
+  bridgeActionCapability,
   normalizeBridgeActionErrorCode,
   type BridgeActionMessage,
   type BridgeActionName,
@@ -59,6 +61,10 @@ const ACTION_NAMES = new Set<BridgeActionName>([
   "back",
   "home",
   "recents",
+  "launchApp",
+  "openUrl",
+  "notificationShade",
+  "imeAction",
 ]);
 const SCROLL_DIRECTIONS = new Set<BridgeScrollDirection>(["forward", "backward", "left", "right"]);
 const ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -81,6 +87,20 @@ function rejectUnknownKeys(obj: Record<string, unknown>, allowed: readonly strin
   const allowedSet = new Set(allowed);
   for (const key of Object.keys(obj)) {
     if (!allowedSet.has(key)) fail(`unexpected field "${key}" in ${context}`);
+  }
+}
+
+/**
+ * Run a shared action-policy validator inside the strict wire validator. The
+ * policy throws invalid_argument for tool callers; on the wire the same
+ * violation is a fatal protocol_error.
+ */
+function policyField<T>(validate: () => T): T {
+  try {
+    return validate();
+  } catch (error) {
+    if (error instanceof BridgeError) fail(error.message);
+    throw error;
   }
 }
 
@@ -415,14 +435,42 @@ function validateActionWithCapabilities(
   if (value.type !== "action") fail("type must be action");
   const actionValue = value.action;
   if (typeof actionValue !== "string") fail("action must be a string");
-  if ((actionValue === "scroll" || actionValue === "focus") && !capabilities.has(actionValue)) {
-    fail(`action ${actionValue} requires peer capability "${actionValue}"`);
-  }
   if (!ACTION_NAMES.has(actionValue as BridgeActionName)) {
-    fail("action must be tap, longPress, swipe, type, scroll, focus, back, home, or recents");
+    fail(
+      "action must be tap, longPress, swipe, type, scroll, focus, back, home, recents, launchApp, openUrl, notificationShade, or imeAction",
+    );
+  }
+  const requiredCapability = bridgeActionCapability(actionValue as BridgeActionName);
+  if (requiredCapability !== null && !capabilities.has(requiredCapability)) {
+    fail(`action ${actionValue} requires peer capability "${requiredCapability}"`);
   }
   const action = actionValue as BridgeActionName;
   const id = requireId(value.id);
+
+  if (action === "launchApp") {
+    rejectUnknownKeys(value, ["type", "id", "action", "package"], "launchApp");
+    return {
+      type: "action",
+      id,
+      action,
+      package: policyField(() => validateLaunchPackage(value.package)),
+    };
+  }
+
+  if (action === "openUrl") {
+    rejectUnknownKeys(value, ["type", "id", "action", "url"], "openUrl");
+    return { type: "action", id, action, url: policyField(() => validateOpenUrl(value.url)) };
+  }
+
+  if (action === "notificationShade") {
+    rejectUnknownKeys(value, ["type", "id", "action", "mode"], "notificationShade");
+    return { type: "action", id, action, mode: policyField(() => validateShadeMode(value.mode)) };
+  }
+
+  if (action === "imeAction") {
+    rejectUnknownKeys(value, ["type", "id", "action"], "imeAction");
+    return { type: "action", id, action };
+  }
 
   if (action === "tap" || action === "longPress") {
     rejectUnknownKeys(

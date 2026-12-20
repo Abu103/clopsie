@@ -1,5 +1,6 @@
 /** Eye action argument validation, target resolution, and safe action summaries. */
 
+import { redactUrlToOrigin, validateLaunchPackage, validateOpenUrl, validateShadeMode } from "./action-policy.js";
 import { BridgeError } from "./errors.js";
 import {
   EYE_ACT_MAX_QUIET_MS,
@@ -15,6 +16,7 @@ import {
   BRIDGE_REF_PATTERN,
   type BridgeActionMessage,
   type BridgeScrollDirection,
+  type BridgeShadeMode,
 } from "./protocol.js";
 import type { BridgeActionInput } from "./session.js";
 
@@ -28,6 +30,10 @@ const ACTION_NAMES = new Set<EyeActAction>([
   "back",
   "home",
   "recents",
+  "launchApp",
+  "openUrl",
+  "notificationShade",
+  "imeAction",
 ]);
 const SCROLL_DIRECTIONS = new Set<BridgeScrollDirection>(["forward", "backward", "left", "right"]);
 const INPUT_KEYS = new Set([
@@ -42,6 +48,9 @@ const INPUT_KEYS = new Set([
   "text",
   "durationMs",
   "direction",
+  "package",
+  "url",
+  "mode",
   "settleTimeoutMs",
 ]);
 
@@ -87,7 +96,7 @@ export function parseEyeActInput(
   if (typeof raw.action !== "string" || !ACTION_NAMES.has(raw.action as EyeActAction)) {
     throw new BridgeError(
       "invalid_argument",
-      'action must be "tap", "longPress", "swipe", "type", "scroll", "focus", "back", "home", or "recents"',
+      'action must be "tap", "longPress", "swipe", "type", "scroll", "focus", "back", "home", "recents", "launchApp", "openUrl", "notificationShade", or "imeAction"',
     );
   }
   const action = raw.action as EyeActAction;
@@ -115,6 +124,56 @@ export function parseEyeActInput(
   const hasDuration = raw.durationMs !== undefined;
   const hasDirection = raw.direction !== undefined;
   const swipeKeys = raw.x1 !== undefined || raw.y1 !== undefined || raw.x2 !== undefined || raw.y2 !== undefined;
+  const hasPackage = raw.package !== undefined;
+  const hasUrl = raw.url !== undefined;
+  const hasMode = raw.mode !== undefined;
+  const hasTargetFields = hasRef || hasX || hasY || hasText || hasDuration || hasDirection || swipeKeys;
+
+  // package, url, and mode belong only to their own action; never accept a
+  // cross-action field on a legacy action.
+  if (hasPackage && action !== "launchApp") {
+    throw new BridgeError("invalid_argument", `${action} does not accept package`);
+  }
+  if (hasUrl && action !== "openUrl") {
+    throw new BridgeError("invalid_argument", `${action} does not accept url`);
+  }
+  if (hasMode && action !== "notificationShade") {
+    throw new BridgeError("invalid_argument", `${action} does not accept mode`);
+  }
+
+  if (action === "launchApp") {
+    if (hasTargetFields || hasUrl || hasMode) {
+      throw new BridgeError("invalid_argument", "launchApp accepts package and settleTimeoutMs only");
+    }
+    input.package = validateLaunchPackage(raw.package);
+    return input;
+  }
+
+  if (action === "openUrl") {
+    if (hasTargetFields || hasPackage || hasMode) {
+      throw new BridgeError("invalid_argument", "openUrl accepts url and settleTimeoutMs only");
+    }
+    input.url = validateOpenUrl(raw.url);
+    return input;
+  }
+
+  if (action === "notificationShade") {
+    if (hasTargetFields || hasPackage || hasUrl) {
+      throw new BridgeError("invalid_argument", "notificationShade accepts mode and settleTimeoutMs only");
+    }
+    input.mode = validateShadeMode(raw.mode);
+    return input;
+  }
+
+  if (action === "imeAction") {
+    if (hasTargetFields || hasPackage || hasUrl || hasMode) {
+      throw new BridgeError(
+        "invalid_argument",
+        "imeAction does not accept ref, coordinates, text, direction, durationMs, package, url, or mode",
+      );
+    }
+    return input;
+  }
 
   if (action === "tap" || action === "longPress") {
     if (hasText || swipeKeys || hasDirection) {
@@ -245,6 +304,18 @@ export function buildBridgeActionInput(
   input: EyeActInput,
   resolveRef: (ref: string) => string,
 ): BridgeActionInput {
+  if (input.action === "launchApp") {
+    return { action: "launchApp", package: input.package as string };
+  }
+  if (input.action === "openUrl") {
+    return { action: "openUrl", url: input.url as string };
+  }
+  if (input.action === "notificationShade") {
+    return { action: "notificationShade", mode: input.mode as BridgeShadeMode };
+  }
+  if (input.action === "imeAction") {
+    return { action: "imeAction" };
+  }
   if (input.action === "tap" || input.action === "longPress") {
     if (input.ref !== undefined) {
       return {
@@ -311,6 +382,14 @@ export function summarizeEyeActInput(
   input: EyeActInput,
   resolved?: { stableRef?: string; phoneRef?: string },
 ): string {
+  if (input.action === "launchApp") return `launchApp ${input.package ?? "(missing package)"}`;
+  if (input.action === "openUrl") {
+    return `openUrl ${redactUrlToOrigin(input.url ?? "")} (path/query redacted)`;
+  }
+  if (input.action === "notificationShade") {
+    return `notificationShade ${input.mode ?? "open"}`;
+  }
+  if (input.action === "imeAction") return "imeAction";
   if (input.action === "tap") return `tap ${describeTarget(input, resolved)}`;
   if (input.action === "longPress") {
     return `longPress ${describeTarget(input, resolved)} for ${input.durationMs ?? 500} ms`;
@@ -334,6 +413,14 @@ export function summarizeEyeActInput(
 
 /** Safe timeline summary for actions sent through the existing bridge tools. */
 export function summarizeBridgeActionInput(input: BridgeActionInput): string {
+  if (input.action === "launchApp") return `launchApp ${input.package ?? "(missing package)"}`;
+  if (input.action === "openUrl") {
+    return `openUrl ${redactUrlToOrigin(input.url ?? "")} (path/query redacted)`;
+  }
+  if (input.action === "notificationShade") {
+    return `notificationShade ${input.mode ?? "open"}`;
+  }
+  if (input.action === "imeAction") return "imeAction";
   if (input.action === "tap" || input.action === "longPress") {
     const target =
       input.ref !== undefined
@@ -377,6 +464,9 @@ export function actionMessageToInput(message: BridgeActionMessage): BridgeAction
   if (message.text !== undefined) input.text = message.text;
   if (message.durationMs !== undefined) input.durationMs = message.durationMs;
   if (message.direction !== undefined) input.direction = message.direction;
+  if (message.package !== undefined) input.package = message.package;
+  if (message.url !== undefined) input.url = message.url;
+  if (message.mode !== undefined) input.mode = message.mode;
   return input;
 }
 

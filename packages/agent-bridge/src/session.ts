@@ -29,6 +29,7 @@ import {
   type BridgeMessage,
   type BridgeResolvedSnapshot,
   type BridgeScrollDirection,
+  type BridgeShadeMode,
   type BridgeWaitResult,
 } from "./protocol.js";
 import type {
@@ -48,6 +49,12 @@ export interface BridgeActionInput {
   text?: string;
   durationMs?: number;
   direction?: BridgeScrollDirection;
+  /** v1.2 launchApp target package. */
+  package?: string;
+  /** v1.2 openUrl target. */
+  url?: string;
+  /** v1.2 notificationShade mode. */
+  mode?: BridgeShadeMode;
 }
 
 export interface PreparedBridgeConnection {
@@ -638,6 +645,9 @@ export class BridgeSession {
     if (input.text !== undefined) candidate.text = input.text;
     if (input.durationMs !== undefined) candidate.durationMs = input.durationMs;
     if (input.direction !== undefined) candidate.direction = input.direction;
+    if (input.package !== undefined) candidate.package = input.package;
+    if (input.url !== undefined) candidate.url = input.url;
+    if (input.mode !== undefined) candidate.mode = input.mode;
     let message: BridgeMessage;
     try {
       message = validateBridgeMessage(candidate, { capabilities: this.phoneHello.capabilities });
@@ -771,11 +781,13 @@ export class BridgeSession {
       elapsedMs,
     };
     if (message.code !== undefined) details.code = message.code;
+    // Keep the wire code as the structured reason so reason-aware hints work
+    // for v1.1 and v1.2 action.result codes.
     pending.reject(
       new BridgeError(
         "action_failed",
         remote ? `phone rejected ${pending.actionName}: ${remote}` : `phone rejected ${pending.actionName}`,
-        { details },
+        { details, ...(message.code !== undefined ? { reason: message.code } : {}) },
       ),
     );
   }
