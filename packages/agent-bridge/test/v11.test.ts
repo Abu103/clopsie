@@ -444,6 +444,76 @@ describe("Agent Bridge v1.1 screenshot captureId correlation", () => {
     await rejection;
     expect(fixture.bridge.listDevices().devices[0].lastError?.code).toBe("protocol_error");
   });
+
+  it("keeps a pending capture waiter when a streamed captureId-less frame interleaves (capture-id negotiated)", async () => {
+    const fixture = await makeFixture({
+      mock: {
+        capabilities: [...BRIDGE_DEFAULT_CAPABILITIES, "capture-id"],
+        autoCapture: false,
+      },
+    });
+    await fixture.bridge.connect();
+    let settled = false;
+    const pending = fixture.bridge.screenshot().then(
+      (result) => {
+        settled = true;
+        return result;
+      },
+      (error: unknown) => {
+        settled = true;
+        throw error;
+      },
+    );
+    await waitFor(() => fixture.mock.capturesReceived.length === 1, 2000, "capture request");
+    const captureId = fixture.mock.capturesReceived[0];
+
+    // A streamed screenshot without captureId updates the cache but must never consume the waiter.
+    const streamFrame = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x01, 0xff, 0xd9]);
+    await fixture.mock.pushScreenshot({ data: streamFrame });
+    await waitFor(
+      () => fixture.bridge.listDevices().devices[0].screenshot?.seq === 2,
+      2000,
+      "streamed screenshot cached",
+    );
+    expect(settled).toBe(false);
+
+    // The phone's real capture answer still resolves the waiter by id, with the capture frame.
+    const captureFrame = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x02, 0xff, 0xd9]);
+    await fixture.mock.pushScreenshot({ captureId, data: captureFrame });
+    const result = await pending;
+    expect(settled).toBe(true);
+    expect(result.screenshot.captureId).toBe(captureId);
+    expect(result.meta.captureId).toBe(captureId);
+    expect(result.screenshot.data[4]).toBe(0x02);
+    const device = fixture.bridge.listDevices().devices[0];
+    expect(device.connected).toBe(true);
+    expect(device.lastError).toBeNull();
+  });
+
+  it("still matches captureId-less capture answers FIFO for v1 peers", async () => {
+    const fixture = await makeFixture({ mock: { autoCapture: false } });
+    await fixture.bridge.connect();
+    const pending = fixture.bridge.screenshot();
+    await waitFor(() => fixture.mock.capturesReceived.length === 1, 2000, "capture request");
+
+    // A v1 phone answers a capture with a captureId-less screenshot; the waiter resolves FIFO.
+    const frame = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x03, 0xff, 0xd9]);
+    await fixture.mock.pushScreenshot({ data: frame });
+    const result = await pending;
+    expect(result.screenshot.captureId).toBeUndefined();
+    expect(result.screenshot.data[4]).toBe(0x03);
+
+    // A captureId-less frame with no pending capture only updates the cache and keeps the session up.
+    await fixture.mock.pushScreenshot({ data: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x04, 0xff, 0xd9]) });
+    await waitFor(
+      () => fixture.bridge.listDevices().devices[0].screenshot?.seq === 3,
+      2000,
+      "second streamed screenshot cached",
+    );
+    const device = fixture.bridge.listDevices().devices[0];
+    expect(device.connected).toBe(true);
+    expect(device.lastError).toBeNull();
+  });
 });
 
 describe("Agent Bridge v1.1 snapshots, action results, and v1 regression", () => {
