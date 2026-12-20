@@ -31,6 +31,14 @@ class LinkPairingLoopbackTest {
         var failure: String? = null
         @Volatile
         var acceptOffer = true
+        @Volatile
+        var confirmCalls = 0
+        @Volatile
+        var failedAttempts = 0
+        @Volatile
+        var confirmPeerName: String? = null
+        @Volatile
+        var confirmAction: (String, String, String) -> Boolean = { _, _, _ -> true }
 
         override fun beginPairingAttempt(passwordKind: String, source: String): PairingAttemptDecision {
             if (consumed) return PairingAttemptDecision.Rejected("No active pairing code")
@@ -40,7 +48,9 @@ class LinkPairingLoopbackTest {
             return PairingAttemptDecision.Ready(code, attemptId = attempts.toLong())
         }
 
-        override fun failPairingAttempt(attemptId: Long, source: String) = Unit
+        override fun failPairingAttempt(attemptId: Long, source: String) {
+            failedAttempts += 1
+        }
 
         override fun abortPairingAttempt(attemptId: Long) = Unit
 
@@ -48,6 +58,12 @@ class LinkPairingLoopbackTest {
             if (consumed) return false
             consumed = true
             return true
+        }
+
+        override fun confirmPairingSas(peerName: String, peerFingerprint: String, sas: String): Boolean {
+            confirmCalls += 1
+            confirmPeerName = peerName
+            return confirmAction(peerName, peerFingerprint, sas)
         }
 
         override fun onPeerPaired(peer: PairedPeer) {
@@ -117,12 +133,17 @@ class LinkPairingLoopbackTest {
         try {
             assertTrue(fixture.port > 0)
             var clientSas: String? = null
+            var clientConfirms = 0
             val peer = fixture.client.pair(
                 host = "127.0.0.1",
                 port = fixture.port,
                 code = "482913",
                 expectedFingerprint = fixture.hostIdentity.identity.fingerprint,
                 onSas = { clientSas = it },
+                confirmSas = { _, _, _ ->
+                    clientConfirms += 1
+                    true
+                },
             )
             assertEquals(fixture.hostIdentity.deviceId, peer.id)
             assertEquals(fixture.hostIdentity.identity.fingerprint, peer.fingerprint)
@@ -135,7 +156,168 @@ class LinkPairingLoopbackTest {
             assertEquals(clientSas, fixture.callbacks.lastSas)
             assertTrue(fixture.callbacks.consumed)
             assertEquals(1, fixture.callbacks.attempts)
+            assertEquals(1, clientConfirms)
+            assertEquals(1, fixture.callbacks.confirmCalls)
+            assertEquals("Client Android", fixture.callbacks.confirmPeerName)
             assertNull(fixture.callbacks.failure)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun clientDeclinesSasNeitherSidePersistsAndInviteIsNotConsumed() {
+        val fixture = Fixture(temp.newFolder("client-decline"), "482913")
+        try {
+            val error = assertThrows(Exception::class.java) {
+                fixture.client.pair(
+                    host = "127.0.0.1",
+                    port = fixture.port,
+                    code = "482913",
+                    expectedFingerprint = fixture.hostIdentity.identity.fingerprint,
+                    confirmSas = { _, _, _ -> false },
+                )
+            }
+            assertTrue(error.message?.contains("SAS not confirmed") == true)
+            assertNull(fixture.hostStore.findById(fixture.clientIdentity.deviceId))
+            assertNull(fixture.clientStore.findById(fixture.hostIdentity.deviceId))
+            assertFalse(fixture.callbacks.consumed)
+            assertNull(fixture.callbacks.pairedPeer)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun hostDeclinesSasClientSeesRejectAndTheSameCodeRetries() {
+        val fixture = Fixture(temp.newFolder("host-decline"), "482913")
+        try {
+            fixture.callbacks.confirmAction = { _, _, _ -> false }
+            val error = assertThrows(Exception::class.java) {
+                fixture.client.pair(
+                    host = "127.0.0.1",
+                    port = fixture.port,
+                    code = "482913",
+                    expectedFingerprint = fixture.hostIdentity.identity.fingerprint,
+                )
+            }
+            assertTrue(error.message?.contains("SAS was not confirmed") == true)
+            assertNull(fixture.hostStore.findById(fixture.clientIdentity.deviceId))
+            assertNull(fixture.clientStore.findById(fixture.hostIdentity.deviceId))
+            assertFalse(fixture.callbacks.consumed)
+            assertEquals(1, fixture.callbacks.failedAttempts)
+            assertEquals(1, fixture.callbacks.confirmCalls)
+
+            // The declined attempt consumed no invite: the same code pairs now.
+            fixture.callbacks.confirmAction = { _, _, _ -> true }
+            val peer = fixture.client.pair(
+                host = "127.0.0.1",
+                port = fixture.port,
+                code = "482913",
+                expectedFingerprint = fixture.hostIdentity.identity.fingerprint,
+            )
+            assertEquals(peer.id, fixture.clientStore.findById(peer.id)?.id)
+            assertTrue(fixture.callbacks.consumed)
+            assertEquals(2, fixture.callbacks.confirmCalls)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun clientSasTimeoutAbortsBeforePersisting() {
+        val fixture = Fixture(temp.newFolder("client-timeout"), "482913")
+        val broker = SasConfirmationBroker(onPending = {}, timeoutMs = 100L)
+        try {
+            val error = assertThrows(Exception::class.java) {
+                fixture.client.pair(
+                    host = "127.0.0.1",
+                    port = fixture.port,
+                    code = "482913",
+                    expectedFingerprint = fixture.hostIdentity.identity.fingerprint,
+                    confirmSas = { sas, name, fingerprint ->
+                        broker.confirm(name, fingerprint, sas, "client")
+                    },
+                )
+            }
+            assertTrue(error.message?.contains("SAS not confirmed") == true)
+            assertNull(fixture.hostStore.findById(fixture.clientIdentity.deviceId))
+            assertNull(fixture.clientStore.findById(fixture.hostIdentity.deviceId))
+            assertFalse(fixture.callbacks.consumed)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun hostSasTimeoutRejectsWithoutPersisting() {
+        val fixture = Fixture(temp.newFolder("host-timeout"), "482913")
+        val broker = SasConfirmationBroker(onPending = {}, timeoutMs = 100L)
+        fixture.callbacks.confirmAction = { name, fingerprint, sas ->
+            broker.confirm(name, fingerprint, sas, "host")
+        }
+        try {
+            val error = assertThrows(Exception::class.java) {
+                fixture.client.pair(
+                    host = "127.0.0.1",
+                    port = fixture.port,
+                    code = "482913",
+                    expectedFingerprint = fixture.hostIdentity.identity.fingerprint,
+                )
+            }
+            assertTrue(error.message?.contains("SAS was not confirmed") == true)
+            assertNull(fixture.hostStore.findById(fixture.clientIdentity.deviceId))
+            assertNull(fixture.clientStore.findById(fixture.hostIdentity.deviceId))
+            assertEquals(1, fixture.callbacks.failedAttempts)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun expectedSasMismatchAbortsBeforeTheConfirmHook() {
+        val fixture = Fixture(temp.newFolder("sas-mismatch"), "482913")
+        var clientConfirms = 0
+        try {
+            val error = assertThrows(Exception::class.java) {
+                fixture.client.pair(
+                    host = "127.0.0.1",
+                    port = fixture.port,
+                    code = "482913",
+                    expectedFingerprint = fixture.hostIdentity.identity.fingerprint,
+                    expectedSas = "000000",
+                    confirmSas = { _, _, _ ->
+                        clientConfirms += 1
+                        true
+                    },
+                )
+            }
+            assertTrue(error.message?.contains("SAS mismatch") == true)
+            assertEquals(0, clientConfirms)
+            assertEquals(0, fixture.callbacks.confirmCalls)
+            assertNull(fixture.hostStore.findById(fixture.clientIdentity.deviceId))
+            assertNull(fixture.clientStore.findById(fixture.hostIdentity.deviceId))
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun slowConfirmationStillPairsWithinTheWindow() {
+        val fixture = Fixture(temp.newFolder("slow-confirm"), "482913")
+        try {
+            val peer = fixture.client.pair(
+                host = "127.0.0.1",
+                port = fixture.port,
+                code = "482913",
+                expectedFingerprint = fixture.hostIdentity.identity.fingerprint,
+                confirmSas = { _, _, _ ->
+                    Thread.sleep(1_000)
+                    true
+                },
+            )
+            assertEquals(peer.id, fixture.clientStore.findById(peer.id)?.id)
+            assertTrue(fixture.callbacks.consumed)
         } finally {
             fixture.close()
         }

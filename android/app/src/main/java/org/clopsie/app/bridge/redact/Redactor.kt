@@ -126,6 +126,42 @@ class Redactor {
             "token",
         ) { "[redacted]" }
             .let { line = it }
+        replace(
+            line,
+            Regex("\\b(?:AKIA|ASIA)[0-9A-Z]{16}\\b"),
+            "token",
+        ) { "[redacted]" }
+            .let { line = it }
+        replace(
+            line,
+            Regex("\\bgithub_pat_[A-Za-z0-9_]{20,4096}+"),
+            "token",
+        ) { "[redacted]" }
+            .let { line = it }
+        replace(
+            line,
+            Regex("\\bnpm_[A-Za-z0-9]{20,4096}+"),
+            "token",
+        ) { "[redacted]" }
+            .let { line = it }
+        replace(
+            line,
+            Regex("\\bhf_[A-Za-z0-9]{20,4096}+"),
+            "token",
+        ) { "[redacted]" }
+            .let { line = it }
+        replace(
+            line,
+            Regex("\\b\\d{6,12}:[A-Za-z0-9_-]{30,64}+\\b"),
+            "token",
+        ) { "[redacted]" }
+            .let { line = it }
+        replace(
+            line,
+            Regex("\\b[0-9a-fA-F]{32,4096}+\\b"),
+            "token",
+        ) { "[redacted]" }
+            .let { line = it }
 
         replace(
             line,

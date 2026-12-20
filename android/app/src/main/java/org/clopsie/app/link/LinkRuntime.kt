@@ -82,6 +82,7 @@ data class LinkUiState(
     val serviceLimitReached: Boolean = false,
     val serviceLimitMessage: String? = null,
     val lastPairingSas: String? = null,
+    val pendingSasConfirmation: PendingSasConfirmation? = null,
 )
 
 /**
@@ -114,6 +115,9 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
     private val pairingGate = LinkPairingGate()
     private val pairingStateLock = Any()
     private val offerBroker = IncomingOfferBroker()
+    private val sasBroker = SasConfirmationBroker(
+        onPending = { pending -> updateState { it.copy(pendingSasConfirmation = pending) } },
+    )
 
     private val discovered = ConcurrentHashMap<String, DiscoveredPeer>()
 
@@ -263,6 +267,8 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
         serverActive = false
         discovered.clear()
         offerBroker.cancelAll()
+        // A pairing thread blocked on the dialog must never outlive the service.
+        sasBroker.cancelAll()
         synchronized(pairingStateLock) {
             pairingGate.clear()
             updateState {
@@ -271,6 +277,7 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
                     serverRunning = false,
                     discoveredPeers = emptyList(),
                     pendingOffers = emptyList(),
+                    pendingSasConfirmation = null,
                     pairingCode = null,
                     pairingExpiresAtMs = 0L,
                     nsdStatus = null,
@@ -282,6 +289,7 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
     /** Called by LinkService on Android's six-hour dataSync foreground limit. */
     fun onServiceTimeout(message: String) {
         offerBroker.cancelAll()
+        sasBroker.cancelAll()
         synchronized(pairingStateLock) {
             pairingGate.clear()
             updateState {
@@ -290,6 +298,7 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
                     serverRunning = false,
                     discoveredPeers = emptyList(),
                     pendingOffers = emptyList(),
+                    pendingSasConfirmation = null,
                     pairingCode = null,
                     pairingExpiresAtMs = 0L,
                     serviceLimitReached = true,
@@ -352,6 +361,7 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
                     pairingCode = code,
                     pairingExpiresAtMs = expiresAt,
                     lastOperationError = null,
+                    lastPairingSas = null,
                 )
             }
         }
@@ -401,6 +411,12 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
             return consumed
         }
     }
+
+    override fun confirmPairingSas(peerName: String, peerFingerprint: String, sas: String): Boolean =
+        sasBroker.confirm(peerName, peerFingerprint, sas, "host")
+
+    /** Resolves the SAS dialog; off the main thread while the pairing thread is blocked. */
+    fun resolveSasConfirmation(id: Long, confirmed: Boolean): Boolean = sasBroker.resolve(id, confirmed)
 
     // ---------------------------------------------------------------------
     // User actions
@@ -454,11 +470,20 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
     ): PairedPeer {
         return try {
             var sas: String? = null
-            val peer = requireClient().pair(host, port, code, expectedFingerprint, onSas = { sas = it })
+            val peer = requireClient().pair(
+                host,
+                port,
+                code,
+                expectedFingerprint,
+                onSas = { sas = it },
+                confirmSas = { value, peerName, fingerprint ->
+                    sasBroker.confirm(peerName, fingerprint, value, "client")
+                },
+            )
             refreshPeers()
             updateState {
                 it.copy(
-                    lastOperation = "Paired with ${peer.name}" + (sas?.let { value -> " · SAS $value" } ?: ""),
+                    lastOperation = "Paired with ${peer.name} · SAS confirmed",
                     lastOperationError = null,
                     lastPairingSas = sas,
                 )
@@ -473,11 +498,18 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
     fun pairPeerWithQr(qrPayload: String, expectedSas: String? = null): PairedPeer {
         return try {
             var sas: String? = null
-            val peer = requireClient().pairWithQr(qrPayload, expectedSas) { sas = it }
+            val peer = requireClient().pairWithQr(
+                qrPayload,
+                expectedSas,
+                onSas = { sas = it },
+                confirmSas = { value, peerName, fingerprint ->
+                    sasBroker.confirm(peerName, fingerprint, value, "client")
+                },
+            )
             refreshPeers()
             updateState {
                 it.copy(
-                    lastOperation = "Paired with ${peer.name}" + (sas?.let { value -> " · SAS $value" } ?: ""),
+                    lastOperation = "Paired with ${peer.name} · SAS confirmed",
                     lastOperationError = null,
                     lastPairingSas = sas,
                 )
@@ -502,6 +534,7 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
             it.copy(
                 lastOperation = "Removed ${peer?.name ?: "peer"}",
                 lastOperationError = null,
+                lastPairingSas = null,
                 measurements = if (it.measuredPeerId == peerId) emptyList() else it.measurements,
                 measuredPeerId = if (it.measuredPeerId == peerId) null else it.measuredPeerId,
             )
@@ -697,7 +730,7 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
     override fun onPairingSas(peer: PairedPeer, sas: String) {
         updateState {
             it.copy(
-                lastOperation = "Paired with ${peer.name} · SAS $sas",
+                lastOperation = "Paired with ${peer.name} · SAS confirmed",
                 lastOperationError = null,
                 lastPairingSas = sas,
             )

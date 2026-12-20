@@ -87,7 +87,11 @@ class LinkPairingGate(
         }
     }
 
-    /** A SPAKE2 confirmation failed: count it globally and against its source. */
+    /**
+     * A SPAKE2 confirmation failed: count it globally and against its source.
+     * A SAS the human declined after a verified confirmation MAC counts here
+     * too: the guess was valid, the pairing was not.
+     */
     @Synchronized
     fun failedGuess(attemptId: Long, nowMs: Long, source: String) {
         if (inFlightId == attemptId) {
@@ -130,6 +134,8 @@ class LinkPairingGate(
     companion object {
         const val DEFAULT_MAX_ATTEMPTS = 5
         const val DEFAULT_MAX_ATTEMPTS_PER_SOURCE = 2
-        const val DEFAULT_ATTEMPT_DEADLINE_MS = 60_000L
+        // Must stay above the 105 s SAS dialog plus the confirm round trip, or
+        // a second attempt could start while the first dialog is still open.
+        const val DEFAULT_ATTEMPT_DEADLINE_MS = 135_000L
     }
 }

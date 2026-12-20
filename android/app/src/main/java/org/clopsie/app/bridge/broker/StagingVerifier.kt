@@ -13,6 +13,7 @@ data class WalkEntry(
     val size: Long,
     val uid: Int? = null,
     val gid: Int? = null,
+    val mode: Int = 0,
 )
 
 data class StagingVerifyResult(
@@ -68,8 +69,9 @@ object StagingVerifier {
             }
             val uid = unixAttribute(dir, "unix:uid")
             val gid = unixAttribute(dir, "unix:gid")
+            val mode = unixAttribute(dir, "unix:mode") ?: 0
             if (attrs.isDirectory) {
-                collected.add(WalkEntry(relative, true, 0L, uid, gid))
+                collected.add(WalkEntry(relative, true, 0L, uid, gid, mode))
                 val children = try {
                     Files.newDirectoryStream(dir).use { stream -> stream.toList() }
                 } catch (error: IOException) {
@@ -82,7 +84,7 @@ object StagingVerifier {
                 val size = attrs.size()
                 if (size < 0) return StagingVerifyResult(false, "Negative staged file size.")
                 totalBytes += size
-                collected.add(WalkEntry(relative, false, size, uid, gid))
+                collected.add(WalkEntry(relative, false, size, uid, gid, mode))
             }
             return null
         }
@@ -132,6 +134,41 @@ object StagingVerifier {
             }
         }
         return StagingVerifyResult(true, null, collected, totalBytes)
+    }
+
+    /**
+     * Owner-only mode for a staged entry: directories stay traversable, files
+     * keep at most an owner execute bit. Archive modes can never loosen this.
+     */
+    fun normalizedMode(isDirectory: Boolean, archiveMode: Int): Int = when {
+        isDirectory -> 0x1C0 // 0700
+        archiveMode and 0x40 != 0 -> 0x1C0 // owner execute preserved
+        else -> 0x180 // 0600
+    }
+
+    /** True when [mode] grants owner rw (and x for directories) and nothing to group/other. */
+    fun isOwnerOnly(mode: Int, isDirectory: Boolean): Boolean {
+        val permissions = mode and 0x1FF
+        if (permissions and 0x3F != 0) return false
+        if (permissions and 0x180 != 0x180) return false
+        return !isDirectory || permissions and 0x40 != 0
+    }
+
+    /** Re-walks the staged tree and fails if any entry is not owner-only. */
+    fun verifyOwnerOnly(extractDir: Path, packageName: String): StagingVerifyResult {
+        val tree = verifyTree(extractDir, packageName, expected = null)
+        if (!tree.ok) return tree
+        for (entry in tree.entries) {
+            if (!isOwnerOnly(entry.mode, entry.isDirectory)) {
+                return StagingVerifyResult(
+                    false,
+                    "Staged entry ${entry.relativePath} is not owner-only.",
+                    tree.entries,
+                    tree.fileBytes,
+                )
+            }
+        }
+        return tree
     }
 
     private fun unixAttribute(path: Path, name: String): Int? = try {

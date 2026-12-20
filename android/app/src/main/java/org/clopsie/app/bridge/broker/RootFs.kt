@@ -153,8 +153,37 @@ class RootFs(private val executor: CommandExecutor) {
         }
     }
 
-    fun chcon(context: String, path: String, recursive: Boolean = false): Boolean =
-        run(CommandBuilders.chcon(context, path, recursive)).isSuccess
+    fun chcon(context: String, path: String, recursive: Boolean = false, timeoutMs: Long = 20_000): Boolean =
+        run(CommandBuilders.chcon(context, path, recursive), timeoutMs).isSuccess
+
+    /**
+     * Clamps every entry under [path] to owner-only modes after extraction:
+     * directories 0700, files 0600 (0700 when the archive marked them
+     * executable). Archive-chosen modes can never loosen the staging tree.
+     * Fails closed on links, special files, or any chmod error.
+     */
+    fun normalizeStagingModes(path: String): Boolean {
+        val root = lstat(path) ?: return false
+        return normalizeStagingEntry(path, root, depth = 0)
+    }
+
+    private fun normalizeStagingEntry(path: String, entry: RootEntry, depth: Int): Boolean {
+        if (depth > 128) return false
+        if (!entry.isDirectory && !entry.isRegular) return false
+        val mode = StagingVerifier.normalizedMode(entry.isDirectory, entry.mode)
+        try {
+            Os.chmod(path, mode)
+        } catch (_: Exception) {
+            return false
+        }
+        if (!entry.isDirectory) return true
+        for (child in list(path)) {
+            val childPath = "$path/$child"
+            val childEntry = lstat(childPath) ?: return false
+            if (!normalizeStagingEntry(childPath, childEntry, depth + 1)) return false
+        }
+        return true
+    }
 
     fun freeBytes(path: String): Long? {
         val result = run(CommandBuilders.dfDataKilobytes())

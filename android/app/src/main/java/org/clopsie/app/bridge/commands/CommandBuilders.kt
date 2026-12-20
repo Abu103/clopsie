@@ -575,13 +575,18 @@ object CommandBuilders {
     fun tarExtractGzip(archive: String, destinationDir: String): List<String> {
         requireTempPath(archive)
         requireTempPath(destinationDir)
+        // Never let the archive choose owners or SELinux labels: the broker
+        // rewrites both in staging and verifies them before the swap. Android's
+        // toybox tar spells "--no-same-owner" as "-o" (Ignore owner); the long
+        // option is not supported there, and GNU tar means the same with -o on
+        // extraction.
         return listOf(
             BIN_TAR,
+            "-o",
             "-xzf",
             archive,
             "-C",
             destinationDir,
-            "--selinux",
             "--numeric-owner",
         )
     }

@@ -68,6 +68,28 @@ class RedactorTest {
     }
 
     @Test
+    fun redactsCloudPatNpmHfTelegramAndLongHexShapes() {
+        val cases = listOf(
+            "aws AKIAIOSFODNN7EXAMPLE" to "AKIAIOSFODNN7EXAMPLE",
+            "github github_pat_11AAAfakefakefake_0123456789abcdefghij" to
+                "github_pat_11AAAfakefakefake_0123456789abcdefghij",
+            "npm npm_0123456789abcdefghijklmnopqrstuvwxyz" to
+                "npm_0123456789abcdefghijklmnopqrstuvwxyz",
+            "hf hf_0123456789abcdefghijklmnopqrstuvwxyz" to
+                "hf_0123456789abcdefghijklmnopqrstuvwxyz",
+            "telegram 123456789:AAHfakeTokenForTestsOnly_0123456789" to
+                "123456789:AAHfakeTokenForTestsOnly_0123456789",
+            "hex 0123456789abcdef0123456789abcdef0123456789abcdef" to
+                "0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        for ((input, secret) in cases) {
+            val result = Redactor.redactLine(input)
+            assertFalse("leaked $secret in ${result.text}", result.text.contains(secret))
+            assertTrue("expected redaction in ${result.text}", result.text.contains("[redacted]"))
+        }
+    }
+
+    @Test
     fun statefulPemBlocksAndNfkcAreHandled() {
         val redactor = Redactor()
         val begin = redactor.redactLine("-----BEGIN PRIVATE KEY-----")
