@@ -2,6 +2,7 @@ package org.clopsie.app.agentbridge
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -138,5 +139,15 @@ class BridgeScreenshotPipelineTest {
         assertEquals(5, BridgeScreenshotLadder.effectiveStreamFps(5))
         assertEquals(3, BridgeScreenshotLadder.effectiveStreamFps(3))
         assertEquals(1, BridgeScreenshotLadder.effectiveStreamFps(1))
+    }
+
+    @Test
+    fun frameFingerprintIsStableForEqualBytesAndDiffersForChangedBytes() {
+        val first = FakeJpegEncoder.jpegBytes(64)
+        val same = FakeJpegEncoder.jpegBytes(64)
+        val changed = same.copyOf().also { it[10] = (it[10] + 1).toByte() }
+        assertEquals(FrameFingerprint.of(first), FrameFingerprint.of(same))
+        assertNotEquals(FrameFingerprint.of(first), FrameFingerprint.of(changed))
+        assertEquals(FrameFingerprint.of(ByteArray(0)), FrameFingerprint.of(ByteArray(0)))
     }
 }

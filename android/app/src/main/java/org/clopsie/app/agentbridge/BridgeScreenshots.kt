@@ -107,3 +107,22 @@ class IntervalRateLimiter(private val minIntervalMs: Long) {
         return true
     }
 }
+
+/**
+ * 64-bit FNV-1a over encoded frame bytes: the stream resends a frame only when
+ * its fingerprint changes. A hash instead of the bytes keeps the retained
+ * memory at eight bytes, far under the design's one-frame budget.
+ */
+object FrameFingerprint {
+    private const val FNV_OFFSET_BASIS = -0x340d631b7bdddcdbL // 0xcbf29ce484222325
+    private const val FNV_PRIME = 0x100000001b3L // 1099511628211
+
+    fun of(bytes: ByteArray): Long {
+        var hash = FNV_OFFSET_BASIS
+        for (byte in bytes) {
+            hash = hash xor (byte.toLong() and 0xFFL)
+            hash *= FNV_PRIME
+        }
+        return hash
+    }
+}

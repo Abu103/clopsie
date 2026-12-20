@@ -4,6 +4,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.util.Base64
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -99,6 +100,14 @@ class BridgeSession(
     private val advertised: Set<String> = advertisedCapabilities.toSet()
     private val lock = Any()
     private val fifo = ArrayBlockingQueue<JsonValue.Obj>(OUTBOUND_QUEUE_CAPACITY)
+
+    /**
+     * Wakes the sender when the FIFO or the screenshot slot gains work, so a
+     * slotted frame leaves immediately instead of waiting out a poll timeout.
+     * Only a hint: the sender re-checks both under [lock], so a lost permit
+     * costs one bounded wait, never a dropped frame.
+     */
+    private val senderWake = Semaphore(0)
     private val seqCounter = AtomicLong(0)
     private val allocator = RefAllocator()
     private val differ = SnapshotDiffer()
@@ -311,8 +320,16 @@ class BridgeSession(
     }
 
     private fun handleCapture(capture: CaptureMessage) {
+        if (!subscribed) {
+            // The subscription is the session's consent to be observed: refuse
+            // before the rate limit and before the runtime's capture queue sees
+            // it. The correlation id is in the message because the error frame
+            // has no captureId field.
+            sendError(BridgeErrorCodes.BUSY, "capture ${capture.id} refused: subscribe before sending captures")
+            return
+        }
         if (!captureLimiter.tryAcquire(clock())) {
-            sendError(BridgeErrorCodes.BUSY, "the capture rate limit is two per second")
+            sendError(BridgeErrorCodes.BUSY, "capture ${capture.id} refused: the capture rate limit is two per second")
             return
         }
         // The captureId echo is gated on the peer's capture-id capability by the
@@ -348,12 +365,17 @@ class BridgeSession(
         try {
             while (running.get()) {
                 checkPingWatchdog(clock())
-                val item = fifo.poll(1L, TimeUnit.SECONDS)
+                val item = fifo.poll()
                 if (item != null) {
                     writeFrame(item)
                     continue
                 }
                 takeScreenshotSlot()
+                // Wait for new outbound work instead of polling: enqueue APIs and
+                // offerScreenshot release a permit. The bounded wait keeps the
+                // ping watchdog ticking on an idle connection.
+                senderWake.tryAcquire(SENDER_WAIT_MS, TimeUnit.MILLISECONDS)
+                senderWake.drainPermits()
             }
         } catch (_: java.io.IOException) {
             // The socket is gone; the read loop reports and closes the session.
@@ -470,6 +492,7 @@ class BridgeSession(
                 return@synchronized BridgePublishOutcome.NO_ROOM
             }
             allocator.commit(assigned, seq)
+            wakeSender()
             BridgePublishOutcome.EMITTED
         }
     }
@@ -486,6 +509,7 @@ class BridgeSession(
             val detail = buildJson { put("title", title) }
             val encoded = encodeMessage(EventMessage(seq, timestamp, "window", packageName, detail))
             if (fifo.offer(encoded)) {
+                wakeSender()
                 true
             } else {
                 droppedEvents++
@@ -501,6 +525,13 @@ class BridgeSession(
         val slot = ScreenshotSlot(bytes, width, height, captureId)
         val previous = screenshotSlot.getAndSet(slot)
         if (previous != null) droppedScreenshots++
+        // Wake the sender now: the slotted frame must leave without waiting out
+        // the sender's bounded idle wait (design section 4 screenshot budget).
+        wakeSender()
+    }
+
+    private fun wakeSender() {
+        senderWake.release()
     }
 
     /** Deliver one action result (exactly one per action id); control frames are never dropped. */
@@ -521,8 +552,11 @@ class BridgeSession(
     }
 
     /** Answer one on-demand capture with an error frame (secure_window, unavailable, busy). */
-    fun answerCaptureFailure(code: String, message: String) {
-        sendError(code, message)
+    fun answerCaptureFailure(captureId: String?, code: String, message: String) {
+        // The error frame has no captureId field, so the id goes in the message:
+        // the PC can then match the refusal to its in-flight capture.
+        val correlated = if (captureId != null) "capture $captureId: $message" else message
+        sendError(code, correlated)
     }
 
     private fun sendError(code: String, message: String) {
@@ -534,7 +568,9 @@ class BridgeSession(
         if (!running.get()) return false
         val encoded = encodeMessage(message)
         return try {
-            fifo.offer(encoded, CONTROL_ENQUEUE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            val offered = fifo.offer(encoded, CONTROL_ENQUEUE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            if (offered) wakeSender()
+            offered
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             false
@@ -563,6 +599,9 @@ class BridgeSession(
         const val REPEAT_SUBSCRIBE_MIN_INTERVAL_MS = 1_000L
         const val ON_DEMAND_CAPTURE_MIN_INTERVAL_MS = 500L
         const val ACTION_MIN_INTERVAL_MS = 100L
+
+        /** Bounded sender wait; also the ping-watchdog tick on an idle connection. */
+        const val SENDER_WAIT_MS = 250L
         private const val CLOSE_JOIN_TIMEOUT_MS = 3_000L
         private val THREAD_COUNTER = AtomicInteger()
     }
