@@ -519,15 +519,29 @@ class BridgeSession(
         }
     }
 
-    /** Latest-wins screenshot slot; replaced frames are counted, never queued. */
+    /**
+     * Latest-wins screenshot slot; replaced frames are counted, never queued.
+     * A capture answer (a frame carrying its captureId) is never replaced by
+     * an uncorrelated stream frame: the PC is waiting on that exact id, and a
+     * stream frame is expendable by design.
+     */
     fun offerScreenshot(bytes: ByteArray, width: Int, height: Int, captureId: String?) {
         if (!running.get()) return
         val slot = ScreenshotSlot(bytes, width, height, captureId)
-        val previous = screenshotSlot.getAndSet(slot)
-        if (previous != null) droppedScreenshots++
-        // Wake the sender now: the slotted frame must leave without waiting out
-        // the sender's bounded idle wait (design section 4 screenshot budget).
-        wakeSender()
+        while (true) {
+            val current = screenshotSlot.get()
+            if (current != null && current.captureId != null && captureId == null) {
+                droppedScreenshots++
+                return
+            }
+            if (screenshotSlot.compareAndSet(current, slot)) {
+                if (current != null) droppedScreenshots++
+                // Wake the sender now: the slotted frame must leave without waiting out
+                // the sender's bounded idle wait (design section 4 screenshot budget).
+                wakeSender()
+                return
+            }
+        }
     }
 
     private fun wakeSender() {

@@ -624,6 +624,32 @@ class BridgeSessionLoopbackTest {
         }
     }
 
+    @Test
+    fun aPendingCaptureAnswerIsNeverReplacedByAStreamFrame() {
+        val (fixture, _) = subscribedFixture()
+        try {
+            val lock = outboundLock(fixture.session)
+            synchronized(lock) {
+                // The sender cannot take the slot here: offer the correlated
+                // capture answer, then a stream frame. Latest-wins must not
+                // drop the answer the PC is waiting on.
+                fixture.session.offerScreenshot(FakeJpegEncoder.jpegBytes(1_000), 720, 1_600, "cap-keep")
+                fixture.session.offerScreenshot(FakeJpegEncoder.jpegBytes(2_000), 720, 1_600, null)
+            }
+            val shot = fixture.pc.nextScreenshot()
+            assertNotNull("the capture answer is sent", shot)
+            assertEquals("the capture answer must survive a stream frame", "cap-keep", shot!!.captureId)
+            // Streaming continues after the capture answer is on the wire.
+            fixture.session.offerScreenshot(FakeJpegEncoder.jpegBytes(2_000), 720, 1_600, null)
+            val streamed = fixture.pc.nextScreenshot()
+            assertNotNull("the next stream frame is sent", streamed)
+            assertNull(streamed!!.captureId)
+            assertEquals("the replaced stream frame is counted", 1, fixture.session.droppedScreenshots)
+        } finally {
+            fixture.close()
+        }
+    }
+
     /**
      * The session's private outbound ordering lock. Holding it from the test
      * forces the interleaving where a snapshot is enqueued between the
