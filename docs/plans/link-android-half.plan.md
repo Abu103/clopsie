@@ -653,7 +653,9 @@ pendingForPeer.forEach { offerBroker.cancel(it.transferId) }
 - **ACTION**: Create `link/LinkSasConfirmation.kt`.
 - **IMPLEMENT**:
 ```kotlin
-const val SAS_CONFIRM_TIMEOUT_MS = 12_000L
+// Parent decision (2026-12-20): 105 s sits under the 120 s interactive
+// pairing windows merged in #40, leaving 15 s for the confirm/reject round trip.
+const val SAS_CONFIRM_TIMEOUT_MS = 105_000L
 
 @Immutable
 data class PendingSasConfirmation(
@@ -726,8 +728,9 @@ if (!sasConfirmed) {
 - **MIRROR**: the existing verify-failure branch (`LinkServer.kt:358-363`).
 - **GOTCHA**: set `pairingAttemptId = null` after `failPairingAttempt`, or the
   `finally` aborts the attempt that was just counted. The callback runs on the
-  session thread and may block for up to 12 s; the 30 s confirm window and the
-  60 s gate deadline both still bound it.
+  session thread and may block for up to 105 s. Task 3.7 raises Android's own
+  pairing windows to 120 s (matching #40) and the gate attempt deadline to
+  135 s, so the dialog always resolves before either bound.
 - **VALIDATE**: loopback cases 2-4.
 
 #### Task 3.4: Runtime wiring and copy
@@ -762,7 +765,7 @@ if (!sasConfirmed) {
     `letterSpacing = 6.sp`, grouped `123 456` for display, with
     `contentDescription = "Confirmation number 123456"` (ungrouped);
     countdown leaf `"Pairing is cancelled if you do nothing in <duration>."`;
-    threshold announcer at 10 s and 5 s only.
+    threshold announcer at 60 s, 30 s and 10 s only.
   - Buttons: `TextButton("Don't match")` `testTag("sas_reject")` ->
     `resolve(false)`; `Button("Numbers match")` `testTag("sas_confirm")` ->
     `resolve(true)`.
@@ -773,8 +776,8 @@ if (!sasConfirmed) {
 - **MIRROR**: `COUNTDOWN_LEAF`; `PairingCard` code style
   (`LinkScreen.kt:672-680`).
 - **GOTCHA**: back and outside tap mean "do not confirm" - there is no safe
-  "later" for a 12 s window. Announce at 10/5 s only; the countdown is not the
-  live region.
+  "later" for a 105 s window. Announce at 60/30/10 s only; the countdown is not
+  the live region.
 - **VALIDATE**: proof step 5 and 8.
 
 #### Task 3.6: Pairing tests
@@ -787,6 +790,23 @@ if (!sasConfirmed) {
   not wait for a timeout. Always `fixture.close()` in `finally` to avoid the
   known teardown flake.
 - **VALIDATE**: CI, all loopback cases.
+
+#### Task 3.7: Align Android pairing windows with #40
+- **ACTION**: `android/app/src/main/java/org/clopsie/app/link/LinkClient.kt:777`,
+  `LinkServer.kt:550`, `LinkPairingGate.kt:133`.
+- **IMPLEMENT**: raise `PAIRING_TIMEOUT_MS` 15_000 -> 120_000 and
+  `PAIRING_WINDOW_MS` 30_000 -> 120_000; raise
+  `DEFAULT_ATTEMPT_DEADLINE_MS` 60_000 -> 135_000 so a pending attempt is not
+  marked stale while a 105 s dialog is still open. Non-interactive behaviour is
+  unchanged because these are upper bounds, not delays.
+- **MIRROR**: `packages/link-core/src/node.ts`
+  `LINK_INTERACTIVE_PAIRING_TIMEOUT_MS = 120_000` (merged in #40).
+- **GOTCHA**: the gate's stale-attempt recovery is what made a 60 s deadline
+  safe; keeping it below the dialog would let a second pairing attempt start
+  and count against the same source while the first dialog is open.
+- **VALIDATE**: unit test pins all three constants and that an explicit attempt
+  deadline still overrides; loopback delayed-confirm case at 90 s succeeds;
+  non-interactive pairing still times out at its existing value.
 
 ### Phase 4 - A03 device proof (P4, no code)
 
@@ -844,6 +864,7 @@ Uninstall the test clone when done and redact identifiers in screenshots.
 | `LinkOfferPromptTest.kt` (new) | target is earliest deadline; snoozed earliest yields the next; all snoozed -> null; empty -> null; prune drops resolved ids; banner only when the oldest is snoozed; countdown wording at 61 s / 30 s / 29 s / 0; announcement bands at 61/60/31/30/11/10 s and null elsewhere | unit |
 | `LinkOfferNotificationTest.kt` (new) | plan posts only newly admitted ids; cancels only departed ids; ids are stable and never 2001; duplicate current ids post once; title/text for file and bundle-member; sanitizer strips newlines/control chars, collapses spaces, keeps emoji whole and caps at 80 code points | unit |
 | `LinkSasConfirmationTest.kt` (new) | resolve(true/false) unblocks `confirm` with that value and publishes/clears via `onPending`; timeout returns false (injected short timeout); a second concurrent `confirm` returns false immediately; stale id resolve returns false; `cancelAll` unblocks with false; id never reused | unit |
+| `LinkPairingWindowTest.kt` (new) | `PAIRING_TIMEOUT_MS` and `PAIRING_WINDOW_MS` are 120_000, gate deadline 135_000, explicit deadline overrides, 105 s SAS budget is below both windows | unit |
 | `LinkPairingLoopbackTest.kt` (extend) | (1) client declines: throws "SAS not confirmed", neither store persists, host invite not consumed; (2) host declines: client gets the SAS reject, neither store persists, `failedAttempts == 1`, the same code succeeds on retry; (3) both confirm: existing happy-path assertions plus `confirmCalls == 1` per role; (4) timeout via a short-timeout broker: same as decline for both roles, no hang; (5) `expectedSas` mismatch aborts before the hook (invocation count 0); (6) wrong code still persists nothing | integration |
 | Existing suites | `LinkPairingGateTest`, `LinkTransferTest`, `LinkProtocolTest`, `LinkConformanceTest`, `LinkScoringTest`, `LinkStoreTest`, `LinkCryptoTest`, `PairingQrTest`, `LinkAdbCandidateTest`, `LinkAdbDiagnosticsTest`, `LinkServiceTimeoutTest` stay green unchanged | regression |
 
@@ -856,7 +877,7 @@ Uninstall the test clone when done and redact identifiers in screenshots.
 - [ ] Service stopped or six-hour timeout -> every offer notification cancelled, brokers released
 - [ ] Peer forgotten while its offer dialog is open -> offer resolved false, notification cancelled
 - [ ] Notification permission denied -> no crash, in-app surfaces still work
-- [ ] SAS dialog open when the app is backgrounded -> 12 s timeout rejects (host) / aborts locally (client)
+- [ ] SAS dialog open when the app is backgrounded -> 105 s timeout rejects (host) / aborts locally (client)
 - [ ] Second pairing attempt while a SAS dialog is pending -> broker returns false immediately
 - [ ] Stale SAS resolve (dialog from a previous attempt) -> returns false, changes nothing
 
@@ -904,7 +925,7 @@ required by this change (run it anyway if a workflow file ever changes).
 
 | Risk | Likelihood | Impact | Mitigation |
 |---|---|---|---|
-| 12 s SAS budget too short for TalkBack | Medium | High | Honest countdown; test pins the value; #40 makes a deliberate raise a one-line change |
+| SAS dialog budget vs peer windows | Low | High | Decided: 105 s dialog under 120 s windows (Task 3.7), 135 s gate deadline; test pins all three |
 | Pairing thread blocked forever | Low | High | Broker timeout always completes with false; service stop/timeout cancels all |
 | SAS declines burn the invite | Medium | Medium | Dialog copy tells the user to create a new code |
 | Notification diff misses the final empty state | Medium | Medium | `onDestroy` cancels tracked ids directly |
@@ -914,9 +935,10 @@ required by this change (run it anyway if a workflow file ever changes).
 
 ## Notes and Open Decisions
 
-- **SAS timeout**: #40 merged 120 s interactive pairing windows on the TS side
-  after this spec was written. The plan keeps the spec's 12 s and pins it; the
-  parent should decide whether to raise it. This is the top open question.
+- **SAS timeout (decided 2026-12-20)**: #40 merged 120 s interactive pairing
+  windows on the TS side. Parent decision: `SAS_CONFIRM_TIMEOUT_MS` is 105 s
+  and Task 3.7 raises Android's own client/server windows to 120 s and the gate
+  attempt deadline to 135 s. No longer open.
 - **Pairing card copy**: the spec asks for "was confirmed with <peerName>", but
   the state deliberately has no peer field for the SAS. The plan puts the
   digits in the card ("Last pairing SAS <digits> was confirmed.") and the peer

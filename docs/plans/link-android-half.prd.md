@@ -73,7 +73,7 @@ tests show zero peer persistence on SAS decline or timeout.
 | Existing #33 bounds changed | 0 | constants diff plus existing suites green |
 | TalkBack traversal | title, name, merged meta, countdown thresholds, Reject before Accept; no per-second announcement | A03 proof step 8 |
 | Snooze never extends a deadline | `expiresAtMs` unchanged after snooze | unit test plus proof step 2 |
-| Pairing windows respected | SAS confirm fits the peer's wait on every role | 12 s constant test plus proof step 5 |
+| Pairing windows respected | SAS confirm fits the peer's wait on every role | 105 s dialog under 120 s windows, 135 s gate deadline; constant test plus proof step 5 |
 
 ## Scope
 
@@ -105,12 +105,11 @@ confirm dialog gating both pairing roles; P4 A03 device proof.
 
 ## Open Questions
 
-- [ ] **SAS budget**: the spec pins `SAS_CONFIRM_TIMEOUT_MS = 12_000` against
-  15 s peer windows, but #40 has since merged 120 s interactive pairing windows
-  on the TS side (`packages/link-core/src/node.ts`,
-  `LINK_INTERACTIVE_PAIRING_TIMEOUT_MS`). Keep 12 s or raise it? TBD - needs
-  validation via reading `node.ts` and the CLI pairing prompt, then a parent
-  decision. The plan pins 12 s per the merged spec until decided.
+- [x] **SAS budget (decided 2026-12-20)**: #40 merged 120 s interactive pairing
+  windows on the TS side (`LINK_INTERACTIVE_PAIRING_TIMEOUT_MS`). Parent
+  decision: raise the SAS dialog budget to 105 s, raise Android's own client
+  and server pairing windows to 120 s, and raise the gate attempt deadline to
+  135 s (plan Task 3.7).
 - [ ] Do the offer section's Accept/Reject buttons stay now that the dialog
   exists? TBD - needs validation via proof steps 1-2 (the spec's ponytail audit
   says removing them is a safe simplification).
@@ -127,7 +126,7 @@ confirm dialog gating both pairing roles; P4 A03 device proof.
 
 | Risk | Likelihood | Impact | Mitigation |
 |---|---|---|---|
-| 12 s SAS budget is tight for TalkBack users | Medium | High | Honest countdown; #40 makes raising the constant viable; a test pins the current value |
+| SAS dialog budget vs peer windows | Low | High | Decided: 105 s dialog under 120 s windows, Android windows raised to 120 s, gate deadline 135 s; tests pin all values |
 | SAS declines burn the invite (5 global, 2 per source) | Medium | Medium | Dialog copy says to create a new code; the spec flags abort-vs-count as a one-line reconsideration |
 | A blocked pairing thread never releases | Low | High | Broker timeout always completes with `false`; no UI resolve path means timeout |
 | Notification permission denied on API 33+ | Medium | Medium | Honest persistent warning; in-app dialog and section remain the fallback |
