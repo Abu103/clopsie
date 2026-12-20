@@ -135,7 +135,10 @@ object SnapshotBuilder {
                 parentIndex = parentIndex,
                 depth = depth,
                 role = roleOverride ?: mapRole(raw.className),
-                packageName = raw.packageName.ifBlank { windowPackage }.take(BridgeProtocol.MAX_PACKAGE_CHARS),
+                // The PC rejects an empty node package (closing the connection), so the
+                // snapshot-level fallback applies here too, not only to the tree field.
+                packageName = raw.packageName.ifBlank { windowPackage }.ifBlank { packageName }
+                    .take(BridgeProtocol.MAX_PACKAGE_CHARS),
                 label = mapLabel(raw, options),
                 text = mapText(raw, options),
                 bounds = raw.bounds.normalized(),
@@ -211,8 +214,10 @@ object SnapshotBuilder {
     }
 
     /**
-     * Collapses whitespace and control characters and bounds the length, mirroring
-     * `AccessibilityEventMapper.sanitizeLabel` with a configurable cap.
+     * Collapses whitespace and control characters and bounds the length to at most
+     * [maxChars] characters, mirroring `AccessibilityEventMapper.sanitizeLabel` with a
+     * configurable cap. The result is a prefix of the collapsed text (trailing
+     * whitespace trimmed), so it never exceeds the cap.
      */
     fun sanitize(raw: String?, maxChars: Int): String? {
         if (raw.isNullOrEmpty() || maxChars <= 0) return null
@@ -222,7 +227,9 @@ object SnapshotBuilder {
             if (ch.isWhitespace() || ch.code < 0x20 || ch.code == 0x7F) {
                 if (out.isNotEmpty()) pendingSpace = true
             } else {
+                // A pending space only fits together with the character after it.
                 if (pendingSpace) {
+                    if (out.length + 1 >= maxChars) break
                     out.append(' ')
                     pendingSpace = false
                 }
