@@ -376,18 +376,18 @@ class BridgeSessionLoopbackTest {
         val (fixture, host) = subscribedFixture(clock)
         val pump = ActionPump(host, windows)
         try {
-            repeat(3) { index ->
+            // One action at a time so the 10/s limiter sees a deterministic
+            // interval: the clock advances only after the previous result.
+            val results = (0 until 3).map { index ->
                 clock.advance(150)
                 fixture.pc.send(ActionMessage("a$index", "tap", x = 100 + index, y = 200))
-            }
-            val results = (0 until 3).map { index ->
                 fixture.pc.nextMatching { it is ActionResultMessage && it.id == "a$index" } as? ActionResultMessage
                     ?: fail("missing action result a$index")
             }
             assertEquals(listOf("a0", "a1", "a2"), results.map { it.id })
             assertTrue(results.all { it.ok })
             assertTrue(results.all { it.elapsedMs == 7L })
-            assertEquals(3, windows.pressCalls.size)
+            assertTrue("presses were not recorded", waitUntil { windows.pressCalls.size == 3 })
             assertEquals(listOf(100 to 200, 101 to 200, 102 to 200), windows.pressCalls)
             assertTrue(fixture.pc.validationErrors.isEmpty())
         } finally {
