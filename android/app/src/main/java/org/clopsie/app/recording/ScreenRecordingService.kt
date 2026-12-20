@@ -34,6 +34,7 @@ import org.clopsie.app.interactions.InteractionCaptureSession
 import org.clopsie.app.interactions.InteractionEvent
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.concurrent.thread
 
 /**
@@ -66,8 +67,10 @@ class ScreenRecordingService : Service() {
     private var interactions: List<InteractionEvent> = emptyList()
     private var interactionGaps: List<String> = emptyList()
     private val captureLock = Any()
-    private val captureEvents = ArrayList<CaptureEvent>()
-    private val warnings = ArrayList<String>()
+    // Written on main (display listener, projection callback) and read by the
+    // teardown worker: copy-on-write keeps the snapshot race-free.
+    private val captureEvents = CopyOnWriteArrayList<CaptureEvent>()
+    private val warnings = CopyOnWriteArrayList<String>()
 
     @Volatile
     private var finishing = false
