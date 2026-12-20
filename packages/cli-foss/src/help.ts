@@ -1,6 +1,7 @@
 import { LINK_ADB_REVERSE_PORT, LINK_DEFAULT_PORT } from "@clopsie/link-core";
+import { BRIDGE_DEFAULT_PORT } from "./bridge/constants.js";
 
-export type HelpTopic = "ai" | "link";
+export type HelpTopic = "ai" | "link" | "bridge";
 
 export const VERSION = "0.1.0";
 
@@ -12,6 +13,7 @@ Usage:
   clopsie record [options]
   clopsie ai <command> [options]
   clopsie link <command> [options]
+  clopsie bridge <command> [options]
   clopsie --help | --version
 
 Record options:
@@ -44,6 +46,11 @@ Link commands:
   clopsie link pull --to <device> [--latest|--all] [--transport auto|adb|lan] [--timeout-ms <ms>] [--auto-accept] [--max-transfer-bytes <bytes>] [--max-pending-offers <n>]
   clopsie link text <message> --to <device> [--transport auto|adb|lan]
   Pull in Link v1 is peer-initiated; see clopsie link --help for the limitation.
+
+Bridge commands:
+  clopsie bridge setup --serial <adb-serial> --apk <path> [options]
+  clopsie bridge status --serial <adb-serial> [--json]
+  Express setup over ADB: install, grant, accessibility, tunnels, pairing, health.
 
 No account, telemetry, upload, payment, or Clipy server is used.
 AI provider requests and Link transfers happen only on explicit user action.
@@ -169,7 +176,62 @@ Link v1 pull limitation:
 Transport, pairing, and transfers come from @clopsie/link-core.
 No telemetry, ads, or Clopsie-hosted service is used.`;
 
+export const BRIDGE_HELP = `clopsie ${VERSION} bridge - make one phone ready for the Agent Bridge over ADB
+
+Usage:
+  clopsie bridge setup --serial <adb-serial> --apk <path> [options]
+  clopsie bridge setup --serial <adb-serial> --skip-install [--pair-code <code>] [options]
+  clopsie bridge status --serial <adb-serial> [--bridge-port ${BRIDGE_DEFAULT_PORT}] [--json]
+
+Setup steps, each safe to re-run:
+  1. adb and device: adb is available, the serial is listed as "device", Android 8.0+ (SDK 26+)
+  2. install or update: adb -s <serial> install -r <apk>; no download and no other source
+  3. grant: pm grant org.clopsie.app android.permission.WRITE_SECURE_SETTINGS (best effort)
+  4. accessibility: add org.clopsie.app/...InteractionAccessibilityService to the
+     secure setting enabled_accessibility_services and set accessibility_enabled to 1
+  5. tunnels: adb forward tcp:0 tcp:${BRIDGE_DEFAULT_PORT} for the bridge and
+     adb reverse tcp:${LINK_ADB_REVERSE_PORT} tcp:${LINK_DEFAULT_PORT} for phone-to-PC Link transfers
+  6. pair over ADB with the existing clopsie link pair client flow
+  7. health: package, accessibility, service, forward, listener, pairing, reverse tunnel
+
+Options:
+  --serial <s>          ADB serial (required; take it from adb devices)
+  --apk <path>          Clopsie APK to install or update (required unless --skip-install)
+  --port <number>       Phone Link TLS port (default: ${LINK_DEFAULT_PORT})
+  --bridge-port <n>     Phone Agent Bridge port (default: ${BRIDGE_DEFAULT_PORT})
+  --reverse-port <n>    Phone-side ADB reverse port (default: ${LINK_ADB_REVERSE_PORT})
+  --pair-code <code>    One-time code from the phone (never printed or logged)
+  --qr <payload>        In-app Link QR payload instead of a code
+  --fingerprint <sha>   Expected phone certificate fingerprint (64 hex chars)
+  --sas [<digits>]      Compare the 6-digit SAS; a mismatch aborts before saving the peer
+  --skip-install | --skip-grant | --skip-accessibility | --skip-tunnel | --skip-pair
+  --no-reverse          Do not create the phone-to-PC reverse tunnel
+  --state-dir <dir>     Link state dir (default: CLOPSIE_LINK_STATE_DIR or ~/.clopsie/link)
+  --timeout-ms <ms>     Timeout for adb and pairing calls
+  --dry-run             Read the device and print planned commands; change nothing
+  --json                Machine-readable report
+
+Restore on failure:
+  Before changing accessibility, setup reads enabled_accessibility_services and
+  accessibility_enabled. If a later step fails, both are written back exactly as
+  they were (or deleted again when they were unset). A re-run is safe.
+
+Human steps the CLI cannot do:
+  The bridge listener cannot be started over adb: AgentBridgeService is not
+  exported and Android starts it only from the Clopsie Settings toggle. When
+  health reports it missing, setup prints the exact phone steps and the command
+  to re-check with bridge status.
+
+Secrets:
+  The pairing code and QR secret stay in memory. They are never printed, written
+  to JSON output, or stored. SAS digits are shown for comparison only and are
+  left out of JSON output.
+
+Exit codes:
+  0 ready, 1 setup step failed (nothing left half-changed), 2 setup ran but the
+  bridge is not ready yet (health needs a human step).`;
+
 export function renderHelp(topic?: HelpTopic): string {
-  const body = topic === "ai" ? AI_HELP : topic === "link" ? LINK_HELP : GLOBAL_HELP;
+  const body = topic === "ai" ? AI_HELP : topic === "link" ? LINK_HELP : topic === "bridge" ? BRIDGE_HELP : GLOBAL_HELP;
   return `${body}\n`;
 }

@@ -1,11 +1,19 @@
-import { LINK_DEFAULT_PORT, isValidFingerprint, parseManualEndpoint, type TransportPreference } from "@clopsie/link-core";
+import {
+  ADB_SERIAL_MAX_LENGTH,
+  LINK_ADB_REVERSE_PORT,
+  LINK_DEFAULT_PORT,
+  isValidFingerprint,
+  parseManualEndpoint,
+  type TransportPreference,
+} from "@clopsie/link-core";
 import { parseHeaderArgument } from "./ai/config.js";
 import { analysisFormatForPath, ANALYSIS_FORMAT_ERROR } from "./ai/input.js";
+import { BRIDGE_DEFAULT_PORT } from "./bridge/constants.js";
 
 export type { TransportPreference };
 
 export type Command =
-  | { kind: "help"; topic?: "ai" | "link" }
+  | { kind: "help"; topic?: "ai" | "link" | "bridge" }
   | { kind: "version" }
   | { kind: "doctor"; json: boolean }
   | { kind: "sources"; json: boolean }
@@ -20,7 +28,8 @@ export type Command =
       json: boolean;
     }
   | AiCommand
-  | LinkCommand;
+  | LinkCommand
+  | BridgeCommand;
 
 export type AiCommand =
   | { kind: "ai"; action: "providers"; search?: string; json: boolean }
@@ -158,6 +167,49 @@ export type LinkCommand =
       stateDir?: string;
       reversePort?: number;
     };
+
+/** Fixed ports used by `clopsie bridge setup`; all can be overridden by flags. */
+export interface BridgePorts {
+  linkPort: number;
+  bridgePort: number;
+  reversePort: number;
+}
+
+export interface BridgeSkip {
+  install: boolean;
+  grant: boolean;
+  accessibility: boolean;
+  tunnel: boolean;
+  pair: boolean;
+}
+
+export interface BridgeSetupCommand extends BridgePorts {
+  kind: "bridge";
+  action: "setup";
+  serial: string;
+  apk?: string;
+  reverse: boolean;
+  skip: BridgeSkip;
+  pairCode?: string;
+  qr?: string;
+  fingerprint?: string;
+  sas?: boolean | string;
+  stateDir?: string;
+  timeoutMs?: number;
+  dryRun: boolean;
+  json: boolean;
+}
+
+export interface BridgeStatusCommand extends BridgePorts {
+  kind: "bridge";
+  action: "status";
+  serial: string;
+  stateDir?: string;
+  timeoutMs?: number;
+  json: boolean;
+}
+
+export type BridgeCommand = BridgeSetupCommand | BridgeStatusCommand;
 
 const HELP_FLAGS = new Set(["--help", "-h"]);
 const VERSION_FLAGS = new Set(["--version", "-v"]);
@@ -398,12 +450,13 @@ function receiveOptions(scanned: ScannedLinkArgs): {
   };
 }
 
-function parsePairArgs(rest: string[]): Command {
+/** Normalize `--sas` and `--qr <payload>` forms shared by link pair and bridge setup. */
+function normalizePairingArgs(args: string[]): string[] {
   const normalized: string[] = [];
-  for (let i = 0; i < rest.length; i += 1) {
-    const arg = rest[i];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
     if (arg === "--qr") {
-      const next = rest[i + 1];
+      const next = args[i + 1];
       if (
         next !== undefined &&
         !next.startsWith("-") &&
@@ -417,7 +470,7 @@ function parsePairArgs(rest: string[]): Command {
     } else if (arg.startsWith("--qr=")) {
       normalized.push("--qr-payload", arg.slice("--qr=".length));
     } else if (arg === "--sas") {
-      const next = rest[i + 1];
+      const next = args[i + 1];
       if (next !== undefined && !next.startsWith("-")) {
         if (!/^\d{6}$/.test(next)) {
           throw new Error("--sas must be a 6-digit numeric SAS");
@@ -437,6 +490,11 @@ function parsePairArgs(rest: string[]): Command {
       normalized.push(arg);
     }
   }
+  return normalized;
+}
+
+function parsePairArgs(rest: string[]): Command {
+  const normalized = normalizePairingArgs(rest);
   const scanned = scanLinkArgs(
     normalized,
     [
@@ -788,11 +846,165 @@ function parseLinkArgs(args: string[]): Command {
   throw new Error(`unknown link command: ${action}`);
 }
 
+/**
+ * Validate an ADB serial before it becomes the token after `-s`.
+ * Mirrors the rules link-core applies (MAX length, no leading dash, no spaces or
+ * control characters) so the CLI fails with the same clear message.
+ */
+function adbSerial(raw: string): string {
+  if (raw.length === 0 || raw.length > ADB_SERIAL_MAX_LENGTH) {
+    throw new Error(`--serial must be a non-empty string of at most ${ADB_SERIAL_MAX_LENGTH} characters`);
+  }
+  if (raw.startsWith("-")) {
+    throw new Error("--serial must not start with '-' (it would parse as an adb option)");
+  }
+  if (/[\s\u0000-\u001f\u007f-\u009f]/.test(raw)) {
+    throw new Error("--serial must not contain whitespace or control characters");
+  }
+  return raw;
+}
+
+function bridgePorts(scanned: ScannedLinkArgs): BridgePorts {
+  const linkRaw = lastValue(scanned, "--port");
+  const bridgeRaw = lastValue(scanned, "--bridge-port");
+  const reverseRaw = lastValue(scanned, "--reverse-port");
+  return {
+    linkPort: linkRaw === undefined ? LINK_DEFAULT_PORT : portNumber(linkRaw),
+    bridgePort: bridgeRaw === undefined ? BRIDGE_DEFAULT_PORT : portNumber(bridgeRaw, "--bridge-port"),
+    reversePort: reverseRaw === undefined ? LINK_ADB_REVERSE_PORT : portNumber(reverseRaw, "--reverse-port"),
+  };
+}
+
+function parseBridgeArgs(args: string[]): Command {
+  if (args.length === 0) return { kind: "help", topic: "bridge" };
+  const action = args[0];
+  if (action.startsWith("-")) throw new Error(`unknown option for bridge: ${action}`);
+  const normalized = normalizePairingArgs(args.slice(1));
+
+  if (action === "setup") {
+    const scanned = scanLinkArgs(
+      normalized,
+      [
+        "--serial",
+        "--apk",
+        "--port",
+        "--bridge-port",
+        "--reverse-port",
+        "--pair-code",
+        "--qr-payload",
+        "--fingerprint",
+        "--sas-value",
+        "--state-dir",
+        "--timeout-ms",
+      ],
+      [
+        "--skip-install",
+        "--skip-grant",
+        "--skip-accessibility",
+        "--skip-tunnel",
+        "--skip-pair",
+        "--no-reverse",
+        "--dry-run",
+        "--json",
+        "--sas",
+        "--qr",
+      ],
+    );
+    requireNoPositionals(scanned, "bridge setup");
+    const serialRaw = lastValue(scanned, "--serial");
+    if (serialRaw === undefined) throw new Error("clopsie bridge setup needs --serial <adb-serial>");
+    const serial = adbSerial(serialRaw);
+
+    if (scanned.flags.has("--qr")) {
+      throw new Error("--qr needs a QR payload (run `clopsie link pair --qr` on the PC to print one)");
+    }
+    const pairCode = lastValue(scanned, "--pair-code");
+    if (pairCode !== undefined && !/^\d{4,12}$/.test(pairCode)) {
+      throw new Error("--pair-code must be the 4-12 digit code shown on the phone");
+    }
+    const qr = lastValue(scanned, "--qr-payload");
+    if (pairCode !== undefined && qr !== undefined) {
+      throw new Error("--pair-code and --qr cannot be used together");
+    }
+    const skipPair = scanned.flags.has("--skip-pair");
+    if (skipPair && (pairCode !== undefined || qr !== undefined)) {
+      throw new Error("--skip-pair cannot be combined with --pair-code or --qr");
+    }
+    const fingerprint = lastValue(scanned, "--fingerprint");
+    if (fingerprint !== undefined && !isValidFingerprint(fingerprint)) {
+      throw new Error("--fingerprint must be a 64-character hex SHA-256 fingerprint");
+    }
+    const sasFlag = scanned.flags.has("--sas");
+    const sasValue = lastValue(scanned, "--sas-value");
+    if (sasFlag && sasValue !== undefined) {
+      throw new Error("--sas cannot be combined with --sas <digits>");
+    }
+    const sas: boolean | string | undefined = sasValue ?? (sasFlag ? true : undefined);
+
+    const skipInstall = scanned.flags.has("--skip-install");
+    const apk = lastValue(scanned, "--apk");
+    if (!skipInstall && apk === undefined) {
+      throw new Error("clopsie bridge setup needs --apk <path> (or --skip-install)");
+    }
+
+    const stateDir = lastValue(scanned, "--state-dir");
+    const timeoutMs = optionalTimeout(scanned);
+    return {
+      kind: "bridge",
+      action: "setup",
+      serial,
+      ...(apk === undefined ? {} : { apk }),
+      ...bridgePorts(scanned),
+      reverse: !scanned.flags.has("--no-reverse"),
+      skip: {
+        install: skipInstall,
+        grant: scanned.flags.has("--skip-grant"),
+        accessibility: scanned.flags.has("--skip-accessibility"),
+        tunnel: scanned.flags.has("--skip-tunnel"),
+        pair: skipPair,
+      },
+      ...(pairCode === undefined ? {} : { pairCode }),
+      ...(qr === undefined ? {} : { qr }),
+      ...(fingerprint === undefined ? {} : { fingerprint }),
+      ...(sas === undefined ? {} : { sas }),
+      ...(stateDir === undefined ? {} : { stateDir }),
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      dryRun: scanned.flags.has("--dry-run"),
+      json: scanned.flags.has("--json"),
+    };
+  }
+
+  if (action === "status") {
+    const scanned = scanLinkArgs(
+      normalized,
+      ["--serial", "--port", "--bridge-port", "--reverse-port", "--state-dir", "--timeout-ms"],
+      ["--json"],
+    );
+    requireNoPositionals(scanned, "bridge status");
+    const serialRaw = lastValue(scanned, "--serial");
+    if (serialRaw === undefined) throw new Error("clopsie bridge status needs --serial <adb-serial>");
+    const serial = adbSerial(serialRaw);
+    const stateDir = lastValue(scanned, "--state-dir");
+    const timeoutMs = optionalTimeout(scanned);
+    return {
+      kind: "bridge",
+      action: "status",
+      serial,
+      ...bridgePorts(scanned),
+      ...(stateDir === undefined ? {} : { stateDir }),
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      json: scanned.flags.has("--json"),
+    };
+  }
+
+  throw new Error(`unknown bridge command: ${action}`);
+}
+
 export function parseArgs(argv: string[]): Command {
   if (argv.length === 0) return { kind: "help" };
   const first = argv[0];
   if (argv.some((arg) => HELP_FLAGS.has(arg))) {
-    if (first === "ai" || first === "link") return { kind: "help", topic: first };
+    if (first === "ai" || first === "link" || first === "bridge") return { kind: "help", topic: first };
     return { kind: "help" };
   }
   if (argv.some((arg) => VERSION_FLAGS.has(arg))) return { kind: "version" };
@@ -849,5 +1061,6 @@ export function parseArgs(argv: string[]): Command {
   }
   if (first === "ai") return parseAiArgs(argv.slice(1));
   if (first === "link") return parseLinkArgs(argv.slice(1));
+  if (first === "bridge") return parseBridgeArgs(argv.slice(1));
   throw new Error(`unknown command: ${first}`);
 }

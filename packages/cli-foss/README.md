@@ -9,6 +9,7 @@ It currently provides:
 - `clopsie record`: capture a display and optional microphone;
 - `clopsie ai`: browse the bundled models.dev catalog, configure a provider/model, test connections, and analyze visible text or AREC JSON metadata through `@clopsie/ai-catalog` adapters;
 - `clopsie link`: validate arguments for `status`, `devices`, `pair`, `listen`, `watch`, `send`, `pull`, and `text` with `--transport auto|adb|lan`;
+- `clopsie bridge`: express setup and health checks for one ADB device (`setup`, `status`);
 - local `recording.mp4`, `recording.arec`, `capture.json`, and `interactions.json` output;
 - no login, telemetry, advertising, paywall, upload, or Clipy server request.
 
@@ -49,9 +50,13 @@ clopsie link watch [--adb] [--interval-ms <ms>] [--timeout-ms <ms>] [--once] [--
 clopsie link send <path> --to <device> [--transport auto|adb|lan] [--bundle]
 clopsie link pull --to <device> [--latest|--all] [--transport auto|adb|lan] [--timeout-ms <ms>] [--out <dir>]
 clopsie link text <message> --to <device> [--transport auto|adb|lan]
+
+clopsie bridge setup --serial <adb-serial> --apk <path> [--pair-code <code>] [--dry-run] [--json]
+clopsie bridge setup --serial <adb-serial> --skip-install [options]
+clopsie bridge status --serial <adb-serial> [--json]
 ```
 
-`clopsie --help`, `clopsie ai --help`, `clopsie link --help`, `--version`, and group-level help are supported. Unknown commands and options fail with a non-zero exit code.
+`clopsie --help`, `clopsie ai --help`, `clopsie link --help`, `clopsie bridge --help`, `--version`, and group-level help are supported. Unknown commands and options fail with a non-zero exit code.
 
 ## AI commands and keys
 
@@ -102,6 +107,18 @@ powershell -NoProfile -Command "Set-NetConnectionProfile -InterfaceAlias 'Wi-Fi'
 ```
 
 Run the firewall commands in an elevated Command Prompt or PowerShell. If `netsh` or `PowerShell` are unavailable, `--explain` reports the firewall or network profile state as **unknown** instead of silently assuming it is fine.
+
+## Bridge setup over ADB
+
+`clopsie bridge setup` makes one explicitly named device ready for the Agent Bridge without manual taps. It validates the serial (non-empty, no leading `-`, no whitespace or control characters), discovers the device, checks Android 8.0+ (SDK 26+), installs or updates a local APK with `adb install -r` (never downloads one), grants `WRITE_SECURE_SETTINGS` best effort, enables `org.clopsie.app/...InteractionAccessibilityService` through `settings put secure`, sets up the ADB tunnels, pairs through the existing `clopsie link pair` client flow, and then verifies bridge health.
+
+Tunnels follow the contracts: `adb forward tcp:0 tcp:47924` for the PC-to-phone bridge path and `adb reverse tcp:47925 tcp:47923` for phone-to-PC Link transfers. `--bridge-port`, `--port`, and `--reverse-port` override each port.
+
+Re-runs are safe. Install uses `-r`, the accessibility list is de-duplicated, an existing forward to the same phone port is reused, reverse mappings are idempotent, and pairing is skipped when the Link peer store already records this serial. Before changing accessibility, setup reads `enabled_accessibility_services` and `accessibility_enabled`; if any later step fails, both are written back exactly as before (or deleted when unset), and the exit code is 1.
+
+`--dry-run` still reads the device state (so a wrong serial fails early) but every state change becomes a `planned` line and nothing is executed. `--json` prints one report object; pairing codes and QR secrets never appear in it, and SAS lines are filtered out of captured output.
+
+`clopsie bridge status` re-runs the same read-only checks: package and version, accessibility service, `AgentBridgeService` running, forward, listener TCP reachability, Link pairing, and the reverse tunnel. Exit codes: `0` ready, `1` a setup step failed, `2` setup ran but the phone still needs a human step. The bridge listener itself cannot be started over adb because `AgentBridgeService` is not exported; setup and status print the exact phone steps and the command to re-check.
 
 ## Tests
 

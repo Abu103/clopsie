@@ -9,6 +9,7 @@ import { runAiCommand } from "./ai/commands.js";
 import { redactKnownSecrets } from "./ai/redact.js";
 import { renderHelp, VERSION } from "./help.js";
 import { runLinkCommand } from "./link/commands.js";
+import { runBridgeCommand } from "./bridge/commands.js";
 
 function defaultOutput(): string {
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
@@ -127,6 +128,8 @@ export async function run(argv: string[]): Promise<number> {
         return await runAiCommand(command);
       case "link":
         return await runLinkCommand(command);
+      case "bridge":
+        return await runBridgeCommand(command);
     }
   } catch (error) {
     const raw = error instanceof Error ? error.message : String(error);
