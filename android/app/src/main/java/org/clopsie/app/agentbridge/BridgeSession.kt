@@ -1,0 +1,540 @@
+package org.clopsie.app.agentbridge
+
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.Base64
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import org.clopsie.app.core.Json
+import org.clopsie.app.core.JsonValue
+import org.clopsie.app.core.buildJson
+import org.clopsie.app.link.PairedPeer
+import kotlin.concurrent.thread
+
+/**
+ * One Agent Bridge protocol session over an established, pair-checked TLS
+ * connection, following `docs/design/agent-bridge-android.md` sections 1 and 3.
+ *
+ * Transport-agnostic on purpose: the server passes SSL socket streams, loopback
+ * tests pass in-memory pipes, so the whole protocol loop (hello negotiation,
+ * subscribe including repeats, ping watchdog, sequenced outbound FIFO, screenshot
+ * slot, action enqueue, refusal codes) is unit-testable on the JVM. TLS itself is
+ * covered by the device proof, matching the phase 1 test plan.
+ *
+ * Threading: one read thread decodes and validates frames and only enqueues;
+ * one send thread is the single socket writer and owns seq allocation and the
+ * outbound FIFO under [lock], so wire order equals seq order equals diff-base
+ * order. Sequence numbers are per connection, start at 1, and are shared across
+ * snapshot/event/screenshot.
+ */
+
+/** Runtime-side callbacks a session needs; [BridgeRuntime] implements it. */
+interface BridgeSessionHost {
+    /**
+     * Claim the single subscription slot. False means another session already
+     * holds it: the caller answers `error busy` and closes that socket.
+     */
+    fun onSessionSubscribeRequest(session: BridgeSession, subscribe: SubscribeMessage): Boolean
+
+    fun onSessionSubscribed(session: BridgeSession, subscribe: SubscribeMessage)
+    fun onSessionClosed(session: BridgeSession)
+
+    /** Enqueue for the app-wide action worker; false means the queue is full (answer busy). */
+    fun onSessionAction(session: BridgeSession, action: ActionMessage): Boolean
+
+    /** Queue one on-demand capture request (latest wins); the capture worker fulfils it. */
+    fun onSessionCapture(session: BridgeSession, captureId: String?)
+
+    /** Counts and logs only; never carries frame content. */
+    fun onSessionError(session: BridgeSession, code: String, message: String)
+}
+
+/** Socket-level control passed by the server; stream-only loopback tests pass null. */
+interface BridgeSessionControl {
+    fun setReadTimeout(timeoutMs: Int)
+    fun close()
+}
+
+/** Recoverable error frame codes (design section 1.1); distinct from action.result codes. */
+object BridgeErrorCodes {
+    const val UNPAIRED = "unpaired"
+    const val PERMISSION_DENIED = "permission_denied"
+    const val BUSY = "busy"
+    const val SECURE_WINDOW = "secure_window"
+    const val UNAVAILABLE = "unavailable"
+    const val PROTOCOL_ERROR = "protocol_error"
+    const val DEVICE_MISMATCH = "device_mismatch"
+}
+
+enum class BridgePublishOutcome {
+    /** The snapshot or diff was enqueued. */
+    EMITTED,
+
+    /** The tree is identical to the last emitted one: nothing sent, no seq spent. */
+    IDENTICAL,
+
+    /** The encoded frame would exceed the limit: the worker must rebuild smaller. */
+    OVERSIZE,
+
+    /** The outbound queue has no room: build-time backpressure, nothing was built away. */
+    NO_ROOM,
+    NOT_SUBSCRIBED,
+    CLOSED,
+}
+
+class BridgeSession(
+    private val input: InputStream,
+    private val output: OutputStream,
+    val peer: PairedPeer,
+    private val localDevice: BridgeDevice,
+    advertisedCapabilities: List<String>,
+    private val host: BridgeSessionHost,
+    private val control: BridgeSessionControl? = null,
+    private val clock: () -> Long = System::currentTimeMillis,
+) : BridgeRefResolver {
+    private val advertised: Set<String> = advertisedCapabilities.toSet()
+    private val lock = Any()
+    private val fifo = ArrayBlockingQueue<JsonValue.Obj>(OUTBOUND_QUEUE_CAPACITY)
+    private val seqCounter = AtomicLong(0)
+    private val allocator = RefAllocator()
+    private val differ = SnapshotDiffer()
+    private val peerCapabilities = AtomicReference<Set<String>>(emptySet())
+    private val subscribeMessage = AtomicReference<SubscribeMessage?>()
+    private val screenshotSlot = AtomicReference<ScreenshotSlot?>()
+    private val running = AtomicBoolean(false)
+    private val closed = AtomicBoolean(false)
+    private val captureLimiter = IntervalRateLimiter(ON_DEMAND_CAPTURE_MIN_INTERVAL_MS)
+
+    @Volatile
+    private var negotiated = false
+
+    @Volatile
+    private var subscribed = false
+
+    @Volatile
+    private var lastPingAt = 0L
+
+    @Volatile
+    private var pingDeadline = 0L
+
+    @Volatile
+    private var lastSubscribeAt = 0L
+
+    @Volatile
+    private var lastActionAt = 0L
+
+    @Volatile
+    private var droppedScreenshots = 0
+
+    @Volatile
+    private var droppedEvents = 0
+
+    private var readThread: Thread? = null
+    private var sendThread: Thread? = null
+
+    private class ScreenshotSlot(val bytes: ByteArray, val width: Int, val height: Int, val captureId: String?)
+
+    val isSubscribed: Boolean get() = subscribed
+
+    val subscribeMessageOrNull: SubscribeMessage? get() = subscribeMessage.get()
+
+    val peerCapabilitiesOrNull: Set<String> get() = peerCapabilities.get()
+
+    val isNegotiated: Boolean get() = negotiated
+
+    /** True while the outbound queue has room for the next sequenced frame (build-time backpressure). */
+    fun hasOutboundRoom(): Boolean = fifo.size < OUTBOUND_BUILD_LIMIT
+
+    // ------------------------------------------------------------------
+    // Lifecycle
+    // ------------------------------------------------------------------
+
+    fun start() {
+        if (!running.compareAndSet(false, true)) return
+        control?.setReadTimeout(HANDSHAKE_READ_TIMEOUT_MS)
+        // The phone hello goes out right after the server's TLS pair check passed;
+        // the PC hello is required as the first inbound frame.
+        enqueueControl(HelloMessage(BridgeProtocol.VERSION, localDevice, advertisedCapabilities))
+        val index = THREAD_COUNTER.incrementAndGet()
+        val reader = thread(name = "clopsie-bridge-read-$index", isDaemon = true) { runReadLoop() }
+        val sender = thread(name = "clopsie-bridge-send-$index", isDaemon = true) { runSendLoop() }
+        readThread = reader
+        sendThread = sender
+        reader.start()
+        sender.start()
+    }
+
+    /** Close without an error frame: the listener is stopping or the peer was revoked silently. */
+    fun shutdown() {
+        closeSession()
+    }
+
+    /** Answer one recoverable error frame, then close (revocation, busy subscribe). */
+    fun rejectAndClose(code: String, message: String) {
+        sendError(code, message)
+        closeSession()
+    }
+
+    private fun closeSession() {
+        if (!closed.compareAndSet(false, true)) return
+        running.set(false)
+        subscribeMessage.set(null)
+        // Give the sender a short window to deliver queued control frames (error,
+        // action.result) before the socket goes away; bounded, never unbounded.
+        var drainedAttempts = 0
+        while (fifo.isNotEmpty() && drainedAttempts < CLOSE_DRAIN_ATTEMPTS) {
+            try {
+                Thread.sleep(CLOSE_DRAIN_STEP_MS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
+            }
+            drainedAttempts++
+        }
+        if (fifo.isNotEmpty()) {
+            // A stalled writer must not hold the session open; the frames it never
+            // delivered belong to a connection that is going away anyway.
+            fifo.clear()
+        }
+        try {
+            control?.close()
+        } catch (_: Exception) {
+            // ignore
+        }
+        try {
+            host.onSessionClosed(this)
+        } catch (_: Exception) {
+            // ignore
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Read loop: decode, strict validation, enqueue only
+    // ------------------------------------------------------------------
+
+    private fun runReadLoop() {
+        try {
+            val first = readMessage()
+            if (first == null) {
+                closeSession()
+                return
+            }
+            if (first !is HelloMessage) {
+                sendError(BridgeErrorCodes.PROTOCOL_ERROR, "hello must be the first message")
+                closeSession()
+                return
+            }
+            if (first.device.id != peer.id) {
+                sendError(BridgeErrorCodes.DEVICE_MISMATCH, "hello device does not match the paired certificate")
+                closeSession()
+                return
+            }
+            peerCapabilities.set(first.capabilities.toSet())
+            negotiated = true
+            // Unsubscribed sockets keep the 10 s handshake idle deadline; a live
+            // subscription extends it and the ping watchdog owns liveness.
+            control?.setReadTimeout(HANDSHAKE_READ_TIMEOUT_MS)
+            while (running.get()) {
+                val message = readMessage() ?: break
+                handleMessage(message)
+            }
+            closeSession()
+        } catch (error: BridgeProtocolException) {
+            // Framing or validation violations are fatal: answer if the socket
+            // still works, then close.
+            sendError(BridgeErrorCodes.PROTOCOL_ERROR, error.message ?: "protocol error")
+            closeSession()
+        } catch (_: java.net.SocketTimeoutException) {
+            closeSession()
+        } catch (_: java.io.IOException) {
+            closeSession()
+        } catch (error: Exception) {
+            host.onSessionError(this, "internal", error.message ?: error.javaClass.simpleName)
+            closeSession()
+        }
+    }
+
+    private fun readMessage(): BridgeMessage? {
+        val obj = BridgeFrames.readJsonFrame(input) ?: return null
+        return BridgeValidation.validate(obj, advertised)
+    }
+
+    private fun handleMessage(message: BridgeMessage) {
+        when (message) {
+            is SubscribeMessage -> handleSubscribe(message)
+            is CaptureMessage -> handleCapture(message)
+            is ActionMessage -> handleAction(message)
+            is PingMessage -> enqueueControl(PongMessage(message.nonce))
+            is PongMessage -> pingDeadline = 0L
+            is ErrorMessage -> host.onSessionError(this, message.code, message.message)
+            is HelloMessage -> throw BridgeProtocolException("duplicate hello on an open session")
+            is SnapshotMessage, is EventMessage, is ScreenshotMessage, is ActionResultMessage ->
+                throw BridgeProtocolException("peer sent a phone-direction message \"${message.type}\"")
+        }
+    }
+
+    private fun handleSubscribe(subscribe: SubscribeMessage) {
+        val now = clock()
+        if (subscribed) {
+            // Repeat subscribe (eye_start depends on it): apply, reset diff state,
+            // answer with a fresh full snapshot at the next seq. Rate-limited to 1/s.
+            if (now - lastSubscribeAt < REPEAT_SUBSCRIBE_MIN_INTERVAL_MS) {
+                sendError(BridgeErrorCodes.BUSY, "the subscribe rate limit is one per second")
+                return
+            }
+            lastSubscribeAt = now
+            applySubscribe(subscribe)
+            host.onSessionSubscribed(this, subscribe)
+            return
+        }
+        lastSubscribeAt = now
+        if (!host.onSessionSubscribeRequest(this, subscribe)) {
+            // The first subscribed session wins; a second subscribe is refused and
+            // this socket is closed (design section 3.1).
+            sendError(BridgeErrorCodes.BUSY, "another session is already subscribed")
+            closeSession()
+            return
+        }
+        subscribed = true
+        applySubscribe(subscribe)
+        control?.setReadTimeout(IDLE_READ_TIMEOUT_MS)
+        host.onSessionSubscribed(this, subscribe)
+    }
+
+    private fun applySubscribe(subscribe: SubscribeMessage) {
+        subscribeMessage.set(subscribe)
+        synchronized(lock) {
+            differ.reset()
+        }
+        lastPingAt = clock()
+    }
+
+    private fun handleCapture(capture: CaptureMessage) {
+        if (!captureLimiter.tryAcquire(clock())) {
+            sendError(BridgeErrorCodes.BUSY, "the capture rate limit is two per second")
+            return
+        }
+        // The captureId echo is gated on the peer's capture-id capability by the
+        // encoder; the correlation id itself always travels to the worker.
+        host.onSessionCapture(this, capture.id)
+    }
+
+    private fun handleAction(action: ActionMessage) {
+        val now = clock()
+        if (now - lastActionAt < ACTION_MIN_INTERVAL_MS) {
+            deliverActionFailure(action.id, "the action rate limit is ten per second", BridgeActionCodes.BUSY)
+            return
+        }
+        lastActionAt = now
+        if (!host.onSessionAction(this, action)) {
+            deliverActionFailure(action.id, "the action queue is full", BridgeActionCodes.BUSY)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Send loop: single writer, seq allocation, ping watchdog, screenshot slot
+    // ------------------------------------------------------------------
+
+    private fun runSendLoop() {
+        try {
+            while (running.get()) {
+                checkPingWatchdog(clock())
+                val item = fifo.poll(1L, TimeUnit.SECONDS)
+                if (item != null) {
+                    writeFrame(item)
+                    continue
+                }
+                takeScreenshotSlot()
+            }
+        } catch (_: java.io.IOException) {
+            // The socket is gone; the read loop reports and closes the session.
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } catch (error: Exception) {
+            host.onSessionError(this, "internal", error.message ?: error.javaClass.simpleName)
+        }
+    }
+
+    private fun checkPingWatchdog(now: Long) {
+        if (!subscribed) return
+        val deadline = pingDeadline
+        if (deadline != 0L && now > deadline) {
+            // No pong within the timeout: the peer is dead, close the session.
+            closeSession()
+            return
+        }
+        if (now - lastPingAt >= PING_INTERVAL_MS) {
+            lastPingAt = now
+            pingDeadline = now + PONG_TIMEOUT_MS
+            enqueueControl(PingMessage("ping-$now"))
+        }
+    }
+
+    /**
+     * Screenshots live in a latest-wins slot outside the FIFO; the sender takes
+     * the slot only when the FIFO is empty and allocates the seq at that moment,
+     * keeping wire order monotonic (design section 3.3).
+     */
+    private fun takeScreenshotSlot() {
+        if (fifo.isNotEmpty()) return
+        val slot = screenshotSlot.get() ?: return
+        if (!screenshotSlot.compareAndSet(slot, null)) return
+        val encoded = synchronized(lock) {
+            val seq = seqCounter.incrementAndGet()
+            encodeMessage(
+                ScreenshotMessage(
+                    seq = seq,
+                    timestamp = clock(),
+                    width = slot.width,
+                    height = slot.height,
+                    data = Base64.getEncoder().encodeToString(slot.bytes),
+                    captureId = slot.captureId,
+                ),
+            )
+        }
+        try {
+            writeFrame(encoded)
+        } catch (_: Exception) {
+            droppedScreenshots++
+        }
+    }
+
+    private fun writeFrame(value: JsonValue.Obj) {
+        BridgeFrames.writeJsonFrame(output, value)
+    }
+
+    // ------------------------------------------------------------------
+    // Outbound enqueue APIs (runtime workers and the action executor)
+    // ------------------------------------------------------------------
+
+    /**
+     * Publish one built tree: assign refs, decide full/diff/identical against the
+     * last emitted snapshot, allocate the seq, and enqueue. Nothing is committed
+     * unless the frame is actually enqueued, and an oversize frame is never sent:
+     * the caller rebuilds smaller (design section 2.2 rule 6, the #44 guard).
+     */
+    fun publishTree(tree: SnapshotTree, timestamp: Long): BridgePublishOutcome {
+        if (!running.get()) return BridgePublishOutcome.CLOSED
+        if (!subscribed) return BridgePublishOutcome.NOT_SUBSCRIBED
+        return synchronized(lock) {
+            if (!running.get() || !subscribed) return@synchronized BridgePublishOutcome.CLOSED
+            if (fifo.size >= OUTBOUND_BUILD_LIMIT) return@synchronized BridgePublishOutcome.NO_ROOM
+            val assigned = allocator.assign(tree)
+            val seq = seqCounter.get() + 1
+            val message = differ.next(assigned, seq, timestamp, peerCapabilities.get())
+                ?: return@synchronized BridgePublishOutcome.IDENTICAL
+            val encoded = encodeMessage(message)
+            val size = Json.stringify(encoded).toByteArray(Charsets.UTF_8).size
+            if (size > BridgeProtocol.MAX_JSON_BYTES) {
+                // Never emitted: reset the diff state so the rebuilt smaller tree
+                // goes out as a fresh full snapshot, and spend no seq.
+                differ.reset()
+                return@synchronized BridgePublishOutcome.OVERSIZE
+            }
+            seqCounter.set(seq)
+            if (!fifo.offer(encoded)) {
+                return@synchronized BridgePublishOutcome.NO_ROOM
+            }
+            allocator.commit(assigned, seq)
+            BridgePublishOutcome.EMITTED
+        }
+    }
+
+    /** Enqueue one window event with the next seq; window events are rare and ride with a snapshot. */
+    fun publishWindowEvent(packageName: String, title: String, timestamp: Long): Boolean {
+        if (!running.get() || !subscribed) return false
+        return synchronized(lock) {
+            if (fifo.size >= OUTBOUND_BUILD_LIMIT) {
+                droppedEvents++
+                return@synchronized false
+            }
+            val seq = seqCounter.incrementAndGet()
+            val detail = buildJson { put("title", title) }
+            val encoded = encodeMessage(EventMessage(seq, timestamp, "window", packageName, detail))
+            if (fifo.offer(encoded)) {
+                true
+            } else {
+                droppedEvents++
+                seqCounter.decrementAndGet()
+                false
+            }
+        }
+    }
+
+    /** Latest-wins screenshot slot; replaced frames are counted, never queued. */
+    fun offerScreenshot(bytes: ByteArray, width: Int, height: Int, captureId: String?) {
+        if (!running.get()) return
+        val slot = ScreenshotSlot(bytes, width, height, captureId)
+        val previous = screenshotSlot.getAndSet(slot)
+        if (previous != null) droppedScreenshots++
+    }
+
+    /** Deliver one action result (exactly one per action id); control frames are never dropped. */
+    fun deliverActionResult(id: String, ok: Boolean, error: String?, code: String?, elapsedMs: Long?) {
+        deliverActionOutcome(ActionResultMessage(id, ok, error, code, elapsedMs))
+    }
+
+    private fun deliverActionFailure(id: String, error: String, code: String) {
+        deliverActionOutcome(ActionResultMessage(id, false, error, code, null))
+    }
+
+    private fun deliverActionOutcome(message: ActionResultMessage) {
+        if (!enqueueControl(message)) {
+            // The writer is stalled past the brief block: close instead of growing
+            // memory without bound (write-stall bound, design section 3.3).
+            closeSession()
+        }
+    }
+
+    /** Answer one on-demand capture with an error frame (secure_window, unavailable, busy). */
+    fun answerCaptureFailure(code: String, message: String) {
+        sendError(code, message)
+    }
+
+    private fun sendError(code: String, message: String) {
+        enqueueControl(ErrorMessage(code, message))
+    }
+
+    /** Control messages are never dropped at the producer; a failed offer closes the session. */
+    private fun enqueueControl(message: BridgeMessage): Boolean {
+        if (!running.get()) return false
+        val encoded = encodeMessage(message)
+        return try {
+            fifo.offer(encoded, CONTROL_ENQUEUE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
+
+    private fun encodeMessage(message: BridgeMessage): JsonValue.Obj =
+        BridgeMessageEncoder.encode(message, peerCapabilities.get())
+
+    // ------------------------------------------------------------------
+    // BridgeRefResolver: act-time index access under the session lock
+    // ------------------------------------------------------------------
+
+    override fun indexEntry(ref: String): RefIndexEntry? = synchronized(lock) { allocator.index(ref) }
+
+    override fun assignForResolution(tree: SnapshotTree): AssignedSnapshot = synchronized(lock) { allocator.assign(tree) }
+
+    companion object {
+        const val OUTBOUND_QUEUE_CAPACITY = 64
+        const val OUTBOUND_BUILD_LIMIT = 32
+        const val CONTROL_ENQUEUE_TIMEOUT_MS = 2_000L
+        const val HANDSHAKE_READ_TIMEOUT_MS = 10_000
+        const val IDLE_READ_TIMEOUT_MS = 10 * 60 * 1000
+        const val PING_INTERVAL_MS = 30_000L
+        const val PONG_TIMEOUT_MS = 10_000L
+        const val REPEAT_SUBSCRIBE_MIN_INTERVAL_MS = 1_000L
+        const val ON_DEMAND_CAPTURE_MIN_INTERVAL_MS = 500L
+        const val ACTION_MIN_INTERVAL_MS = 100L
+        private const val CLOSE_DRAIN_ATTEMPTS = 25
+        private const val CLOSE_DRAIN_STEP_MS = 10L
+        private val THREAD_COUNTER = AtomicInteger()
+    }
+}

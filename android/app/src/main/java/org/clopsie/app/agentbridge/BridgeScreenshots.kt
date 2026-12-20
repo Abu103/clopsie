@@ -1,0 +1,109 @@
+package org.clopsie.app.agentbridge
+
+/**
+ * Agent Bridge screenshot pipeline, following `docs/design/agent-bridge-android.md`
+ * sections 3.3 and 4: bounded frames, a JPEG encode ladder that never exceeds
+ * the frame budget, an on-demand capture rate limit, and the stream fps clamp.
+ *
+ * Pure Kotlin with seams for capture and encoding so the pipeline decisions are
+ * unit-testable on the JVM; the Android implementation (`takeScreenshot` on API
+ * 30+, `Bitmap.compress`) lives in `AccessibilityNodeSource.kt`. Frame data is
+ * never stored and never logged: only counts and codes reach the logs.
+ */
+
+sealed interface BridgeGrabResult {
+    /** A fresh capture; [handle] is the platform bitmap (encoded, then released; never stored). */
+    data class Success(val handle: Any?, val width: Int, val height: Int) : BridgeGrabResult
+
+    /** The current surface blocks capture (FLAG_SECURE): reported to the peer as secure_window. */
+    data class SecureWindow(val message: String) : BridgeGrabResult
+
+    /** Capture is unavailable (API below 30, internal error, timeout): reported as unavailable. */
+    data class Unavailable(val message: String) : BridgeGrabResult
+}
+
+interface BridgeFrameSource {
+    /** True when the platform supports takeScreenshot (API 30+); below that "screenshot" is not advertised. */
+    val supported: Boolean
+
+    /** Blocking capture on the calling (worker) thread; the handle is released after encoding. */
+    fun grab(): BridgeGrabResult
+
+    /** Releases a captured handle (bitmap recycle on Android). */
+    fun release(handle: Any?)
+}
+
+data class EncodedJpeg(val bytes: ByteArray, val width: Int, val height: Int)
+
+interface BridgeJpegEncoder {
+    /**
+     * Encodes [handle] at [quality], scaled so the width is at most [maxWidth]
+     * (native width when null). Returns null when encoding fails.
+     */
+    fun encode(handle: Any?, nativeWidth: Int, nativeHeight: Int, maxWidth: Int?, quality: Int): EncodedJpeg?
+}
+
+object BridgeScreenshotLadder {
+    /** Design section 4: quality 80, 65, 50, 35, then downscale width (native, 540, 360). */
+    val QUALITIES: IntArray = intArrayOf(80, 65, 50, 35)
+    val DOWNSCALED_WIDTHS: IntArray = intArrayOf(540, 360)
+
+    /** Phone-side stream clamp: Eye ring/clips/video work at 5 fps regardless of the wire max 60. */
+    const val MAX_STREAM_FPS = 5
+
+    fun effectiveStreamFps(maxFps: Int): Int = maxFps.coerceAtMost(MAX_STREAM_FPS)
+
+    /** A screenshot JSON frame stays at most ~900 KiB, leaving headroom under the 1 MiB limit. */
+    const val FRAME_BUDGET_BYTES = 900 * 1024
+
+    /** Type/seq/timestamp/format/width/height/captureId overhead around the base64 data. */
+    const val JSON_OVERHEAD_BYTES = 512
+
+    /** Base64 inflates 3 bytes to 4 characters; +2 covers padding. */
+    fun base64Size(jpegBytes: Int): Int = (jpegBytes + 2) / 3 * 4
+
+    fun encodedFrameSize(jpegBytes: Int): Int = base64Size(jpegBytes) + JSON_OVERHEAD_BYTES
+
+    fun fits(jpegBytes: Int, budgetBytes: Int): Boolean = encodedFrameSize(jpegBytes) <= budgetBytes
+}
+
+/**
+ * Walks the encode ladder until the base64 JSON frame fits the budget, or gives
+ * up and returns null (the frame is dropped and counted, never sent oversize).
+ */
+class BridgeJpegLadder(
+    private val encoder: BridgeJpegEncoder,
+    private val budgetBytes: Int = BridgeScreenshotLadder.FRAME_BUDGET_BYTES,
+) {
+    fun encode(grab: BridgeGrabResult.Success): EncodedJpeg? {
+        val widths = ArrayList<Int?>()
+        widths.add(null) // native width first
+        for (width in BridgeScreenshotLadder.DOWNSCALED_WIDTHS) {
+            if (width > 0 && width < grab.width) widths.add(width)
+        }
+        for (maxWidth in widths) {
+            for (quality in BridgeScreenshotLadder.QUALITIES) {
+                val encoded = try {
+                    encoder.encode(grab.handle, grab.width, grab.height, maxWidth, quality)
+                } catch (_: Exception) {
+                    null
+                } ?: continue
+                if (BridgeScreenshotLadder.fits(encoded.bytes.size, budgetBytes)) {
+                    return encoded
+                }
+            }
+        }
+        return null
+    }
+}
+
+/** Single-slot interval limiter with an injected clock; used for the 2/s capture cap. */
+class IntervalRateLimiter(private val minIntervalMs: Long) {
+    private var lastAt = Long.MIN_VALUE / 4
+
+    fun tryAcquire(nowMs: Long): Boolean {
+        if (nowMs - lastAt < minIntervalMs) return false
+        lastAt = nowMs
+        return true
+    }
+}

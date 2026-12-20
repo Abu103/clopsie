@@ -1,0 +1,475 @@
+package org.clopsie.app.agentbridge
+
+import java.net.InetSocketAddress
+import java.net.Socket
+import javax.net.ssl.SSLSocket
+import org.clopsie.app.link.LinkConnection
+import org.clopsie.app.link.LinkCrypto
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * End-to-end loopback over real TLS 1.3 on 127.0.0.1: the runtime owns the
+ * server, workers, and sensor gate; a fake paired PC speaks the wire protocol
+ * with the same strict validators. Covers the server loop, TLS rejection of
+ * unpaired peers, capability negotiation, actions, captureId, connection
+ * bounds, revocation, and the oversize rebuild guard.
+ */
+class BridgeRuntimeLoopbackTest {
+
+    private sealed interface ClientRead {
+        data class Message(val message: BridgeMessage) : ClientRead
+        data object Eof : ClientRead
+        data object Timeout : ClientRead
+    }
+
+    private class Harness {
+        val phoneIdentity = testIdentity("phone")
+        val pcIdentity = testIdentity("pc")
+        val trust = FakeTrust(phoneIdentity)
+        val windows = FakeWindowSource()
+        val frames = FakeFrameSource()
+        val sensor = FakeSensor(windows, frames)
+        val peer = pairedPeerFor(pcIdentity)
+
+        @Volatile
+        var now = 1_000_000L
+
+        val runtime = BridgeRuntime(trust, FakeJpegEncoder { _, _ -> 100_000 }, { now })
+        var port = 0
+            private set
+
+        init {
+            trust.pair(peer)
+        }
+
+        fun start(): Int {
+            runtime.setSettingEnabled(true)
+            runtime.onSensorConnected(sensor)
+            assertTrue(runtime.startListening(0))
+            port = runtime.state.value.port
+            assertTrue("ephemeral port expected", port > 0)
+            return port
+        }
+
+        fun stop() {
+            runtime.shutdown()
+        }
+
+        fun connect(): LinkConnection = LinkConnection.connectTls(
+            host = "127.0.0.1",
+            port = port,
+            identity = pcIdentity.identity,
+            expectedServerFingerprints = setOf(phoneIdentity.identity.fingerprint),
+        ).also { it.socket.soTimeout = 250 }
+
+        fun readFrame(client: LinkConnection): ClientRead = try {
+            val obj = BridgeFrames.readJsonFrame(client.input) ?: return ClientRead.Eof
+            ClientRead.Message(BridgeValidation.validate(obj, PHONE_CAPABILITIES.toSet()))
+        } catch (_: java.net.SocketTimeoutException) {
+            ClientRead.Timeout
+        } catch (_: java.io.IOException) {
+            ClientRead.Eof
+        }
+
+        fun readMatching(client: LinkConnection, timeoutMs: Long = 5_000, predicate: (BridgeMessage) -> Boolean): BridgeMessage? {
+            val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+            while (System.nanoTime() < deadline) {
+                when (val read = readFrame(client)) {
+                    is ClientRead.Message -> if (predicate(read.message)) return read.message
+                    is ClientRead.Eof -> return null
+                    is ClientRead.Timeout -> Unit
+                }
+            }
+            return null
+        }
+
+        /** Asserts the server closed the connection (EOF, not a protocol error). */
+        fun assertClosed(client: LinkConnection) {
+            val read = readFrame(client)
+            assertTrue("expected the connection closed, got $read", read is ClientRead.Eof)
+        }
+
+        /** Completes the hello exchange and subscribe; returns the first snapshot. */
+        fun subscribe(client: LinkConnection, includeScreenshots: Boolean = false): SnapshotMessage? {
+            val hello = readMatching(client) { it is HelloMessage } as? HelloMessage
+            assertNotNull("phone hello", hello)
+            client.send(
+                HelloMessage(
+                    protocol = BridgeProtocol.VERSION,
+                    device = BridgeDevice(pcIdentity.deviceId, "Test PC", "windows", "0.1.0"),
+                    capabilities = FakePc.PC_CAPABILITIES.toList(),
+                ),
+            )
+            client.send(SubscribeMessage(includeScreenshots = includeScreenshots, maxFps = 5, maxEvents = 500))
+            return readMatching(client) { it is SnapshotMessage } as? SnapshotMessage
+        }
+    }
+
+    private fun LinkConnection.send(message: BridgeMessage) {
+        BridgeFrames.writeJsonFrame(output, BridgeMessageEncoder.encode(message))
+    }
+
+    @Test
+    fun pairedPcGetsHelloSnapshotActionResultAndCapture() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            val hello = harness.readMatching(client) { it is HelloMessage } as? HelloMessage
+            assertNotNull("phone hello arrives right after the pair check", hello)
+            assertEquals(harness.phoneIdentity.deviceId, hello!!.device.id)
+            assertEquals("android", hello.device.platform)
+            assertTrue(
+                "capabilities: ${hello.capabilities}",
+                hello.capabilities.containsAll(
+                    listOf("snapshot", "diff", "events", "screenshot", "actions", "scroll", "focus", "capture-id"),
+                ),
+            )
+
+            val snapshot = harness.subscribe(client)
+            assertNotNull("first full snapshot after subscribe", snapshot)
+            assertEquals(1L, snapshot!!.seq)
+            assertEquals("com.example.app", snapshot.packageName)
+            assertTrue(snapshot.nodes.isNotEmpty())
+
+            // Serialized action with a correlated result.
+            client.send(ActionMessage("a1", "tap", x = 100, y = 200))
+            val result = harness.readMatching(client) { it is ActionResultMessage && it.id == "a1" } as? ActionResultMessage
+            assertNotNull("action.result", result)
+            assertTrue("action failed: ${result!!.error}", result.ok)
+            assertEquals(1, harness.runtime.counters().actionsOk)
+
+            // On-demand capture answers with exactly one screenshot carrying the captureId.
+            client.send(CaptureMessage("cap-1"))
+            val shot = harness.readMatching(client) { it is ScreenshotMessage && it.captureId == "cap-1" } as? ScreenshotMessage
+            assertNotNull("capture answer with captureId", shot)
+            assertEquals("cap-1", shot!!.captureId)
+            assertEquals(720, shot.width)
+            assertEquals(1_600, shot.height)
+            assertEquals(1, harness.frames.grabCount)
+            assertTrue(harness.runtime.counters().screenshotsSent >= 1)
+            assertTrue(harness.frames.released.contains("handle"))
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun unpairedPeerGetsErrorUnpairedBeforeAnyFrameAndIsClosed() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            val stranger = testIdentity("stranger")
+            client = LinkConnection.connectTls(
+                host = "127.0.0.1",
+                port = harness.port,
+                identity = stranger.identity,
+                expectedServerFingerprints = setOf(harness.phoneIdentity.identity.fingerprint),
+            ).also { it.socket.soTimeout = 1_000 }
+            val first = harness.readFrame(client)
+            val message = (first as? ClientRead.Message)?.message
+            assertTrue("expected error unpaired, got $message", message is ErrorMessage)
+            assertEquals(BridgeErrorCodes.UNPAIRED, (message as ErrorMessage).code)
+            // The connection is closed right after the rejection.
+            harness.assertClosed(client)
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun peerWithoutAClientCertificateFailsTheTlsHandshake() {
+        val harness = Harness()
+        var ssl: SSLSocket? = null
+        try {
+            harness.start()
+            val raw = Socket().apply { connect(InetSocketAddress("127.0.0.1", harness.port), 5_000) }
+            ssl = (NoClientCertTls.context().socketFactory.createSocket(raw, "127.0.0.1", harness.port, true) as SSLSocket).also {
+                it.soTimeout = 2_000
+            }
+            ssl.enabledProtocols = arrayOf(LinkCrypto.TLS_PROTOCOL)
+            // TLS 1.3 may surface the missing-client-cert rejection at startHandshake
+            // or at the first read; either way the connection must not carry data.
+            val rejected = try {
+                ssl.startHandshake()
+                try {
+                    ssl.inputStream.read()
+                    false
+                } catch (_: Exception) {
+                    true
+                }
+            } catch (_: Exception) {
+                true
+            }
+            assertTrue("a peer without a client certificate must be rejected", rejected)
+        } finally {
+            try {
+                ssl?.close()
+            } catch (_: Exception) {
+                // ignore
+            }
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun secondSubscribeWhileOneSessionIsSubscribedIsBusyAndClosed() {
+        val harness = Harness()
+        var first: LinkConnection? = null
+        var second: LinkConnection? = null
+        try {
+            harness.start()
+            first = harness.connect()
+            val snapshot = harness.subscribe(first)
+            assertNotNull("first session subscribes", snapshot)
+
+            second = harness.connect()
+            val secondHello = harness.readMatching(second) { it is HelloMessage } as? HelloMessage
+            assertNotNull(secondHello)
+            second.send(
+                HelloMessage(
+                    protocol = BridgeProtocol.VERSION,
+                    device = BridgeDevice(harness.pcIdentity.deviceId, "Test PC", "windows", "0.1.0"),
+                    capabilities = FakePc.PC_CAPABILITIES.toList(),
+                ),
+            )
+            second.send(SubscribeMessage(includeScreenshots = false, maxFps = 5, maxEvents = 500))
+            val busy = harness.readMatching(second, 3_000) { it is ErrorMessage && it.code == BridgeErrorCodes.BUSY }
+            assertNotNull("second subscribe must be refused busy", busy)
+            harness.assertClosed(second)
+
+            // The first subscribed session keeps working.
+            first.send(ActionMessage("a1", "tap", x = 10, y = 10))
+            val result = harness.readMatching(first) { it is ActionResultMessage && it.id == "a1" } as? ActionResultMessage
+            assertNotNull("first session still works", result)
+            assertTrue(result!!.ok)
+        } finally {
+            second?.close()
+            first?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun sensorDisconnectClosesLiveSessionsWithPermissionDenied() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.subscribe(client))
+            harness.runtime.onSensorDisconnected()
+            val error = harness.readMatching(client, 3_000) { it is ErrorMessage && it.code == BridgeErrorCodes.PERMISSION_DENIED } as? ErrorMessage
+            assertNotNull("session must receive permission_denied", error)
+            harness.assertClosed(client)
+            assertFalse(harness.runtime.state.value.sensorConnected)
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun turningTheSettingOffRevokesImmediately() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.subscribe(client))
+            harness.runtime.setSettingEnabled(false)
+            val error = harness.readMatching(client, 3_000) { it is ErrorMessage && it.code == BridgeErrorCodes.PERMISSION_DENIED } as? ErrorMessage
+            assertNotNull("revocation must close the session with permission_denied", error)
+            harness.assertClosed(client)
+            assertFalse(harness.runtime.state.value.listening)
+            assertFalse(harness.runtime.state.value.enabled)
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun forgottenPeerHasItsBridgeSessionsClosed() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.subscribe(client))
+            harness.trust.forget(harness.peer.fingerprint)
+            harness.runtime.closePeerConnections(harness.peer.fingerprint)
+            // The socket goes away; reads end without a protocol error.
+            val read = harness.readFrame(client)
+            assertTrue("expected EOF or a hard close, got $read", read is ClientRead.Eof)
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun oversizeSnapshotIsRebuiltSmallerInsteadOfSentOversize() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        try {
+            harness.windows.windows = listOf(hugeWindowTree(2_000))
+            harness.start()
+            client = harness.connect()
+            val snapshot = harness.subscribe(client)
+            assertNotNull("the oversize tree must be rebuilt and delivered", snapshot)
+            assertTrue("rebuilt snapshot must report truncation", snapshot!!.truncated)
+            assertTrue("rebuilt snapshot must be smaller: ${snapshot.nodes.size}", snapshot.nodes.size < 2_000)
+            assertEquals(0, harness.runtime.counters().oversizeSkips)
+            assertEquals(1, harness.runtime.counters().snapshotsEmitted)
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun secureWindowCaptureAnswersWithTheContractCode() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        try {
+            harness.frames.resultProvider = { BridgeGrabResult.SecureWindow("the window blocks screenshots") }
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.subscribe(client))
+            client.send(CaptureMessage("cap-sec"))
+            val error = harness.readMatching(client, 3_000) { it is ErrorMessage && it.code == BridgeErrorCodes.SECURE_WINDOW } as? ErrorMessage
+            assertNotNull("secure window must answer secure_window", error)
+            assertEquals(1, harness.runtime.counters().secureWindowSkips)
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun degradedSensorFailsActionsUntilItReconnects() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.subscribe(client))
+            harness.runtime.onSensorInterrupted()
+            client.send(ActionMessage("a1", "tap", x = 10, y = 10))
+            val result = harness.readMatching(client, 3_000) { it is ActionResultMessage && it.id == "a1" } as? ActionResultMessage
+            assertNotNull(result)
+            assertFalse(result!!.ok)
+            assertEquals(BridgeActionCodes.FAILED, result.code)
+            assertTrue("error must name the accessibility service: ${result.error}", result.error?.contains("accessibility") == true)
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun streamingFramesCarryNoCaptureIdAndTheChangeGateHolds() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            val snapshot = harness.subscribe(client, includeScreenshots = true)
+            assertNotNull(snapshot)
+            // The subscribe dirty flag streams one frame without a captureId.
+            val streamed = harness.readMatching(client, 3_000) { it is ScreenshotMessage && it.captureId == null } as? ScreenshotMessage
+            assertNotNull("a streamed frame on change", streamed)
+            // With the clock frozen there is no new change: the change gate holds.
+            assertNull(
+                "no second frame without a new change",
+                harness.readMatching(client, 600) { it is ScreenshotMessage },
+            )
+            // A new change past the fps interval streams the next frame.
+            harness.now += 1_000
+            harness.runtime.onBridgeEvent(null)
+            val second = harness.readMatching(client, 3_000) { it is ScreenshotMessage && it.captureId == null } as? ScreenshotMessage
+            assertNotNull("a new change streams again", second)
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun consumerGateIsInertWhileTheSettingIsOff() {
+        val trust = FakeTrust(testIdentity("phone"))
+        val runtime = BridgeRuntime(trust, FakeJpegEncoder { _, _ -> 100_000 })
+        val windows = FakeWindowSource()
+        try {
+            runtime.onSensorConnected(FakeSensor(windows, FakeFrameSource()))
+            // Setting off: the consumer is inert even though the service is connected.
+            assertFalse(runtime.isBridgeConsumerActive)
+            runtime.onBridgeEvent("Settings")
+            runtime.pumpSnapshot()
+            assertEquals(0, runtime.counters().eventsMarked)
+            assertEquals(0, windows.readCount)
+
+            // Setting on: events pass the gate and mark the snapshot dirty.
+            runtime.setSettingEnabled(true)
+            assertTrue(runtime.isBridgeConsumerActive)
+            runtime.onBridgeEvent(null)
+            assertEquals(1, runtime.counters().eventsMarked)
+
+            // An interrupt degrades the consumer until the service reconnects.
+            runtime.onSensorInterrupted()
+            assertFalse(runtime.isBridgeConsumerActive)
+            runtime.onBridgeEvent(null)
+            assertEquals(1, runtime.counters().eventsMarked)
+        } finally {
+            runtime.shutdown()
+        }
+    }
+
+    @Test
+    fun connectionBoundsRefuseMoreThanTwoSocketsPerSource() {
+        val harness = Harness()
+        val opened = ArrayList<LinkConnection>()
+        try {
+            harness.start()
+            // LinkServer-style admission with bridge-sized numbers: 4 sockets
+            // total, 2 per source. From one loopback source the third socket is
+            // refused at accept: the server closes it, so the TLS handshake on
+            // the client cannot complete.
+            repeat(2) {
+                opened.add(harness.connect())
+            }
+            val thirdRefused = try {
+                val third = harness.connect()
+                opened.add(third)
+                // If the connect somehow completed, the server must still drop it.
+                Thread.sleep(300)
+                harness.readFrame(third) is ClientRead.Eof
+            } catch (_: Exception) {
+                true
+            }
+            assertTrue("the per-source limit (2) must refuse the third socket", thirdRefused)
+            // The two admitted sockets stay usable.
+            val hello = harness.readMatching(opened[0], 3_000) { it is HelloMessage } as? HelloMessage
+            assertNotNull("admitted sockets keep their session", hello)
+        } finally {
+            for (client in opened) {
+                try {
+                    client.close()
+                } catch (_: Exception) {
+                    // ignore
+                }
+            }
+            harness.stop()
+        }
+    }
+}

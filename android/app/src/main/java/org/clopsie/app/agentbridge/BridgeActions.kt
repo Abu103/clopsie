@@ -1,0 +1,500 @@
+package org.clopsie.app.agentbridge
+
+/**
+ * Agent Bridge action resolution and execution, following
+ * `docs/design/agent-bridge-android.md` section 2.4.
+ *
+ * Pure Kotlin with seams for the window source, so every resolution rule is
+ * unit-testable on the JVM; the Android implementation of [BridgeWindowSource]
+ * lives in `AccessibilityNodeSource.kt`. Refs are re-resolved at act time
+ * against the last emitted tree index; there is deliberately no label-search
+ * fallback (a wrong tap is worse than a stale-ref error).
+ *
+ * Failure codes come from the closed contract enum in
+ * `docs/contracts/agent-bridge-v1.md` (see [BridgeActionCodes]); design-only
+ * codes such as `not_actionable`, `out_of_bounds`, `unsupported`,
+ * `permission_denied` and `timeout` degrade to `failed` with a human-readable
+ * `error` message, exactly as the contract requires for unknown codes.
+ */
+
+/** Node actions the window source performs on a live node found by merged-tree path. */
+enum class BridgeNodeOp {
+    CLICK,
+    LONG_CLICK,
+    FOCUS,
+    SET_TEXT,
+    SCROLL_FORWARD,
+    SCROLL_BACKWARD,
+    SCROLL_LEFT,
+    SCROLL_RIGHT,
+}
+
+enum class BridgeNodeOpResult {
+    /** The action was performed on the live node. */
+    DONE,
+
+    /** The live node does not offer the action (the synthetic merged root counts as not offering). */
+    NOT_OFFERED,
+
+    /** The merged-tree path no longer resolves to a live node. */
+    PATH_GONE,
+
+    /** The live target turned out to be a password field. */
+    PASSWORD,
+
+    /** The action failed on the live node. */
+    FAILED,
+}
+
+/** Result of locating the currently focused editable node for `type` without a ref. */
+enum class BridgeFocusedTarget { NONE, EDITABLE, PASSWORD }
+
+enum class BridgeGlobalAction { BACK, HOME, RECENTS }
+
+/** One bounded read of the current windows for act-time re-resolution. */
+sealed interface BridgeWindowRead {
+    data class Ok(val windows: List<RawWindow>) : BridgeWindowRead
+
+    /** The traversal exceeded its time budget; the caller fails the action. */
+    data object TimedOut : BridgeWindowRead
+
+    /** The sensor is degraded (interrupted, disconnected, or unavailable). */
+    data object Unavailable : BridgeWindowRead
+}
+
+/**
+ * The live-UI seam the action engine executes against. The Android sensor
+ * re-enumerates windows, re-resolves merged-tree paths to live
+ * `AccessibilityNodeInfo` nodes, and never retains a node across calls.
+ */
+interface BridgeWindowSource {
+    fun screen(): BridgeScreen
+    fun isOwnAppForeground(): Boolean
+    fun isKeyguardLockedSecure(): Boolean
+
+    /** Current windows as pure copies, bounded by [budgetMs]; never blocks past the budget. */
+    fun readWindows(budgetMs: Long): BridgeWindowRead
+
+    /** Re-resolves the merged-tree [path] to a live node and performs [op]; [text] is for SET_TEXT. */
+    fun performByPath(path: String, op: BridgeNodeOp, text: String? = null): BridgeNodeOpResult
+
+    fun focusedEditableTarget(): BridgeFocusedTarget
+    fun performFocusedSetText(text: String): BridgeNodeOpResult
+
+    /** Scroll from the deepest node containing the anchor, walking up to the first scrollable ancestor. */
+    fun performScrollFromPoint(x: Int, y: Int, op: BridgeNodeOp): BridgeNodeOpResult
+
+    /** Scroll from the focused node, walking up to the first scrollable ancestor. */
+    fun performScrollFromFocused(op: BridgeNodeOp): BridgeNodeOpResult
+
+    fun performGlobal(action: BridgeGlobalAction): Boolean
+
+    /** Gesture press at a point (tap stroke or long-press hold), awaited on the sensor thread. */
+    fun dispatchPress(x: Int, y: Int, durationMs: Int): Boolean
+
+    /** Gesture stroke from (x1,y1) to (x2,y2), awaited on the sensor thread. */
+    fun dispatchSwipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int): Boolean
+}
+
+/** Ref-index access under the owning session's lock. [BridgeSession] implements it. */
+interface BridgeRefResolver {
+    fun indexEntry(ref: String): RefIndexEntry?
+
+    /** Assigns refs to [tree] against the last emitted index without committing it. */
+    fun assignForResolution(tree: SnapshotTree): AssignedSnapshot
+}
+
+/** Closed action.result code enum from the contract; anything else degrades to `failed`. */
+object BridgeActionCodes {
+    const val STALE_REF = "stale_ref"
+    const val PASSWORD_REFUSED = "password_refused"
+    const val SECURE_WINDOW = "secure_window"
+    const val OWN_APP_REFUSED = "own_app_refused"
+    const val LOCKED = "locked"
+    const val BUSY = "busy"
+    const val FAILED = "failed"
+}
+
+data class BridgeActionOutcome(
+    val ok: Boolean,
+    val error: String?,
+    val code: String?,
+) {
+    companion object {
+        fun ok(): BridgeActionOutcome = BridgeActionOutcome(true, null, null)
+
+        fun fail(message: String, code: String = BridgeActionCodes.FAILED): BridgeActionOutcome =
+            BridgeActionOutcome(false, message, code)
+    }
+}
+
+/**
+ * Resolves and executes one validated wire action serially. The runtime owns
+ * the single action thread and the per-session rate limits; this engine only
+ * decides. Every call returns exactly one outcome for the action id.
+ */
+class BridgeActionEngine(
+    private val windows: BridgeWindowSource,
+    private val ownPackage: String = DEFAULT_OWN_PACKAGE,
+    private val resolveBudgetMs: Long = DEFAULT_RESOLVE_BUDGET_MS,
+    private val maxDurationMs: Int = DEFAULT_MAX_DURATION_MS,
+) {
+    fun execute(action: ActionMessage, resolver: BridgeRefResolver): BridgeActionOutcome {
+        // Global protection checks come first: they answer with the specific
+        // contract code instead of a stale-ref error from a root-only tree.
+        if (windows.isKeyguardLockedSecure()) {
+            return BridgeActionOutcome.fail("the screen is locked", BridgeActionCodes.LOCKED)
+        }
+        if (windows.isOwnAppForeground()) {
+            return BridgeActionOutcome.fail(
+                "Clopsie is in the foreground; the bridge does not drive its own UI",
+                BridgeActionCodes.OWN_APP_REFUSED,
+            )
+        }
+        action.durationMs?.let { duration ->
+            if (duration > maxDurationMs) {
+                // Reject rather than clamp silently (design section 2.4).
+                return BridgeActionOutcome.fail("durationMs must be at most $maxDurationMs")
+            }
+        }
+        action.text?.let { text ->
+            if (text.toByteArray(Charsets.UTF_8).size > BridgeProtocol.MAX_ACTION_TEXT_BYTES) {
+                return BridgeActionOutcome.fail("text exceeds ${BridgeProtocol.MAX_ACTION_TEXT_BYTES} bytes UTF-8")
+            }
+        }
+        val screen = try {
+            windows.screen()
+        } catch (_: Exception) {
+            return BridgeActionOutcome.fail("the window source is unavailable")
+        }
+        return when (action.action) {
+            "tap" -> tapOrLongPress(action, resolver, screen, longPress = false)
+            "longPress" -> tapOrLongPress(action, resolver, screen, longPress = true)
+            "swipe" -> swipe(action, screen)
+            "type" -> type(action, resolver)
+            "scroll" -> scroll(action, resolver, screen)
+            "focus" -> focus(action, resolver)
+            "back", "home", "recents" -> global(action)
+            else -> BridgeActionOutcome.fail("unsupported action \"${action.action}\"")
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Resolution
+    // ------------------------------------------------------------------
+
+    private class ResolvedTarget(val node: BridgeNode, val path: String)
+
+    private sealed interface Resolution {
+        data class Resolved(val target: ResolvedTarget) : Resolution
+        data class Failed(val outcome: BridgeActionOutcome) : Resolution
+    }
+
+    /**
+     * Act-time re-resolution: index lookup, bounded re-traversal, the same
+     * matcher the ref allocator uses, then package/role verification. A ref
+     * with no live match is `stale_ref`; label text is never searched.
+     */
+    private fun resolveRef(ref: String, resolver: BridgeRefResolver): Resolution {
+        val entry = try {
+            resolver.indexEntry(ref)
+        } catch (_: Exception) {
+            return Resolution.Failed(BridgeActionOutcome.fail("ref $ref is not in the latest snapshot; refresh with eye_state", BridgeActionCodes.STALE_REF))
+        } ?: return Resolution.Failed(
+            BridgeActionOutcome.fail("ref $ref is not in the latest snapshot; refresh with eye_state", BridgeActionCodes.STALE_REF),
+        )
+        val read = try {
+            windows.readWindows(resolveBudgetMs)
+        } catch (_: Exception) {
+            return Resolution.Failed(BridgeActionOutcome.fail("the window source is unavailable"))
+        }
+        val readWindows = when (read) {
+            is BridgeWindowRead.Ok -> read.windows
+            is BridgeWindowRead.TimedOut -> {
+                return Resolution.Failed(BridgeActionOutcome.fail("timed out re-resolving ref $ref"))
+            }
+            is BridgeWindowRead.Unavailable -> {
+                return Resolution.Failed(BridgeActionOutcome.fail("the accessibility sensor is unavailable"))
+            }
+        }
+        val screen = try {
+            windows.screen()
+        } catch (_: Exception) {
+            return Resolution.Failed(BridgeActionOutcome.fail("the window source is unavailable"))
+        }
+        val tree = try {
+            SnapshotBuilder.build(readWindows, screen, SnapshotOptions(ownPackage = ownPackage))
+        } catch (_: Exception) {
+            return Resolution.Failed(BridgeActionOutcome.fail("the window source is unavailable"))
+        }
+        val assigned = try {
+            resolver.assignForResolution(tree)
+        } catch (_: Exception) {
+            return Resolution.Failed(BridgeActionOutcome.fail("the ref index is unavailable"))
+        }
+        val match = assigned.nodes.firstOrNull { it.node.ref == ref }
+            ?: return Resolution.Failed(
+                BridgeActionOutcome.fail("ref $ref is stale; refresh with eye_state", BridgeActionCodes.STALE_REF),
+            )
+        val node = match.node
+        if (entry.packageName != null && node.packageName != null && entry.packageName != node.packageName) {
+            return Resolution.Failed(
+                BridgeActionOutcome.fail("ref $ref changed package since the last snapshot", BridgeActionCodes.STALE_REF),
+            )
+        }
+        if (entry.role != node.role) {
+            return Resolution.Failed(
+                BridgeActionOutcome.fail("ref $ref changed role since the last snapshot", BridgeActionCodes.STALE_REF),
+            )
+        }
+        return Resolution.Resolved(ResolvedTarget(node, match.path))
+    }
+
+    /** Design step 3: positive-area bounds with a centre inside the screen, or an actionable node. */
+    private fun boundsAcceptable(node: BridgeNode, screen: BridgeScreen): Boolean {
+        if (node.bounds.hasArea &&
+            node.bounds.centerX in 0 until screen.width &&
+            node.bounds.centerY in 0 until screen.height
+        ) {
+            return true
+        }
+        return node.flags.any { it in ACTIONABLE_FLAGS }
+    }
+
+    // ------------------------------------------------------------------
+    // Execution per action (design section 2.4 table)
+    // ------------------------------------------------------------------
+
+    private fun tapOrLongPress(
+        action: ActionMessage,
+        resolver: BridgeRefResolver,
+        screen: BridgeScreen,
+        longPress: Boolean,
+    ): BridgeActionOutcome {
+        val duration = if (longPress) action.durationMs ?: DEFAULT_LONG_PRESS_MS else TAP_STROKE_MS
+        val ref = action.ref
+        if (ref != null) {
+            return when (val resolution = resolveRef(ref, resolver)) {
+                is Resolution.Failed -> resolution.outcome
+                is Resolution.Resolved -> {
+                    val node = resolution.target.node
+                    if (!boundsAcceptable(node, screen)) {
+                        return BridgeActionOutcome.fail("target bounds are outside the screen")
+                    }
+                    val op = if (longPress) BridgeNodeOp.LONG_CLICK else BridgeNodeOp.CLICK
+                    when (windows.performByPath(resolution.target.path, op)) {
+                        BridgeNodeOpResult.DONE -> BridgeActionOutcome.ok()
+                        BridgeNodeOpResult.PATH_GONE -> BridgeActionOutcome.fail(
+                            "ref $ref is stale; refresh with eye_state", BridgeActionCodes.STALE_REF,
+                        )
+                        BridgeNodeOpResult.PASSWORD -> BridgeActionOutcome.fail(
+                            "refusing to act on a password field", BridgeActionCodes.PASSWORD_REFUSED,
+                        )
+                        BridgeNodeOpResult.NOT_OFFERED -> gestureFallback(node, screen, duration)
+                        BridgeNodeOpResult.FAILED -> BridgeActionOutcome.fail("the target node refused the action")
+                    }
+                }
+            }
+        }
+        val x = action.x
+        val y = action.y
+        if (x == null || y == null) {
+            return BridgeActionOutcome.fail("the action requires ref or both x and y")
+        }
+        if (x !in 0 until screen.width || y !in 0 until screen.height) {
+            return BridgeActionOutcome.fail("coordinates are outside the screen")
+        }
+        return if (windows.dispatchPress(x, y, duration)) {
+            BridgeActionOutcome.ok()
+        } else {
+            BridgeActionOutcome.fail("the gesture was not completed")
+        }
+    }
+
+    /** The node action was not offered: fall back to the gesture at the live centre. */
+    private fun gestureFallback(node: BridgeNode, screen: BridgeScreen, durationMs: Int): BridgeActionOutcome {
+        if (!node.bounds.hasArea) {
+            return BridgeActionOutcome.fail("the target has no bounds and does not offer the action")
+        }
+        val x = node.bounds.centerX
+        val y = node.bounds.centerY
+        if (x !in 0 until screen.width || y !in 0 until screen.height) {
+            return BridgeActionOutcome.fail("target bounds are outside the screen")
+        }
+        return if (windows.dispatchPress(x, y, durationMs)) {
+            BridgeActionOutcome.ok()
+        } else {
+            BridgeActionOutcome.fail("the gesture was not completed")
+        }
+    }
+
+    private fun swipe(action: ActionMessage, screen: BridgeScreen): BridgeActionOutcome {
+        val x1 = action.x
+        val x2 = action.x2
+        val y1 = action.y
+        val y2 = action.y2
+        if (x1 == null || x2 == null || y1 == null || y2 == null) {
+            return BridgeActionOutcome.fail("swipe is missing coordinates")
+        }
+        // Coordinates are re-validated inside the current screen on the phone,
+        // not only on the PC (design section 2.4).
+        if (x1 !in 0 until screen.width || x2 !in 0 until screen.width ||
+            y1 !in 0 until screen.height || y2 !in 0 until screen.height
+        ) {
+            return BridgeActionOutcome.fail("swipe coordinates are outside the screen")
+        }
+        val duration = action.durationMs ?: DEFAULT_SWIPE_MS
+        return if (windows.dispatchSwipe(x1, y1, x2, y2, duration)) {
+            BridgeActionOutcome.ok()
+        } else {
+            BridgeActionOutcome.fail("the gesture was not completed")
+        }
+    }
+
+    private fun type(action: ActionMessage, resolver: BridgeRefResolver): BridgeActionOutcome {
+        val text = action.text ?: return BridgeActionOutcome.fail("the type action is missing text")
+        val ref = action.ref
+        if (ref != null) {
+            return when (val resolution = resolveRef(ref, resolver)) {
+                is Resolution.Failed -> resolution.outcome
+                is Resolution.Resolved -> {
+                    val node = resolution.target.node
+                    if ("password" in node.flags) {
+                        return BridgeActionOutcome.fail("refusing to type into a password field", BridgeActionCodes.PASSWORD_REFUSED)
+                    }
+                    if ("editable" !in node.flags) {
+                        return BridgeActionOutcome.fail("the target node is not editable")
+                    }
+                    when (windows.performByPath(resolution.target.path, BridgeNodeOp.SET_TEXT, text)) {
+                        BridgeNodeOpResult.DONE -> BridgeActionOutcome.ok()
+                        BridgeNodeOpResult.PASSWORD -> BridgeActionOutcome.fail(
+                            "refusing to type into a password field", BridgeActionCodes.PASSWORD_REFUSED,
+                        )
+                        BridgeNodeOpResult.PATH_GONE -> BridgeActionOutcome.fail(
+                            "ref $ref is stale; refresh with eye_state", BridgeActionCodes.STALE_REF,
+                        )
+                        BridgeNodeOpResult.NOT_OFFERED -> BridgeActionOutcome.fail("the target node does not accept text")
+                        BridgeNodeOpResult.FAILED -> BridgeActionOutcome.fail("text could not be set on the target node")
+                    }
+                }
+            }
+        }
+        // Without a ref the target is the currently focused editable node.
+        return when (windows.focusedEditableTarget()) {
+            BridgeFocusedTarget.NONE -> BridgeActionOutcome.fail("no focused editable field")
+            BridgeFocusedTarget.PASSWORD -> BridgeActionOutcome.fail(
+                "refusing to type into a password field", BridgeActionCodes.PASSWORD_REFUSED,
+            )
+            BridgeFocusedTarget.EDITABLE -> when (windows.performFocusedSetText(text)) {
+                BridgeNodeOpResult.DONE -> BridgeActionOutcome.ok()
+                BridgeNodeOpResult.PASSWORD -> BridgeActionOutcome.fail(
+                    "refusing to type into a password field", BridgeActionCodes.PASSWORD_REFUSED,
+                )
+                BridgeNodeOpResult.NOT_OFFERED -> BridgeActionOutcome.fail("the focused field does not accept text")
+                BridgeNodeOpResult.FAILED -> BridgeActionOutcome.fail("text could not be set on the focused field")
+                else -> BridgeActionOutcome.fail("text could not be set on the focused field")
+            }
+        }
+    }
+
+    private fun scroll(action: ActionMessage, resolver: BridgeRefResolver, screen: BridgeScreen): BridgeActionOutcome {
+        val op = when (action.direction) {
+            "forward" -> BridgeNodeOp.SCROLL_FORWARD
+            "backward" -> BridgeNodeOp.SCROLL_BACKWARD
+            "left" -> BridgeNodeOp.SCROLL_LEFT
+            "right" -> BridgeNodeOp.SCROLL_RIGHT
+            else -> return BridgeActionOutcome.fail("scroll direction must be forward, backward, left, or right")
+        }
+        val ref = action.ref
+        val x = action.x
+        val y = action.y
+        if (ref != null) {
+            return when (val resolution = resolveRef(ref, resolver)) {
+                is Resolution.Failed -> resolution.outcome
+                is Resolution.Resolved -> {
+                    if (!boundsAcceptable(resolution.target.node, screen)) {
+                        return BridgeActionOutcome.fail("target bounds are outside the screen")
+                    }
+                    mapScrollResult(
+                        windows.performByPath(resolution.target.path, op),
+                        "no scrollable ancestor for direction ${action.direction}",
+                    )
+                }
+            }
+        }
+        if (x != null && y != null) {
+            if (x !in 0 until screen.width || y !in 0 until screen.height) {
+                return BridgeActionOutcome.fail("the scroll anchor is outside the screen")
+            }
+            return mapScrollResult(
+                windows.performScrollFromPoint(x, y, op),
+                "no scrollable node at the anchor for direction ${action.direction}",
+            )
+        }
+        // No ref and no anchor: fall back to the focused scrollable node. No swipe
+        // fallback anywhere, by design: deterministic beats clever.
+        return mapScrollResult(
+            windows.performScrollFromFocused(op),
+            "no focused scrollable node for direction ${action.direction}",
+        )
+    }
+
+    private fun mapScrollResult(result: BridgeNodeOpResult, notScrollable: String): BridgeActionOutcome = when (result) {
+        BridgeNodeOpResult.DONE -> BridgeActionOutcome.ok()
+        BridgeNodeOpResult.PATH_GONE -> BridgeActionOutcome.fail("the target is stale; refresh with eye_state", BridgeActionCodes.STALE_REF)
+        BridgeNodeOpResult.PASSWORD -> BridgeActionOutcome.fail(
+            "refusing to scroll from a password field", BridgeActionCodes.PASSWORD_REFUSED,
+        )
+        BridgeNodeOpResult.NOT_OFFERED -> BridgeActionOutcome.fail(notScrollable)
+        BridgeNodeOpResult.FAILED -> BridgeActionOutcome.fail("the scroll action failed")
+    }
+
+    private fun focus(action: ActionMessage, resolver: BridgeRefResolver): BridgeActionOutcome {
+        val ref = action.ref ?: return BridgeActionOutcome.fail("the focus action requires ref")
+        return when (val resolution = resolveRef(ref, resolver)) {
+            is Resolution.Failed -> resolution.outcome
+            is Resolution.Resolved -> {
+                if (!boundsAcceptable(resolution.target.node, windows.screen())) {
+                    return BridgeActionOutcome.fail("target bounds are outside the screen")
+                }
+                when (windows.performByPath(resolution.target.path, BridgeNodeOp.FOCUS)) {
+                    BridgeNodeOpResult.DONE -> BridgeActionOutcome.ok()
+                    BridgeNodeOpResult.PATH_GONE -> BridgeActionOutcome.fail(
+                        "ref $ref is stale; refresh with eye_state", BridgeActionCodes.STALE_REF,
+                    )
+                    BridgeNodeOpResult.NOT_OFFERED -> BridgeActionOutcome.fail("the target node does not offer focus")
+                    BridgeNodeOpResult.PASSWORD -> BridgeActionOutcome.fail(
+                        "refusing to focus a password field", BridgeActionCodes.PASSWORD_REFUSED,
+                    )
+                    BridgeNodeOpResult.FAILED -> BridgeActionOutcome.fail("focus failed on the target node")
+                }
+            }
+        }
+    }
+
+    private fun global(action: ActionMessage): BridgeActionOutcome {
+        val globalAction = when (action.action) {
+            "back" -> BridgeGlobalAction.BACK
+            "home" -> BridgeGlobalAction.HOME
+            "recents" -> BridgeGlobalAction.RECENTS
+            else -> return BridgeActionOutcome.fail("unsupported action \"${action.action}\"")
+        }
+        return if (windows.performGlobal(globalAction)) {
+            BridgeActionOutcome.ok()
+        } else {
+            BridgeActionOutcome.fail("global action ${action.action} failed")
+        }
+    }
+
+    companion object {
+        const val DEFAULT_OWN_PACKAGE = "org.clopsie.app"
+        const val DEFAULT_RESOLVE_BUDGET_MS = 250L
+        const val DEFAULT_MAX_DURATION_MS = 10_000
+        const val TAP_STROKE_MS = 100
+        const val DEFAULT_LONG_PRESS_MS = 500
+        const val DEFAULT_SWIPE_MS = 300
+        private val ACTIONABLE_FLAGS = setOf(
+            "clickable", "long-clickable", "editable", "focusable", "scrollable", "checkable",
+        )
+    }
+}
