@@ -147,6 +147,19 @@ function stripControlChars(value: string): string {
     .trim();
 }
 
+/**
+ * Capture id at the start of a phone capture error message. The phone cannot
+ * put the id in a structured error field, so a capture failure is answered as
+ * "capture <id>: <message>" (worker failure) or "capture <id> refused:
+ * <message>" (session refusal). Only a bounded, safe identifier is accepted.
+ */
+const CAPTURE_ERROR_MESSAGE_PATTERN = /^capture ([A-Za-z0-9_.:-]{1,128})(?::|\s+refused:)/;
+
+/** Extract the capture id from a phone capture error message, or null. */
+export function captureIdFromErrorMessage(message: string): string | null {
+  return CAPTURE_ERROR_MESSAGE_PATTERN.exec(stripControlChars(message))?.[1] ?? null;
+}
+
 /** Map a phone-sent error message to an actionable BridgeError. */
 export function mapRemoteError(message: Pick<BridgeErrorMessage, "code" | "message">): BridgeError {
   const remoteCode = stripControlChars(message.code).slice(0, 64);
@@ -543,6 +556,17 @@ export class BridgeSession {
       case "error": {
         const mapped = mapRemoteError(message);
         this.remoteError = { code: mapped.code, message: mapped.message, at: this.now() };
+        // A capture failure carries its id in the message text. Reject only the
+        // matching waiter with the phone error; a late or unknown id is ignored
+        // so it can neither resolve twice nor tear the session down. The
+        // capture timeout stays the fallback when the phone answers nothing.
+        if (!strictRemoteError) {
+          const captureId = captureIdFromErrorMessage(message.message);
+          if (captureId !== null) {
+            this.rejectCaptureById(captureId, mapped);
+            return;
+          }
+        }
         if (strictRemoteError || mapped.code === "permission_denied") throw mapped;
         return;
       }
@@ -798,6 +822,17 @@ export class BridgeSession {
         { details, ...(message.code !== undefined ? { reason: message.code } : {}) },
       ),
     );
+  }
+
+  /** Reject one pending capture by id; unknown or already-settled ids are ignored. */
+  private rejectCaptureById(id: string, error: BridgeError): boolean {
+    const index = this.pendingCaptures.findIndex((waiter) => waiter.id === id);
+    if (index < 0) return false;
+    const waiter = this.pendingCaptures.splice(index, 1)[0];
+    if (waiter === undefined) return false;
+    clearTimeout(waiter.timer);
+    waiter.reject(error);
+    return true;
   }
 
   captureScreenshot(): Promise<BridgeScreenshotEntry> {
