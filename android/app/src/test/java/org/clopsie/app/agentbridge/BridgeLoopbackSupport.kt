@@ -231,7 +231,7 @@ class SessionFixture(
     advertised: List<String> = PHONE_CAPABILITIES,
     pcCapabilities: Set<String> = FakePc.PC_CAPABILITIES,
     clock: () -> Long = { System.currentTimeMillis() },
-    peer: PairedPeer = testPeer(),
+    val peer: PairedPeer = testPeer(),
 ) {
     val phoneToPc = BytePipe()
     val pcToPhone = BytePipe()
