@@ -25,7 +25,8 @@ export type BridgeErrorCode =
   | "model_unavailable"
   | "kill_switch"
   | "rate_limited"
-  | "package_denied";
+  | "package_denied"
+  | "unsupported";
 
 export interface BridgeErrorOptions {
   /** Specific next step shown to the agent or user. */
@@ -69,6 +70,26 @@ const DEFAULT_HINTS: Record<BridgeErrorCode, string> = {
     "The PC-side per-device action rate limit was hit. Wait for retryAfterMs (see details), then retry; actions already sent are unaffected.",
   package_denied:
     "The target package is on the sensitive-package denylist (package manager, permission controller, Settings). Use back, home, or recents to leave; an operator can change CLOPSIE_BRIDGE_SENSITIVE_PACKAGES.",
+  unsupported:
+    "This phone did not advertise the capability the action needs. Agent Bridge v1.2 actions (launchApp, openUrl, notificationShade, imeAction) need a matching phone capability; update the Clopsie app or use an action the phone supports.",
+};
+
+/**
+ * Reason-aware hints for v1.2 action.result codes. The session keeps the wire
+ * code in BridgeError.reason, so a generic action_failed still tells the agent
+ * the actionable next step instead of an unhelpful "action failed".
+ */
+const ACTION_RESULT_HINTS: Record<string, string> = {
+  app_not_found:
+    "Check the package name; only apps with a launcher entry that are visible to Clopsie can be launched. Relaunch the app that was just on screen with the package from eye_state.app.",
+  not_launchable:
+    "The package exists but has no MAIN/LAUNCHER activity. Open it from its launcher icon instead, or use another package.",
+  invalid_url:
+    "Use an absolute http or https URL with a non-empty host and no credentials, then retry openUrl.",
+  no_handler: "No browser or app resolves that URL. Try another URL, or open a browser first.",
+  no_ime_target: "No editable field has focus. Tap or type into a text field first, then retry imeAction.",
+  unsupported:
+    "This Android version lacks the action: notificationShade dismiss needs API 31+, and imeAction needs API 30+. Use another action.",
 };
 
 export class BridgeError extends Error {
@@ -92,12 +113,15 @@ export function hintForBridgeError(code: BridgeErrorCode): string {
 }
 
 export function bridgeErrorHint(error: BridgeError): string {
+  if (error.code === "action_failed" && error.reason !== undefined) {
+    const actionHint = ACTION_RESULT_HINTS[error.reason];
+    if (actionHint !== undefined) return actionHint;
+  }
   return error.hint ?? DEFAULT_HINTS[error.code];
 }
 
 export function formatBridgeError(error: BridgeError): string {
-  const hint = error.hint ?? DEFAULT_HINTS[error.code];
-  return `${error.code}: ${error.message}\nHint: ${hint}`;
+  return `${error.code}: ${error.message}\nHint: ${bridgeErrorHint(error)}`;
 }
 
 /**

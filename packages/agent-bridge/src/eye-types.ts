@@ -6,6 +6,7 @@ import type {
   BridgeEventMessage,
   BridgeScreen,
   BridgeScrollDirection,
+  BridgeShadeMode,
 } from "./protocol.js";
 
 export const EYE_EVENT_LOG_WINDOW_MS = 5 * 60_000;
@@ -175,6 +176,12 @@ export interface EyeActInput {
   durationMs?: number;
   direction?: BridgeScrollDirection;
   settleTimeoutMs?: number;
+  /** v1.2 launchApp target package. */
+  package?: string;
+  /** v1.2 openUrl target (absolute http/https URL). */
+  url?: string;
+  /** v1.2 notificationShade mode. */
+  mode?: BridgeShadeMode;
 }
 
 export interface EyeActActionResult {

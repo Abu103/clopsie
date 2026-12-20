@@ -1050,6 +1050,19 @@ export class AgentBridge {
     return { device: { ...session.peer.device }, ...result };
   }
 
+  /**
+   * Capabilities the connected phone advertised in its hello. Used to gate
+   * v1.2 actions before sending: an unadvertised action would be a fatal
+   * protocol_error on the phone, which closes the connection.
+   */
+  connectedPhoneCapabilities(deviceRef?: string): { device: LinkDevice; capabilities: string[] } {
+    const session = this.resolveSession(deviceRef);
+    return {
+      device: { ...session.peer.device },
+      capabilities: [...session.phoneHello.capabilities],
+    };
+  }
+
   eventsSince(deviceRef: string | undefined, sinceSeq: number): BridgeEventsResult {
     const session = this.resolveSession(deviceRef);
     const slice = session.cache.eventsSince(sinceSeq);

@@ -264,7 +264,7 @@ describe("issue 61 kill switch", () => {
 
   it("is exposed as an MCP tool and in bridge_status", async () => {
     const fixture = await makeFixture();
-    const server = new McpServer({ bridge: fixture.bridge, version: "0.1.0" });
+    const server = new McpServer({ bridge: fixture.bridge, version: "0.1.0", profile: "full" });
     await initialize(server);
     await callTool(server, "bridge_connect");
 

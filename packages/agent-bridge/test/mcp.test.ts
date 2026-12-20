@@ -105,7 +105,7 @@ async function callTool(
 describe("Agent Bridge MCP server", () => {
   it("implements initialize, notifications, ping, and lists exactly the 23 contract tools", async () => {
     const fixture = await makeFixture();
-    const server = new McpServer({ bridge: fixture.bridge, version: "0.1.0" });
+    const server = new McpServer({ bridge: fixture.bridge, version: "0.1.0", profile: "full" });
 
     const early = await server.handle({ jsonrpc: "2.0", id: 1, method: "tools/list" });
     expectRpcError(early, -32002);
@@ -144,7 +144,7 @@ describe("Agent Bridge MCP server", () => {
 
   it("drives the full tool surface over the loopback mock bridge", async () => {
     const fixture = await makeFixture();
-    const server = new McpServer({ bridge: fixture.bridge, version: "0.1.0" });
+    const server = new McpServer({ bridge: fixture.bridge, version: "0.1.0", profile: "full" });
     await initialize(server);
 
     const devices = await callTool(server, "bridge_devices");
@@ -234,7 +234,7 @@ describe("Agent Bridge MCP server", () => {
     const fixture = await makeFixture();
     const input = new PassThrough();
     const output = new PassThrough();
-    const handle = serveMcpStdio({ input, output, bridge: fixture.bridge, version: "0.1.0" });
+    const handle = serveMcpStdio({ input, output, bridge: fixture.bridge, version: "0.1.0", profile: "full" });
     let buffer = "";
     output.on("data", (chunk: Buffer | string) => {
       buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
@@ -290,7 +290,7 @@ describe("Agent Bridge MCP server", () => {
       pairedAt: Date.now(),
       lastLan: { ...fixture.endpoint },
     });
-    const server = new McpServer({ bridge: fixture.bridge, version: "0.1.0" });
+    const server = new McpServer({ bridge: fixture.bridge, version: "0.1.0", profile: "full" });
     await initialize(server);
 
     const devices = await callTool(server, "bridge_devices");
