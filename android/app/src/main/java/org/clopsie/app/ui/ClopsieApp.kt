@@ -25,10 +25,12 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -44,6 +46,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.clopsie.app.AppGraph
 
 enum class ClopsieTab(val label: String) {
@@ -55,10 +58,42 @@ enum class ClopsieTab(val label: String) {
 }
 
 @Composable
-fun ClopsieApp(graph: AppGraph) {
+fun ClopsieApp(
+    graph: AppGraph,
+    openLinkTransferId: String? = null,
+    onOpenLinkHandled: () -> Unit = {},
+) {
     var selectedIndex by rememberSaveable { mutableStateOf(0) }
     val selected by remember { derivedStateOf { ClopsieTab.entries[selectedIndex] } }
     val saveableStateHolder = rememberSaveableStateHolder()
+
+    // One collection for the root prompt, the snooze pruning, and the banner
+    // decision: they must all agree on the same pending-offer snapshot.
+    val linkState by graph.link.state.collectAsStateWithLifecycle()
+    val pendingOffers = linkState.pendingOffers
+    // A set is not Bundle-saveable; save the transfer-id list instead.
+    var snoozedOfferIds by rememberSaveable(
+        stateSaver = listSaver<Set<String>, String>(
+            save = { it.toList() },
+            restore = { it.toSet() },
+        ),
+    ) { mutableStateOf(emptySet()) }
+    LaunchedEffect(pendingOffers) {
+        snoozedOfferIds = pruneSnoozedIds(pendingOffers, snoozedOfferIds)
+    }
+    val reviewTarget = snoozedBannerOffer(pendingOffers, snoozedOfferIds)
+    val onReviewOffer: (() -> Unit)? = reviewTarget?.let { target ->
+        { snoozedOfferIds = snoozedOfferIds - target.transferId }
+    }
+
+    // A notification tap asks for the Link tab; the app-root dialog shows on
+    // any tab, this just lands the user on the queue overview.
+    LaunchedEffect(openLinkTransferId) {
+        if (openLinkTransferId != null) {
+            selectedIndex = ClopsieTab.LINK.ordinal
+            onOpenLinkHandled()
+        }
+    }
 
     BoxWithConstraints(
         modifier = Modifier
@@ -128,13 +163,22 @@ fun ClopsieApp(graph: AppGraph) {
                             ClopsieTab.RECORD -> RecordScreen(graph)
                             ClopsieTab.LIBRARY -> LibraryScreen(graph)
                             ClopsieTab.PROVIDERS -> ProvidersScreen(graph)
-                            ClopsieTab.LINK -> LinkScreen(graph)
+                            ClopsieTab.LINK -> LinkScreen(graph, onReviewOffer = onReviewOffer)
                             ClopsieTab.SETTINGS -> SettingsScreen(graph)
                         }
                     }
                 }
             }
         }
+        // Offers can arrive on any tab; the host yields while a SAS
+        // confirmation is pending so the two modals never stack.
+        LinkPromptHost(
+            graph = graph,
+            state = linkState,
+            snoozedOfferIds = snoozedOfferIds,
+            onSnoozeOffer = { snoozedOfferIds = snoozedOfferIds + it },
+            onOpenLinkTab = { selectedIndex = ClopsieTab.LINK.ordinal },
+        )
         // Pairing can start from any tab (QR, manual, or a PC-initiated host
         // pairing), so the blocking SAS confirmation lives at the app root.
         LinkSasPrompt(graph.link)

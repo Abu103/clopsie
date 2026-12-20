@@ -17,6 +17,7 @@ import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -36,6 +37,11 @@ class LinkService : Service() {
 
     @Volatile
     private var stopRequested = false
+
+    private var offerCollector: Job? = null
+    private val offerLock = Any()
+    private val postedOfferIds = HashSet<Int>()
+    private var offerNotificationsStopped = false
 
     private val lifecycle = LinkServiceLifecycle(object : LinkServiceHost {
         override fun markTimedOut(message: String) {
@@ -65,11 +71,32 @@ class LinkService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        createChannel()
+        createChannels()
+        startOfferCollector()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        val action = intent?.action
+        if (action == ACTION_OFFER_ACCEPT || action == ACTION_OFFER_REJECT) {
+            // Resolve through the same broker the dialog uses; a stale tap after
+            // expiry is a no-op and must never start the engine.
+            val transferId = intent?.getStringExtra(EXTRA_TRANSFER_ID)
+            if (transferId != null) {
+                val accept = action == ACTION_OFFER_ACCEPT
+                scope.launch {
+                    try {
+                        runtime.resolveIncomingOffer(transferId, accept)
+                    } catch (_: Exception) {
+                        // The offer is already gone; the action is best effort.
+                    }
+                }
+            }
+            // A tap after process death can revive the service with no engine
+            // behind it: never leave that empty shell running.
+            if (!runtime.isServerActive()) stopSelf()
+            return START_NOT_STICKY
+        }
+        if (action == ACTION_STOP) {
             lifecycle.onStopRequested()
             stopRequested = true
             scope.launch {
@@ -132,6 +159,102 @@ class LinkService : Service() {
         }
     }
 
+    /**
+     * Mirrors pending offers into alerts. The diff is pure policy; this only
+     * executes it. Tracked ids are cancelled again in onDestroy because the
+     * collector can be cancelled before it observes the final empty list.
+     */
+    private fun startOfferCollector() {
+        offerCollector = scope.launch {
+            var previous = emptyList<PendingIncomingOffer>()
+            runtime.state.collect { state ->
+                val plan = planOfferNotifications(previous, state.pendingOffers)
+                previous = state.pendingOffers
+                plan.post.forEach(::notifyOffer)
+                plan.cancelIds.forEach(::cancelOfferNotification)
+            }
+        }
+    }
+
+    @SuppressLint("NotificationPermission")
+    private fun notifyOffer(offer: PendingIncomingOffer) {
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        val id = offerNotificationId(offer.transferId)
+        synchronized(offerLock) {
+            if (offerNotificationsStopped) return
+            try {
+                manager.notify(id, buildOfferNotification(offer, id))
+                postedOfferIds.add(id)
+            } catch (_: Exception) {
+                // Notification permission may be denied; the in-app surfaces still work.
+            }
+        }
+    }
+
+    private fun cancelOfferNotification(id: Int) {
+        synchronized(offerLock) {
+            try {
+                getSystemService(NotificationManager::class.java)?.cancel(id)
+            } catch (_: Exception) {
+                // A denied permission or missing manager never stops the listener.
+            }
+            postedOfferIds.remove(id)
+        }
+    }
+
+    private fun stopOfferNotifications() {
+        synchronized(offerLock) {
+            offerNotificationsStopped = true
+            val manager = getSystemService(NotificationManager::class.java)
+            for (id in postedOfferIds) {
+                try {
+                    manager?.cancel(id)
+                } catch (_: Exception) {
+                    // Best effort during teardown.
+                }
+            }
+            postedOfferIds.clear()
+        }
+    }
+
+    private fun buildOfferNotification(offer: PendingIncomingOffer, id: Int): Notification {
+        // PendingIntent equality ignores extras, so every offer and every action
+        // needs its own request code or they clobber each other.
+        val contentIntent = PendingIntent.getActivity(
+            this,
+            id + 2,
+            Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra(MainActivity.EXTRA_OPEN_LINK, offer.transferId),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val acceptIntent = PendingIntent.getService(
+            this,
+            id,
+            Intent(this, LinkService::class.java)
+                .setAction(ACTION_OFFER_ACCEPT)
+                .putExtra(EXTRA_TRANSFER_ID, offer.transferId),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val rejectIntent = PendingIntent.getService(
+            this,
+            id + 1,
+            Intent(this, LinkService::class.java)
+                .setAction(ACTION_OFFER_REJECT)
+                .putExtra(EXTRA_TRANSFER_ID, offer.transferId),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        return NotificationCompat.Builder(this, CHANNEL_OFFERS_ID)
+            .setSmallIcon(R.drawable.ic_stat_clopsie)
+            .setContentTitle(offerNotificationTitle(offer))
+            .setContentText(offerNotificationText(offer))
+            .setContentIntent(contentIntent)
+            .setAutoCancel(true)
+            .addAction(0, "Accept", acceptIntent)
+            .addAction(0, "Reject", rejectIntent)
+            .build()
+    }
+
     @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
     override fun onTimeout(startId: Int, fgsType: Int) {
         lifecycle.onTimeout()
@@ -140,6 +263,11 @@ class LinkService : Service() {
     override fun onDestroy() {
         lifecycle.onStopRequested()
         stopRequested = true
+        // Cancel the collector and every tracked alert before the scope dies:
+        // the diff may never observe the final empty offer list.
+        offerCollector?.cancel()
+        offerCollector = null
+        stopOfferNotifications()
         // The service scope must not outlive the service: a pending start/stop
         // launch would keep running after onDestroy (issue #53, finding 7).
         scope.cancel()
@@ -192,21 +320,34 @@ class LinkService : Service() {
         }
     }
 
-    private fun createChannel() {
+    private fun createChannels() {
         val manager = getSystemService(NotificationManager::class.java) ?: return
-        val channel = NotificationChannel(
+        val serviceChannel = NotificationChannel(
             CHANNEL_ID,
             "Clopsie Link",
             NotificationManager.IMPORTANCE_LOW,
         )
-        channel.description = "Keeps Clopsie reachable to paired devices while you choose."
-        manager.createNotificationChannel(channel)
+        serviceChannel.description = "Keeps Clopsie reachable to paired devices while you choose."
+        manager.createNotificationChannel(serviceChannel)
+        // Offers must not ride the silent service channel or they never
+        // surface as heads-up alerts.
+        val offersChannel = NotificationChannel(
+            CHANNEL_OFFERS_ID,
+            "Incoming Link files",
+            NotificationManager.IMPORTANCE_HIGH,
+        )
+        offersChannel.description = "Files offered by paired devices. Nothing is saved until you accept."
+        manager.createNotificationChannel(offersChannel)
     }
 
     companion object {
         const val ACTION_START = "org.clopsie.app.action.LINK_START"
         const val ACTION_STOP = "org.clopsie.app.action.LINK_STOP"
+        const val ACTION_OFFER_ACCEPT = "org.clopsie.app.action.LINK_OFFER_ACCEPT"
+        const val ACTION_OFFER_REJECT = "org.clopsie.app.action.LINK_OFFER_REJECT"
+        const val EXTRA_TRANSFER_ID = "org.clopsie.app.extra.TRANSFER_ID"
         private const val CHANNEL_ID = "clopsie_link"
+        private const val CHANNEL_OFFERS_ID = "clopsie_link_offers"
         private const val NOTIFICATION_ID = 2001
 
         fun start(context: Context) {

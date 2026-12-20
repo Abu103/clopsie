@@ -34,6 +34,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
@@ -56,6 +57,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -122,7 +126,7 @@ private class PairingFormState(
 }
 
 @Composable
-fun LinkScreen(graph: AppGraph) {
+fun LinkScreen(graph: AppGraph, onReviewOffer: (() -> Unit)? = null) {
     val context = LocalContext.current
     val link = graph.link
     val scope = rememberCoroutineScope()
@@ -215,6 +219,20 @@ fun LinkScreen(graph: AppGraph) {
             )
         }
         item { LinkFeedback(link, localMessage, localError) }
+
+        // The queue overview sits above the fold: offers can arrive from any
+        // tab and this section is the way back to a snoozed one.
+        if (pendingOffers.isNotEmpty()) {
+            item {
+                IncomingOffersSection(
+                    link = link,
+                    offers = pendingOffers,
+                    onReviewOffer = onReviewOffer,
+                    onMessage = { localMessage = it; localError = null },
+                    onError = { localError = it; localMessage = null },
+                )
+            }
+        }
 
         item {
             NearbyServiceCard(
@@ -346,17 +364,6 @@ fun LinkScreen(graph: AppGraph) {
             )
         }
 
-        if (pendingOffers.isNotEmpty()) {
-            item {
-                IncomingOffersSection(
-                    link = link,
-                    offers = pendingOffers,
-                    onMessage = { localMessage = it; localError = null },
-                    onError = { localError = it; localMessage = null },
-                )
-            }
-        }
-
         item { TransfersSection(link) }
 
         item {
@@ -426,16 +433,30 @@ private fun NearbyServiceCard(
     val serviceLimitReached by remember(snapshot) { derivedStateOf { snapshot.value.serviceLimitReached } }
     val serviceLimitMessage by remember(snapshot) { derivedStateOf { snapshot.value.serviceLimitMessage } }
     val adbReversePort by remember(snapshot) { derivedStateOf { snapshot.value.adbReversePort } }
+    var notificationsGranted by remember { mutableStateOf(notificationsAllowed(context)) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                notificationsGranted = notificationsAllowed(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
+        notificationsGranted = granted
         try {
             LinkService.start(context)
             onMessage(
                 if (granted) {
                     "Link service starting. It stops cleanly if Android's six-hour background limit is reached."
                 } else {
-                    "Link service starting. Notifications are off, so the persistent Stop action may stay hidden; use Stop here in Clopsie."
+                    "Link service starting. Notifications are off, so the persistent Stop action may stay hidden; " +
+                        "use Stop here in Clopsie. Incoming-file alerts won't reach you in the background; offers " +
+                        "expire after two minutes if you are not looking."
                 },
             )
         } catch (error: Exception) {
@@ -490,6 +511,15 @@ private fun NearbyServiceCard(
             MessageText(
                 serviceLimitMessage ?: "Link stopped: Android's six-hour background limit was reached. Start Link again to listen.",
                 isError = true,
+            )
+        }
+        if (serviceActive && Build.VERSION.SDK_INT >= 33 && !notificationsGranted) {
+            // Only the Start flow asks for the permission; this line never launches it.
+            Text(
+                text = "Notifications are off, so incoming-file alerts won't reach you in the background; " +
+                    "offers expire after two minutes if you are not looking.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
             )
         }
         Text(
@@ -1067,6 +1097,7 @@ private fun SendSection(
 private fun IncomingOffersSection(
     link: LinkRuntime,
     offers: List<PendingIncomingOffer>,
+    onReviewOffer: (() -> Unit)? = null,
     onMessage: (String) -> Unit,
     onError: (String) -> Unit,
 ) {
@@ -1076,6 +1107,19 @@ private fun IncomingOffersSection(
         subtitle = "Nothing is saved until you accept. Unanswered offers are declined after two minutes; " +
             "transfers over ${Formats.bytes(LinkInboxLimits.DEFAULT_MAX_TRANSFER_BYTES)} or without free space are rejected.",
     ) {
+        if (onReviewOffer != null) {
+            // The modal for the oldest offer is snoozed; this is the way back.
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "An incoming file is waiting. Review it before it expires.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                TextButton(onClick = onReviewOffer) {
+                    Text("Review")
+                }
+            }
+        }
         offers.forEach { offer ->
             Column(
                 modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
@@ -1091,6 +1135,7 @@ private fun IncomingOffersSection(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                OfferCountdownText(expiresAtMs = offer.expiresAtMs)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1335,3 +1380,8 @@ private fun queryDisplayName(resolver: ContentResolver, uri: Uri): String? = try
 } catch (_: Exception) {
     null
 }
+
+/** POST_NOTIFICATIONS is install-time below API 33. */
+private fun notificationsAllowed(context: Context): Boolean =
+    Build.VERSION.SDK_INT < 33 ||
+        context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED

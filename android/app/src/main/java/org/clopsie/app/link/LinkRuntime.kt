@@ -522,6 +522,12 @@ class LinkRuntime private constructor(context: Context) : LinkServerCallbacks, L
     }
 
     fun forgetPeer(peerId: String) {
+        // Revocation unblocks this peer's waiting offers with false (the same
+        // path as reject); each request's finally removes its state row and the
+        // service diff cancels its notification.
+        _state.value.pendingOffers
+            .filter { it.peerId == peerId }
+            .forEach { offerBroker.cancel(it.transferId) }
         val peer = peerStore.findById(peerId)
         peerStore.remove(peerId)
         if (peer != null) {
