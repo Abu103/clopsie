@@ -662,7 +662,7 @@ private fun PairingCard(
     ) {
         if (lastPairingSas != null) {
             Text(
-                text = "Last pairing SAS ${lastPairingSas.orEmpty()} · compare with the other device before the first transfer.",
+                text = "Last pairing SAS ${lastPairingSas.orEmpty()} was confirmed.",
                 style = MaterialTheme.typography.bodySmall,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.SemiBold,

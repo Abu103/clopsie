@@ -87,7 +87,11 @@ class LinkPairingGate(
         }
     }
 
-    /** A SPAKE2 confirmation failed: count it globally and against its source. */
+    /**
+     * A SPAKE2 confirmation failed: count it globally and against its source.
+     * A SAS the human declined after a verified confirmation MAC counts here
+     * too: the guess was valid, the pairing was not.
+     */
     @Synchronized
     fun failedGuess(attemptId: Long, nowMs: Long, source: String) {
         if (inFlightId == attemptId) {
