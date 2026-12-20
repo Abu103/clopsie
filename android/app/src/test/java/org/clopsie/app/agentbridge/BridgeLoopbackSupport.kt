@@ -326,6 +326,12 @@ class FakeWindowSource(
     var readOverride: BridgeWindowRead? = null
     var readCount = 0
 
+    /** When set, reads after this many calls return a timeout (exercises rebuild failure paths). */
+    var readFailAfter: Int? = null
+
+    /** Runs before a press is recorded; a test can hold the action worker at a known point. */
+    var beforePress: (() -> Unit)? = null
+
     /** Non-null overrides every performByPath outcome. */
     var performOverride: BridgeNodeOpResult? = null
     val performCalls = mutableListOf<Triple<String, BridgeNodeOp, String?>>()
@@ -352,6 +358,8 @@ class FakeWindowSource(
 
     override fun readWindows(budgetMs: Long): BridgeWindowRead {
         readCount++
+        val failAfter = readFailAfter
+        if (failAfter != null && readCount > failAfter) return BridgeWindowRead.TimedOut
         return readOverride ?: BridgeWindowRead.Ok(windows)
     }
 
@@ -416,6 +424,7 @@ class FakeWindowSource(
     }
 
     override fun dispatchPress(x: Int, y: Int, durationMs: Int): Boolean {
+        beforePress?.invoke()
         pressCalls.add(x to y)
         pressDurations.add(durationMs)
         return pressResult
@@ -627,6 +636,46 @@ fun hugeWindowTree(nodeCount: Int): RawWindow {
         contentDescription = label,
         children = children,
     )
+    return rawWindow(packageName = "com.example.app", root = root)
+}
+
+/** Polls [predicate] until it holds or [timeoutMs] passes; returns its final value. */
+fun waitUntil(timeoutMs: Long = 3_000, predicate: () -> Boolean): Boolean {
+    val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+    while (System.nanoTime() < deadline) {
+        if (predicate()) return true
+        Thread.sleep(20)
+    }
+    return predicate()
+}
+
+/**
+ * A [nodeCount]-node tree with maximal per-node wire metadata (long role and
+ * package names, every flag) and no text or label at all: it stays over the
+ * 1 MiB frame limit even after the text-free rebuild, so the rebuild ladder's
+ * later attempts and their failure path are exercised.
+ */
+fun maximalWindowTree(nodeCount: Int): RawWindow {
+    fun node(index: Int): RawNode = rawNode(
+        className = "android.widget." + "VeryLongWidgetName".repeat(8),
+        packageName = "p".repeat(BridgeProtocol.MAX_PACKAGE_CHARS),
+        bounds = BridgeBounds(0, index, 10, index + 1),
+        clickable = true,
+        longClickable = true,
+        focusable = true,
+        scrollable = true,
+        checkable = true,
+        checked = true,
+        enabled = true,
+        focused = true,
+        accessibilityFocused = true,
+        selected = true,
+        password = true,
+        visibleToUser = false,
+    )
+    val children = ArrayList<RawNode>()
+    repeat(nodeCount - 1) { index -> children.add(node(index)) }
+    val root = node(nodeCount - 1).copy(className = "android.widget.FrameLayout", children = children)
     return rawWindow(packageName = "com.example.app", root = root)
 }
 

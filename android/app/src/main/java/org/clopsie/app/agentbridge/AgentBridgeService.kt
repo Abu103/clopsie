@@ -68,6 +68,14 @@ class AgentBridgeService : Service() {
             }
             return START_NOT_STICKY
         }
+        // Started with startForegroundService: the platform requires
+        // startForeground within about five seconds on every path, including
+        // paths that stop the service again (otherwise
+        // ForegroundServiceDidNotStartInTimeException). So go foreground first,
+        // then decide.
+        startForegroundCompat(
+            buildNotification("Starting the Agent Bridge listener on port ${BridgeProtocol.DEFAULT_PORT}…"),
+        )
         // Start conditions, all required (design section 3.1).
         val graph = AppGraph.get(this)
         val settingEnabled = graph.settings.settings.value.agentBridgeEnabled
@@ -81,7 +89,6 @@ class AgentBridgeService : Service() {
             return START_NOT_STICKY
         }
         stopRequested = false
-        startForegroundCompat(buildNotification("Starting the Agent Bridge listener on port ${BridgeProtocol.DEFAULT_PORT}…"))
         // Startup binds the TLS socket and loads the Link identity; keep it off
         // the main thread and report the outcome back to the lifecycle.
         scope.launch {
@@ -190,10 +197,7 @@ class AgentBridgeService : Service() {
             Intent(this, AgentBridgeService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val detail = "A paired PC can see and control this screen while the bridge runs. " +
-            "Only PCs paired in Clopsie Link can connect; passwords are never typed by the bridge, " +
-            "and Clopsie excludes its own screen. Android 15+ stops dataSync services after about " +
-            "six hours; Clopsie stops cleanly and asks you to start it again."
+        val detail = runtime.notificationDetail()
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_clopsie)
             .setContentTitle("Clopsie Agent Bridge is listening")
