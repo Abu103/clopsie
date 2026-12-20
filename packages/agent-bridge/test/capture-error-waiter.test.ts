@@ -114,6 +114,15 @@ describe("issue 77 capture error correlation", () => {
     expect(first.error).toBeUndefined();
     expect(first.value?.screenshot.captureId).toBe(firstId);
     expect(first.value?.screenshot.data[4]).toBe(0x2a);
+
+    // A duplicate frame for the capture that already failed is a late answer:
+    // keep the session up and do not settle anything twice.
+    await fixture.mock.pushScreenshot({
+      captureId: secondId,
+      data: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x2b, 0xff, 0xd9]),
+    });
+    await delay(100);
+    expect(fixture.bridge.listDevices().devices[0].connected).toBe(true);
   });
 
   it("ignores a capture error with an unknown id and keeps the session up", async () => {
@@ -143,6 +152,14 @@ describe("issue 77 capture error correlation", () => {
     await waitFor(() => pending.settled, 2000, "capture answer after ignored error");
     expect(pending.error).toBeUndefined();
     expect(pending.value?.screenshot.data[4]).toBe(0x3b);
+
+    // A second frame for the same capture is late: ignore it without throwing.
+    await fixture.mock.pushScreenshot({
+      captureId,
+      data: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x3c, 0xff, 0xd9]),
+    });
+    await delay(100);
+    expect(fixture.bridge.listDevices().devices[0].connected).toBe(true);
   });
 
   it("still times out without an answer and ignores a late error answer", async () => {
