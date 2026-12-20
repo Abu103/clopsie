@@ -221,3 +221,29 @@ Failover order suggestion for Clopsie's free tier (most reliable first): OpenCod
 - 2026-12-19: websearch-verified against primary domains: docs.subq.ai + subq.ai/pricing (SubQ), tokenharbor.ai pricing/FAQ/rate-limits/quickstart/model page (Token Harbor), api.tokenrouter.com/api/pricing + tokenrouter.com docs quotes (TokenRouter), console.groq.com/docs/models (Groq TPS), inference-docs.cerebras.ai rate-limits + model catalog (Cerebras), docs.together.ai billing quote via graveyard (Together).
 - 2026-12-19: OpenChamber `models.search` cross-check for Nvidia, TokenHarbor, TokenRouter, OpenCode, SubQ (results above).
 - Not fetched (no primary confirmation): every Tier 2 `[list]` row and register items 1–15.
+
+## 2026-12-20 recheck: free accounts usable on this machine and debugging verdict
+
+Accounts configured/checked today (free only):
+
+| Provider | Status today | Free models visible | Notes |
+|---|---|---|---|
+| NVIDIA NIM (`nvidia`) | Working; free developer account, limits unpublished | 16 endpoints incl. `moonshotai/kimi-k3.1-pro`, `z-ai/glm-5.3-flash`, `qwen/qwen4-35b-a3b`, `nvidia/nemotron-3-ultra-550b-a55b`, `stepfun-ai/step-5-preview`, `thinkingmachines/inkling-2-mini`, `nvidia/nemotron-3.5-lightning-30b-a3b`, `poolside/laguna-xs-2.1` | Shared free capacity: TTFT varies by hour. Qwen4 is fast (~133 tok/s, TTFT ~0.3 s) but weak at debugging. |
+| OpenCode Zen (`opencode`) | Free pool available again after the 00:00 UTC reset, but it is a shared per-network daily limit, unpublished, and it was hit on Dec 19 (Muse Ember `Free usage limit reached`). `opencode-go` key is expired. | 10 free ids: `subq-savant-1.4-free`, `deepseek-v4.1-flash-free`, `muse-ember-1.1-free`, `flint-v1.1-free`, `mimo-v2.6-flash-free`, `nemotron-3.5-lightning-free`, `nemotron-3.5-super-vl-free`, `hy4-flash-free`, `iceman-free`, `big-pickle` | Switching free models does not bypass the shared limit. `subq-savant-1.4-free` proved strong on this repo (#33, #34, #41, #42, #44). |
+| TokenHarbor (`tokenharborv2`) | Auth failing (`No valid API key found ... thk_live_`) across #40, #41, #42 sessions; unusable until the key is refreshed. | `deepseek-v4.1-flash:free`, `deepseek-v4-flash:free`, `mimo-v2.5:free`, `mimo-v2.6-flash:free` | DeepSeek V4.1 Flash was strong on #36 and #38 before the key broke. |
+| TokenRouter | Banned by user (too slow). | - | Do not use. |
+
+Quality/speed evidence for the debugging pick (published, Dec 2026):
+
+- `kimi-k3.1-pro`: Artificial Analysis Intelligence Index 47; Terminal-Bench 4.1 68.2%; Bug Hunt Bench 36.0 fixes vs GLM-5.3-Flash 17.7; Vibe Coding Index 71.5 vs 52.9; Vibe Code Bench (Vals) 71.5% vs 19.4%. On the free NIM endpoint probes show ~33-48 tok/s, TTFT ~9-24 s and ~46-59% uptime, so slower and occasionally congested.
+- `glm-5.3-flash`: fast throughput (~77-94 tok/s) and strong Terminal-Bench 2.1 (84.3%) and SWE-bench Verified (92.0%), but lower AA Intelligence (28) and on NIM free the probes show very high TTFT (median 52-145 s) and ~53-94% uptime.
+- `qwen4-35b-a3b`: fast (133 tok/s, ~97% uptime) and good for basic code, UI and docs, but weak at debugging and post-bug fixing (reiterates on the same failure).
+
+Verdict for Clopsie sessions:
+
+1. Debugging, CI red fixes, and complex Android or TypeScript implementation: `nvidia/moonshotai/kimi-k3.1-pro` first.
+2. When Kimi is congested or slow: `opencode/subq-savant-1.4-free` while the shared Zen daily quota lasts.
+3. Basic code, UI, docs, quick edits: `nvidia/qwen/qwen4-35b-a3b`.
+4. Never MiniMax, never TokenRouter. Do not rely on TokenHarbor until its key is fixed.
+
+Verification log addition: 2026-12-20 checked OpenChamber `models.search` for nvidia, opencode, tokenharborv2, tokenharbor; `usage.read` (opencode-go key expired; opencode free pool shared limit); web sources llmbenchmark.ai GLM-5.3-Flash vs Kimi K3.1 Pro, artificialanalysis.ai comparison, benchlm.ai comparison, dracon.uk NIM status, nimstats.aathil.com status, OpenCode free-tier issue threads.
