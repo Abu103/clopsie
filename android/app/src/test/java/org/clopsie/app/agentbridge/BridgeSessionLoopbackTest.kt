@@ -307,7 +307,9 @@ class BridgeSessionLoopbackTest {
 
     @Test
     fun captureIsRateLimitedAndScreenshotCarriesCaptureId() {
-        val (fixture, host) = subscribedFixture()
+        // A controlled clock makes the 2/s capture window deterministic on slow CI.
+        val clock = ClockBox()
+        val (fixture, host) = subscribedFixture(clock)
         try {
             fixture.pc.send(CaptureMessage("cap-1"))
             val capture = host.captures.poll(2_000, TimeUnit.MILLISECONDS)
@@ -322,10 +324,18 @@ class BridgeSessionLoopbackTest {
             assertEquals(1_600, shot.height)
 
             // A second capture within 500 ms is refused with busy.
+            clock.advance(100)
             fixture.pc.send(CaptureMessage("cap-2"))
             val error = fixture.pc.nextError()
             assertEquals(BridgeErrorCodes.BUSY, error?.code)
             assertTrue(host.captures.isEmpty())
+
+            // After the window passes a capture is accepted again.
+            clock.advance(500)
+            fixture.pc.send(CaptureMessage("cap-3"))
+            val later = host.captures.poll(2_000, TimeUnit.MILLISECONDS)
+            assertNotNull("capture after the window", later)
+            assertEquals("cap-3", later!!.second)
         } finally {
             fixture.close()
         }

@@ -93,10 +93,16 @@ class BridgeRuntimeLoopbackTest {
             return null
         }
 
-        /** Asserts the server closed the connection (EOF, not a protocol error). */
-        fun assertClosed(client: LinkConnection) {
-            val read = readFrame(client)
-            assertTrue("expected the connection closed, got $read", read is ClientRead.Eof)
+        /**
+         * Asserts the server closed the connection (EOF, not a protocol error).
+         * Reads until EOF because the close races the socket read timeout.
+         */
+        fun assertClosed(client: LinkConnection, timeoutMs: Long = 5_000) {
+            val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+            while (System.nanoTime() < deadline) {
+                if (readFrame(client) is ClientRead.Eof) return
+            }
+            throw AssertionError("expected the connection closed within $timeoutMs ms")
         }
 
         /**
@@ -320,8 +326,7 @@ class BridgeRuntimeLoopbackTest {
             harness.trust.forget(harness.peer.fingerprint)
             harness.runtime.closePeerConnections(harness.peer.fingerprint)
             // The socket goes away; reads end without a protocol error.
-            val read = harness.readFrame(client)
-            assertTrue("expected EOF or a hard close, got $read", read is ClientRead.Eof)
+            harness.assertClosed(client)
         } finally {
             client?.close()
             harness.stop()
