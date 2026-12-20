@@ -151,9 +151,12 @@ function stripControlChars(value: string): string {
  * Capture id at the start of a phone capture error message. The phone cannot
  * put the id in a structured error field, so a capture failure is answered as
  * "capture <id>: <message>" (worker failure) or "capture <id> refused:
- * <message>" (session refusal). Only a bounded, safe identifier is accepted.
+ * <message>" (session refusal). The PC only issues randomUUID() capture ids, so
+ * requiring that exact shape keeps prose such as "capture failed: ..." from
+ * being mistaken for a capture answer.
  */
-const CAPTURE_ERROR_MESSAGE_PATTERN = /^capture ([A-Za-z0-9_.:-]{1,128})(?::|\s+refused:)/;
+const CAPTURE_ERROR_MESSAGE_PATTERN =
+  /^capture ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?::|\s+refused:)/i;
 
 /** Extract the capture id from a phone capture error message, or null. */
 export function captureIdFromErrorMessage(message: string): string | null {
