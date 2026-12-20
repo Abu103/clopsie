@@ -19,6 +19,11 @@ import org.junit.Test
  * unpaired peers, capability negotiation, actions, captureId, connection
  * bounds, revocation, and the oversize rebuild guard.
  */
+/** Top level so the nested [BridgeRuntimeLoopbackTest.Harness] can resolve it. */
+private fun LinkConnection.send(message: BridgeMessage) {
+    BridgeFrames.writeJsonFrame(output, BridgeMessageEncoder.encode(message))
+}
+
 class BridgeRuntimeLoopbackTest {
 
     private sealed interface ClientRead {
@@ -118,10 +123,6 @@ class BridgeRuntimeLoopbackTest {
             client.send(SubscribeMessage(includeScreenshots = includeScreenshots, maxFps = 5, maxEvents = 500))
             return readMatching(client) { it is SnapshotMessage } as? SnapshotMessage
         }
-    }
-
-    private fun LinkConnection.send(message: BridgeMessage) {
-        BridgeFrames.writeJsonFrame(output, BridgeMessageEncoder.encode(message))
     }
 
     @Test

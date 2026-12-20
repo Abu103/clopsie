@@ -79,7 +79,7 @@ class BridgeSessionLoopbackTest {
         return predicate()
     }
 
-    private fun subscribedFixture(clock: ClockBox? = null, windows: FakeWindowSource? = null): Pair<SessionFixture, RecordingHost> {
+    private fun subscribedFixture(clock: ClockBox? = null): Pair<SessionFixture, RecordingHost> {
         val host = RecordingHost()
         val fixture = SessionFixture(
             host = host,

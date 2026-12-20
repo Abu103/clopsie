@@ -307,8 +307,8 @@ class AccessibilityBridgeSensor(
             }
             BridgeNodeOp.SCROLL_FORWARD -> scrollToAction(node, AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
             BridgeNodeOp.SCROLL_BACKWARD -> scrollToAction(node, AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
-            BridgeNodeOp.SCROLL_LEFT -> scrollToAction(node, AccessibilityNodeInfo.ACTION_SCROLL_LEFT)
-            BridgeNodeOp.SCROLL_RIGHT -> scrollToAction(node, AccessibilityNodeInfo.ACTION_SCROLL_RIGHT)
+            BridgeNodeOp.SCROLL_LEFT -> scrollByGesture(node, left = true)
+            BridgeNodeOp.SCROLL_RIGHT -> scrollByGesture(node, left = false)
         }
     }
 
@@ -319,9 +319,10 @@ class AccessibilityBridgeSensor(
         var walked: AccessibilityNodeInfo? = null
         try {
             var depth = 0
-            while (current != null && depth <= BridgeProtocol.MAX_DEPTH) {
-                if (readBool { current.performAction(actionId) }) return BridgeNodeOpResult.DONE
-                val parent = readNode { current.parent }
+            while (depth <= BridgeProtocol.MAX_DEPTH) {
+                val live = current ?: break
+                if (readBool { live.performAction(actionId) }) return BridgeNodeOpResult.DONE
+                val parent = readNode { live.parent }
                 recycle(walked)
                 walked = parent
                 current = parent
@@ -332,6 +333,32 @@ class AccessibilityBridgeSensor(
             return BridgeNodeOpResult.FAILED
         } finally {
             recycle(walked)
+        }
+    }
+
+    /**
+     * The platform offers no horizontal scroll node action, so left/right
+     * scrolling is a bounded gesture swipe across the target (the same
+     * mechanism as the wire swipe action), not a fallback for a failed node
+     * action. "left" flicks the finger right-to-left, advancing a horizontal
+     * pager the standard way.
+     */
+    private fun scrollByGesture(node: AccessibilityNodeInfo, left: Boolean): BridgeNodeOpResult {
+        val bounds = Rect()
+        try {
+            node.getBoundsInScreen(bounds)
+        } catch (_: Exception) {
+            return BridgeNodeOpResult.FAILED
+        }
+        if (bounds.width() <= 0 || bounds.height() <= 0) return BridgeNodeOpResult.NOT_OFFERED
+        val inset = (bounds.width() / 4).coerceIn(1, 48)
+        val startX = if (left) bounds.right - inset else bounds.left + inset
+        val endX = if (left) bounds.left + inset else bounds.right - inset
+        val y = bounds.centerY()
+        return if (dispatchSwipe(startX, y, endX, y, SCROLL_SWIPE_DURATION_MS)) {
+            BridgeNodeOpResult.DONE
+        } else {
+            BridgeNodeOpResult.FAILED
         }
     }
 
@@ -430,6 +457,20 @@ class AccessibilityBridgeSensor(
     }
 
     override fun performScrollFromPoint(x: Int, y: Int, op: BridgeNodeOp): BridgeNodeOpResult {
+        if (op == BridgeNodeOp.SCROLL_LEFT || op == BridgeNodeOp.SCROLL_RIGHT) {
+            // Horizontal scrolling has no node action; swipe across the anchor.
+            val display = screen()
+            val reach = (display.width / 3).coerceIn(1, 480)
+            val left = op == BridgeNodeOp.SCROLL_LEFT
+            val startX = (if (left) x + reach else x - reach).coerceIn(0, display.width - 1)
+            val endX = (if (left) x - reach else x + reach).coerceIn(0, display.width - 1)
+            val anchorY = y.coerceIn(0, display.height - 1)
+            return if (dispatchSwipe(startX, anchorY, endX, anchorY, SCROLL_SWIPE_DURATION_MS)) {
+                BridgeNodeOpResult.DONE
+            } else {
+                BridgeNodeOpResult.FAILED
+            }
+        }
         val found = findDeepestLiveNodeContaining(x, y) ?: return BridgeNodeOpResult.NOT_OFFERED
         return try {
             performNodeOp(found, op, null)
@@ -445,7 +486,11 @@ class AccessibilityBridgeSensor(
             readBool { node.isFocused } || readBool { node.isAccessibilityFocused }
         } ?: return BridgeNodeOpResult.NOT_OFFERED
         return try {
-            performNodeOp(found, op, null)
+            if (op == BridgeNodeOp.SCROLL_LEFT || op == BridgeNodeOp.SCROLL_RIGHT) {
+                scrollByGesture(found, left = op == BridgeNodeOp.SCROLL_LEFT)
+            } else {
+                performNodeOp(found, op, null)
+            }
         } catch (_: Exception) {
             BridgeNodeOpResult.FAILED
         } finally {
@@ -725,6 +770,7 @@ class AccessibilityBridgeSensor(
         private const val TRAVERSAL_BUDGET_MS = 500L
         private const val GESTURE_TIMEOUT_MARGIN_MS = 2_000L
         private const val MAX_GESTURE_DURATION_MS = BridgeProtocol.MAX_DURATION_MS
+        private const val SCROLL_SWIPE_DURATION_MS = 300
         private const val GRAB_TIMEOUT_MS = 3_000L
     }
 }
