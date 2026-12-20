@@ -305,6 +305,7 @@ class LinkClient(
         expectedFingerprint: String? = null,
         expectedSas: String? = null,
         onSas: (String) -> Unit = {},
+        confirmSas: (sas: String, peerName: String, peerFingerprint: String) -> Boolean = { _, _, _ -> true },
     ): PairedPeer {
         val cleanHost = host.trim()
         if (cleanHost.isBlank()) throw LinkOperationException("Enter the host address to pair with.")
@@ -319,6 +320,7 @@ class LinkClient(
             expectedFingerprint = expectedFingerprint,
             expectedSas = expectedSas,
             onSas = onSas,
+            confirmSas = confirmSas,
         )
     }
 
@@ -327,6 +329,7 @@ class LinkClient(
         qrPayload: String,
         expectedSas: String? = null,
         onSas: (String) -> Unit = {},
+        confirmSas: (sas: String, peerName: String, peerFingerprint: String) -> Boolean = { _, _, _ -> true },
     ): PairedPeer {
         val parsed = try {
             PairingQr.parse(qrPayload)
@@ -341,6 +344,7 @@ class LinkClient(
             expectedFingerprint = parsed.fingerprint,
             expectedSas = expectedSas,
             onSas = onSas,
+            confirmSas = confirmSas,
         )
     }
 
@@ -352,6 +356,7 @@ class LinkClient(
         expectedFingerprint: String?,
         expectedSas: String?,
         onSas: (String) -> Unit,
+        confirmSas: (sas: String, peerName: String, peerFingerprint: String) -> Boolean,
     ): PairedPeer {
         val rawPin = expectedFingerprint?.trim().orEmpty()
         val pins = if (rawPin.isEmpty()) {
@@ -426,6 +431,11 @@ class LinkClient(
                 if (!spake2.verifySas(expectedSas.trim())) {
                     throw LinkOperationException("SAS mismatch: check the code on both devices and try again.")
                 }
+            }
+            val peerName = session.remoteDevice.name
+            val peerFingerprint = LinkCrypto.normalizeFingerprint(remoteFingerprint)
+            if (!confirmSas(keyResult.sas, peerName, peerFingerprint)) {
+                throw LinkOperationException("SAS not confirmed: pairing cancelled before saving the peer.")
             }
             session.send(PairConfirmMessage(keyResult.confirmAHex))
             val response = when (val message = awaitPairingMessage(session)) {
@@ -774,7 +784,9 @@ class LinkClient(
     companion object {
         private const val FAILURE_WINDOW_MS = 5 * 60 * 1000L
         private const val PROBE_TIMEOUT_MS = 4_000
-        private const val PAIRING_TIMEOUT_MS = 15_000
+        // Upper bounds, not delays: the SAS confirm may block for up to 105 s
+        // inside one exchange, so each read waits longer than that dialog.
+        internal const val PAIRING_TIMEOUT_MS = 120_000
         private const val OPERATION_TIMEOUT_MS = 120_000
         private const val OFFER_RESPONSE_TIMEOUT_MS = LinkInboxLimits.OFFER_DECISION_TIMEOUT_MS.toInt() + 15_000
     }

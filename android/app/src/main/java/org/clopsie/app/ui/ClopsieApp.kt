@@ -135,6 +135,9 @@ fun ClopsieApp(graph: AppGraph) {
                 }
             }
         }
+        // Pairing can start from any tab (QR, manual, or a PC-initiated host
+        // pairing), so the blocking SAS confirmation lives at the app root.
+        LinkSasPrompt(graph.link)
     }
 }
 

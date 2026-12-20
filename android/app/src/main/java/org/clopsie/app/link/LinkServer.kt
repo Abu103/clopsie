@@ -26,6 +26,11 @@ interface LinkServerCallbacks {
     fun abortPairingAttempt(attemptId: Long)
     /** Consume the invite after both SPAKE2 confirmation MACs verified. */
     fun consumePairingInvite(attemptId: Long): Boolean
+    /**
+     * Blocking: true confirms the SAS shown to the human; false aborts before
+     * the invite is consumed and before any peer is saved.
+     */
+    fun confirmPairingSas(peerName: String, peerFingerprint: String, sas: String): Boolean
     fun onPeerPaired(peer: PairedPeer)
     fun onPairingSas(peer: PairedPeer, sas: String)
     /** Blocking: true accepts the offer, false declines/times out. */
@@ -361,6 +366,28 @@ class LinkServer(
                     conn.send(PairRejectMessage(localDevice, localFingerprint, "pairing confirmation failed"))
                     return
                 }
+                val sasConfirmed = try {
+                    callbacks.confirmPairingSas(
+                        first.device.name,
+                        LinkCrypto.normalizeFingerprint(remoteFingerprint),
+                        spake2.sas,
+                    )
+                } catch (_: Exception) {
+                    false
+                }
+                if (!sasConfirmed) {
+                    callbacks.failPairingAttempt(attempt.attemptId, source)
+                    // The finally block must not abort the attempt just counted.
+                    pairingAttemptId = null
+                    conn.send(
+                        PairRejectMessage(
+                            localDevice,
+                            localFingerprint,
+                            "SAS was not confirmed: pairing aborted before saving the peer",
+                        ),
+                    )
+                    return
+                }
                 val consumed = callbacks.consumePairingInvite(attempt.attemptId)
                 pairingAttemptId = null
                 if (!consumed) {
@@ -547,7 +574,9 @@ class LinkServer(
 
     companion object {
         private const val HANDSHAKE_TIMEOUT_MS = 10_000
-        private const val PAIRING_WINDOW_MS = 30_000
+        // Upper bound for the whole unpaired exchange, including the 105 s SAS
+        // dialog the human answers: the read timeout must outlast the dialog.
+        internal const val PAIRING_WINDOW_MS = 120_000
         /** Idle deadline between frames on an authorized session. */
         private const val IDLE_SESSION_TIMEOUT_MS = 10 * 60 * 1000
         private const val MAX_CONNECTIONS = 16

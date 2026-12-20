@@ -270,7 +270,7 @@ fun LinkScreen(graph: AppGraph) {
                         }
                         pairingForm.clearAfterPair()
                         selectedPeerId = peer.id
-                        localMessage = "Paired with ${peer.name}. Certificate pin verified; compare the SAS shown above with the other screen."
+                        localMessage = "Paired with ${peer.name}. Certificate pin verified and SAS confirmed."
                     }
                 },
                 onPairQr = { qr ->
@@ -280,7 +280,7 @@ fun LinkScreen(graph: AppGraph) {
                         }
                         pairingForm.clearAfterPair()
                         selectedPeerId = peer.id
-                        localMessage = "Paired with ${peer.name}. QR fingerprint verified; compare the SAS shown above with the other screen."
+                        localMessage = "Paired with ${peer.name}. QR fingerprint verified and SAS confirmed."
                     }
                 },
                 onInvalid = fail,

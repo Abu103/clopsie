@@ -130,6 +130,8 @@ class LinkPairingGate(
     companion object {
         const val DEFAULT_MAX_ATTEMPTS = 5
         const val DEFAULT_MAX_ATTEMPTS_PER_SOURCE = 2
-        const val DEFAULT_ATTEMPT_DEADLINE_MS = 60_000L
+        // Must stay above the 105 s SAS dialog plus the confirm round trip, or
+        // a second attempt could start while the first dialog is still open.
+        const val DEFAULT_ATTEMPT_DEADLINE_MS = 135_000L
     }
 }
