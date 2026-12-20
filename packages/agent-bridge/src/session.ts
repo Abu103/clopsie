@@ -128,18 +128,23 @@ function nextWithTimeout(stream: BridgeFrameStream, timeoutMs: number, message: 
 }
 
 /**
- * Remove C0/C1 control characters (NUL, ESC, CR, LF, DEL, ...) from phone-supplied
- * text so it cannot forge log lines, terminal output, or MCP results before embedding.
+ * Replace C0/C1 control characters (NUL, ESC, CR, LF, DEL, ...) in phone-supplied
+ * text with single spaces and collapse whitespace runs, so the text cannot forge
+ * log lines, terminal output, or MCP results before embedding, and deleted
+ * control characters cannot glue adjacent words together.
  */
 function stripControlChars(value: string): string {
-  return value.replace(/[\u0000-\u001f\u007f-\u009f]/g, "");
+  return value
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 /** Map a phone-sent error message to an actionable BridgeError. */
 export function mapRemoteError(message: Pick<BridgeErrorMessage, "code" | "message">): BridgeError {
-  const remoteCode = stripControlChars(message.code).trim().slice(0, 64);
+  const remoteCode = stripControlChars(message.code).slice(0, 64);
   const lower = remoteCode.toLowerCase();
-  const text = stripControlChars(message.message).trim().slice(0, 512);
+  const text = stripControlChars(message.message).slice(0, 512);
   let code: BridgeErrorCode = "remote_error";
   let hint: string | undefined;
   if (
@@ -756,11 +761,13 @@ export class BridgeSession {
       pending.resolve({ ok: true, id: message.id, action: pending.actionName, elapsedMs });
       return;
     }
-    const remote = message.error?.trim();
+    // Phone-supplied action error text reaches MCP results and logs; sanitize it the
+    // same way as remote error messages so control characters cannot be embedded.
+    const remote = message.error !== undefined ? stripControlChars(message.error) : undefined;
     const details: Record<string, unknown> = {
       id: message.id,
       action: pending.actionName,
-      remoteError: message.error ?? null,
+      remoteError: remote ?? null,
       elapsedMs,
     };
     if (message.code !== undefined) details.code = message.code;

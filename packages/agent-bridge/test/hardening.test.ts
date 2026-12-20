@@ -3,6 +3,7 @@
  * path, MockBridge export/bind restrictions.
  */
 import { afterEach, describe, expect, it } from "vitest";
+import { BridgeError } from "../src/errors.js";
 import * as publicEntry from "../src/index.js";
 import { MockBridge } from "../src/mock-bridge.js";
 import { mapRemoteError } from "../src/session.js";
@@ -25,13 +26,14 @@ afterEach(async () => {
 const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/;
 
 describe("issue 48 remote error control characters", () => {
-  it("strips C0/C1 control characters from the phone error code and text", () => {
+  it("replaces C0/C1 control characters with collapsed single spaces in the phone error code and text", () => {
     const mapped = mapRemoteError({
       code: "failed\u0000",
       message: "line1\nline2\u001b[31mred\u0007\u007f\u0085 tail",
     });
     expect(mapped.code).toBe("remote_error");
-    expect(mapped.message).toBe("phone error failed: line1line2[31mred tail");
+    // Each control character becomes one space and whitespace runs collapse to one space.
+    expect(mapped.message).toBe("phone error failed: line1 line2 [31mred tail");
     expect(mapped.details?.remoteCode).toBe("failed");
     expect(mapped.message).not.toMatch(CONTROL_CHARS);
   });
@@ -62,8 +64,24 @@ describe("issue 48 remote error control characters", () => {
     expect(device.connected).toBe(true);
     const remote = device.connection?.lastRemoteError;
     expect(remote?.code).toBe("remote_error");
-    expect(remote?.message).toBe("phone error busy: device busy retry[0m");
+    expect(remote?.message).toBe("phone error busy: device busy retry [0m");
     expect(remote?.message).not.toMatch(CONTROL_CHARS);
+  });
+
+  it("strips control characters from action.result error text and its details", async () => {
+    const fixture = await makeFixture({
+      mock: {
+        actionHandler: () => ({ ok: false, error: "bad\u0007\nref\u001b[0m" }),
+      },
+    });
+    await fixture.bridge.connect();
+    const error: unknown = await fixture.bridge.tap(undefined, { ref: "n2" }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(BridgeError);
+    const bridgeError = error as BridgeError;
+    expect(bridgeError.code).toBe("action_failed");
+    expect(bridgeError.message).toBe("phone rejected tap: bad ref [0m");
+    expect(bridgeError.details?.remoteError).toBe("bad ref [0m");
+    expect(bridgeError.message).not.toMatch(CONTROL_CHARS);
   });
 });
 
