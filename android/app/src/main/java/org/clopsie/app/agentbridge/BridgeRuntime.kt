@@ -138,7 +138,7 @@ class BridgeRuntime(
     private var lastSnapshotPackage: String? = null
 
     @Volatile
-    private var lastStreamAttemptAt = 0L
+    private var lastStreamSlotAt = 0L
 
     /** Fingerprint of the last streamed frame; unchanged frames are not resent. */
     @Volatile
@@ -205,7 +205,12 @@ class BridgeRuntime(
 
     private class PendingAction(val session: BridgeSession, val action: ActionMessage)
 
-    private class PendingCapture(val session: BridgeSession, val captureId: String?) {
+    private class PendingCapture(
+        val session: BridgeSession,
+        val captureId: String?,
+        /** Acceptance time on the monotonic clock; the answer must beat the PC's capture timeout. */
+        val enqueuedAt: Long,
+    ) {
         /** First RetryLater for this capture on the monotonic clock; -1 until then. */
         var retryStartedAt = -1L
     }
@@ -504,7 +509,7 @@ class BridgeRuntime(
     override fun onSessionSubscribed(session: BridgeSession, subscribe: SubscribeMessage) {
         lastSnapshotPackage = null
         lastWindowTitle = null
-        lastStreamAttemptAt = 0L
+        lastStreamSlotAt = 0L
         lastStreamFingerprint = 0L
         lastStreamFingerprintValid = false
         updateState { it.copy(connectedPeerName = session.peer.name) }
@@ -522,7 +527,7 @@ class BridgeRuntime(
             }
         }
         if (wasSubscribed) {
-            lastStreamAttemptAt = 0L
+            lastStreamSlotAt = 0L
             lastStreamFingerprint = 0L
             lastStreamFingerprintValid = false
             updateState { it.copy(connectedPeerName = null) }
@@ -539,7 +544,8 @@ class BridgeRuntime(
         if (!session.isActive) return
         // Captures queue in arrival order: a second request never overwrites an
         // earlier one, so every id gets its own answer (screenshot or error).
-        if (!captureQueue.offer(PendingCapture(session, captureId))) {
+        val pending = PendingCapture(session, captureId, monotonicClock())
+        if (!captureQueue.offer(pending)) {
             session.answerCaptureFailure(captureId, BridgeErrorCodes.BUSY, "the capture queue is full")
         }
     }
@@ -832,6 +838,14 @@ class BridgeRuntime(
                 )
                 return
             }
+            // An answer past the PC's capture timeout is worse than none: the waiter
+            // is gone, and the PC treats an unknown capture id as capture_id_mismatch,
+            // which closes the bridge. Answer busy with the id instead of grabbing.
+            if (isCaptureAnswerStale(capture)) {
+                captureQueue.remove(capture)
+                answerCaptureStale(capture)
+                return
+            }
             val grab = grabFrame(frameSource)
             if (grab == BridgeGrabResult.RetryLater) {
                 // A persistent platform throttle must not block the capture queue
@@ -860,13 +874,16 @@ class BridgeRuntime(
         val session = subscribedSession ?: return
         val subscribe = session.subscribeMessageOrNull ?: return
         if (!subscribe.includeScreenshots) return
-        val now = clock()
+        // The fps slot uses the monotonic clock for the same reason the grab spacing
+        // does: a backward NTP correction must not stall streaming until the wall
+        // clock catches up. Frame timestamps on the wire stay wall clock.
+        val now = monotonicClock()
         val fps = BridgeScreenshotLadder.effectiveStreamFps(subscribe.maxFps)
         val minIntervalMs = 1000L / fps.coerceAtLeast(1)
-        if (lastStreamAttemptAt != 0L && now - lastStreamAttemptAt < minIntervalMs) return
+        if (lastStreamSlotAt != 0L && now - lastStreamSlotAt < minIntervalMs) return
         // The fps slot is time-based, not event-gated: video, games, canvas and
         // WebView animation change pixels without any accessibility event.
-        lastStreamAttemptAt = now
+        lastStreamSlotAt = now
         val grab = grabFrame(frameSource)
         when (grab) {
             is BridgeGrabResult.Success -> {
@@ -946,9 +963,22 @@ class BridgeRuntime(
     }
 
     private fun fulfilCapture(capture: PendingCapture, frameSource: BridgeFrameSource, grab: BridgeGrabResult) {
+        if (isCaptureAnswerStale(capture)) {
+            // Waiting for the shared grab interval can eat the whole answer budget:
+            // release the grabbed frame and refuse instead of offering it.
+            if (grab is BridgeGrabResult.Success) releaseHandle(frameSource, grab.handle)
+            answerCaptureStale(capture)
+            return
+        }
         when (grab) {
             is BridgeGrabResult.Success -> {
                 val encoded = encodeGrab(grab, frameSource)
+                // Encoding counts against the answer budget too: a slow JPEG on a
+                // loaded phone must not turn into a stale frame.
+                if (isCaptureAnswerStale(capture)) {
+                    answerCaptureStale(capture)
+                    return
+                }
                 if (encoded != null) {
                     val accepted = capture.session.offerScreenshot(
                         encoded.bytes,
@@ -988,6 +1018,31 @@ class BridgeRuntime(
             }
             BridgeGrabResult.RetryLater -> Unit
         }
+    }
+
+    /**
+     * Age of the capture on the monotonic clock. Wall-clock jumps must never make
+     * a fresh capture look stale or a stale one look fresh.
+     */
+    private fun captureAgeMs(capture: PendingCapture): Long =
+        (monotonicClock() - capture.enqueuedAt).coerceAtLeast(0L)
+
+    /**
+     * True when the answer would reach the PC after its capture timeout. The PC's
+     * waiter is gone by then, and an unknown capture id is fatal there
+     * (`capture_id_mismatch` closes the bridge), so the frame must not be sent.
+     */
+    private fun isCaptureAnswerStale(capture: PendingCapture): Boolean =
+        captureAgeMs(capture) >= CAPTURE_ANSWER_MAX_AGE_MS
+
+    /** Refuses one capture as too old, keeping the id so the PC can match it. */
+    private fun answerCaptureStale(capture: PendingCapture) {
+        capture.session.answerCaptureFailure(
+            capture.captureId,
+            BridgeErrorCodes.BUSY,
+            "the answer would arrive ${captureAgeMs(capture)} ms after the capture, " +
+                "past the $CAPTURE_ANSWER_MAX_AGE_MS ms bound",
+        )
     }
 
     private fun encodeGrab(grab: BridgeGrabResult.Success, frameSource: BridgeFrameSource): EncodedJpeg? {
@@ -1031,6 +1086,14 @@ class BridgeRuntime(
          * stream grabs keep retrying because nothing is waiting on them.
          */
         private const val CAPTURE_RETRY_DEADLINE_MS = 2_000L
+
+        /**
+         * How long a capture answer stays useful. The PC gives a capture 5 s; after
+         * this bound the waiter is gone and an unknown capture id is fatal there
+         * (`capture_id_mismatch` closes the bridge), so the answer is refused busy
+         * instead. One second of margin absorbs the answer's own enqueue path.
+         */
+        private const val CAPTURE_ANSWER_MAX_AGE_MS = 4_000L
 
         /** One daemon worker serializes teardown so revocations never overlap. */
         private val TEARDOWN_EXECUTOR: Executor = Executors.newSingleThreadExecutor { runnable ->
