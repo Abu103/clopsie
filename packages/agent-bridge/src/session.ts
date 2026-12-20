@@ -147,6 +147,22 @@ function stripControlChars(value: string): string {
     .trim();
 }
 
+/**
+ * Capture id at the start of a phone capture error message. The phone cannot
+ * put the id in a structured error field, so a capture failure is answered as
+ * "capture <id>: <message>" (worker failure) or "capture <id> refused:
+ * <message>" (session refusal). The PC only issues randomUUID() capture ids, so
+ * requiring that exact shape keeps prose such as "capture failed: ..." from
+ * being mistaken for a capture answer.
+ */
+const CAPTURE_ERROR_MESSAGE_PATTERN =
+  /^capture ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?::|\s+refused:)/i;
+
+/** Extract the capture id from a phone capture error message, or null. */
+export function captureIdFromErrorMessage(message: string): string | null {
+  return CAPTURE_ERROR_MESSAGE_PATTERN.exec(stripControlChars(message))?.[1] ?? null;
+}
+
 /** Map a phone-sent error message to an actionable BridgeError. */
 export function mapRemoteError(message: Pick<BridgeErrorMessage, "code" | "message">): BridgeError {
   const remoteCode = stripControlChars(message.code).slice(0, 64);
@@ -333,6 +349,8 @@ export class BridgeSession {
   private readonly changeWaiters = new Set<ChangeWaiter>();
   private readonly pendingActions = new Map<string, PendingAction>();
   private readonly pendingCaptures: PendingCapture[] = [];
+  /** Recently settled capture ids (bounded), so a late duplicate answer is ignored. */
+  private readonly settledCaptureIds = new Set<string>();
   private actionChain: Promise<void> = Promise.resolve();
   private actionQueueDepth = 0;
 
@@ -506,10 +524,16 @@ export class BridgeSession {
         if (message.captureId !== undefined) {
           matchedIndex = this.pendingCaptures.findIndex((waiter) => waiter.id === message.captureId);
           if (matchedIndex < 0) {
-            throw protocolError(
-              `screenshot captureId "${message.captureId}" does not match an in-flight capture request`,
-              "capture_id_mismatch",
-            );
+            // A frame for a capture that already settled (answer, error, or
+            // timeout) is a late answer: cache it like any frame, but never
+            // throw or resolve the same capture twice. A capture id this PC
+            // never issued stays a protocol error.
+            if (!this.settledCaptureIds.has(message.captureId)) {
+              throw protocolError(
+                `screenshot captureId "${message.captureId}" does not match an in-flight capture request`,
+                "capture_id_mismatch",
+              );
+            }
           }
         } else if (!this.captureIdNegotiated) {
           // A v1 peer cannot echo capture ids, so a captureId-less frame answers the oldest pending capture.
@@ -525,6 +549,7 @@ export class BridgeSession {
         const waiter = matchedIndex >= 0 ? this.pendingCaptures.splice(matchedIndex, 1)[0] : undefined;
         if (waiter !== undefined) {
           clearTimeout(waiter.timer);
+          this.rememberSettledCapture(waiter.id);
           if (entry !== null) waiter.resolve(entry);
           else waiter.reject(new BridgeError("internal_error", "screenshot cache was empty after frame"));
         }
@@ -543,6 +568,17 @@ export class BridgeSession {
       case "error": {
         const mapped = mapRemoteError(message);
         this.remoteError = { code: mapped.code, message: mapped.message, at: this.now() };
+        // A capture failure carries its id in the message text. Reject only the
+        // matching waiter with the phone error; a late or unknown id is ignored
+        // so it can neither resolve twice nor tear the session down. The
+        // capture timeout stays the fallback when the phone answers nothing.
+        if (!strictRemoteError) {
+          const captureId = captureIdFromErrorMessage(message.message);
+          if (captureId !== null) {
+            this.rejectCaptureById(captureId, mapped);
+            return;
+          }
+        }
         if (strictRemoteError || mapped.code === "permission_denied") throw mapped;
         return;
       }
@@ -800,6 +836,27 @@ export class BridgeSession {
     );
   }
 
+  /** Reject one pending capture by id; unknown or already-settled ids are ignored. */
+  private rejectCaptureById(id: string, error: BridgeError): boolean {
+    const index = this.pendingCaptures.findIndex((waiter) => waiter.id === id);
+    if (index < 0) return false;
+    const waiter = this.pendingCaptures.splice(index, 1)[0];
+    if (waiter === undefined) return false;
+    clearTimeout(waiter.timer);
+    this.rememberSettledCapture(waiter.id);
+    waiter.reject(error);
+    return true;
+  }
+
+  /** Keep only a bounded set of settled ids; the oldest is evicted first. */
+  private rememberSettledCapture(id: string): void {
+    if (this.settledCaptureIds.size >= 64) {
+      const oldest = this.settledCaptureIds.values().next().value;
+      if (oldest !== undefined) this.settledCaptureIds.delete(oldest);
+    }
+    this.settledCaptureIds.add(id);
+  }
+
   captureScreenshot(): Promise<BridgeScreenshotEntry> {
     if (this.finished) {
       return Promise.reject(new BridgeError("not_connected", "device is not connected"));
@@ -812,7 +869,10 @@ export class BridgeSession {
         reject: rejectPromise,
         timer: setTimeout(() => {
           const index = this.pendingCaptures.indexOf(waiter);
-          if (index >= 0) this.pendingCaptures.splice(index, 1);
+          if (index >= 0) {
+            this.pendingCaptures.splice(index, 1);
+            this.rememberSettledCapture(waiter.id);
+          }
           rejectPromise(
             new BridgeError("timeout", `screenshot capture timed out after ${this.captureTimeoutMs} ms`, {
               reason: "capture_timeout",
@@ -823,7 +883,10 @@ export class BridgeSession {
       this.pendingCaptures.push(waiter);
       this.stream.send({ type: "capture", id }).catch((error: unknown) => {
         const index = this.pendingCaptures.indexOf(waiter);
-        if (index >= 0) this.pendingCaptures.splice(index, 1);
+        if (index >= 0) {
+          this.pendingCaptures.splice(index, 1);
+          this.rememberSettledCapture(waiter.id);
+        }
         clearTimeout(waiter.timer);
         waiter.reject(toBridgeError(error, "connection_closed"));
       });
