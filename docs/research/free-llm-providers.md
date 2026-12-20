@@ -239,11 +239,13 @@ Quality/speed evidence for the debugging pick (published, Dec 2026):
 - `glm-5.3-flash`: fast throughput (~77-94 tok/s) and strong Terminal-Bench 2.1 (84.3%) and SWE-bench Verified (92.0%), but lower AA Intelligence (28) and on NIM free the probes show very high TTFT (median 52-145 s) and ~53-94% uptime.
 - `qwen4-35b-a3b`: fast (133 tok/s, ~97% uptime) and good for basic code, UI and docs, but weak at debugging and post-bug fixing (reiterates on the same failure).
 
+Live-use correction (2026-12-20, after this verdict was first written): Kimi K3.1 Pro on the free NIM endpoint was tried on issue #47 and hung/congested on both attempts, matching its ~46-59% probe uptime. It is not usable as a daily driver on this account despite the benchmark lead. Do not pick it.
+
 Verdict for Clopsie sessions:
 
-1. Debugging, CI red fixes, and complex Android or TypeScript implementation: `nvidia/moonshotai/kimi-k3.1-pro` first.
-2. When Kimi is congested or slow: `opencode/subq-savant-1.4-free` while the shared Zen daily quota lasts.
-3. Basic code, UI, docs, quick edits: `nvidia/qwen/qwen4-35b-a3b`.
+1. Debugging, CI red fixes, and complex Android or TypeScript implementation: `opencode/subq-savant-1.4-free` while the shared Zen daily quota lasts (proven on #33, #34, #41, #42, #44; it diagnosed and fixed #47's CI failures).
+2. Basic code, UI, docs, quick edits: `nvidia/qwen/qwen4-35b-a3b` (fast, reliable, weak at debugging).
+3. When the OpenCode free pool hits its shared daily limit: wait for the 00:00 UTC reset or use Qwen4 for basic turns; Kimi/GLM on NIM free are too congested to depend on.
 4. Never MiniMax, never TokenRouter. Do not rely on TokenHarbor until its key is fixed.
 
 Verification log addition: 2026-12-20 checked OpenChamber `models.search` for nvidia, opencode, tokenharborv2, tokenharbor; `usage.read` (opencode-go key expired; opencode free pool shared limit); web sources llmbenchmark.ai GLM-5.3-Flash vs Kimi K3.1 Pro, artificialanalysis.ai comparison, benchlm.ai comparison, dracon.uk NIM status, nimstats.aathil.com status, OpenCode free-tier issue threads.
