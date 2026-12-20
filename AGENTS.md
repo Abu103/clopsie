@@ -62,7 +62,7 @@ Every session also runs a security pass over its change: dependency advisories/C
 
 ## Toolchain baseline
 
-- Android: Kotlin 2.4.21, AGP 9.5.x, Gradle 9.8.x, Compose BOM 2026.11.01 (Compose 1.13, Material 3 1.5.0), compileSdk 37.1, targetSdk 36, minSdk 26, JDK 17. AGP 9 has built-in Kotlin: apply `org.jetbrains.kotlin.plugin.compose`, not `org.jetbrains.kotlin.android`.
+- Android: Kotlin 2.5.0, AGP 9.5.3, Gradle 9.9.4, Compose BOM 2026.12.00 (Material 3 1.5.0), compileSdk 37.1, targetSdk 36, minSdk 26, JDK 17. AGP 9 has built-in Kotlin: apply `org.jetbrains.kotlin.plugin.compose`, not `org.jetbrains.kotlin.android`.
 - TypeScript: Node 22/24, pnpm 10.18, TypeScript 5.9, Vitest 4.
 - Windows CLI: Bun 1.4.5, FFmpeg 6+ as an external runtime dependency.
 
