@@ -127,11 +127,24 @@ function nextWithTimeout(stream: BridgeFrameStream, timeoutMs: number, message: 
   });
 }
 
+/**
+ * Replace C0/C1 control characters (NUL, ESC, CR, LF, DEL, ...) in phone-supplied
+ * text with single spaces and collapse whitespace runs, so the text cannot forge
+ * log lines, terminal output, or MCP results before embedding, and deleted
+ * control characters cannot glue adjacent words together.
+ */
+function stripControlChars(value: string): string {
+  return value
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 /** Map a phone-sent error message to an actionable BridgeError. */
 export function mapRemoteError(message: Pick<BridgeErrorMessage, "code" | "message">): BridgeError {
-  const remoteCode = message.code.trim().slice(0, 64);
+  const remoteCode = stripControlChars(message.code).slice(0, 64);
   const lower = remoteCode.toLowerCase();
-  const text = message.message.trim().slice(0, 512);
+  const text = stripControlChars(message.message).slice(0, 512);
   let code: BridgeErrorCode = "remote_error";
   let hint: string | undefined;
   if (
@@ -294,6 +307,8 @@ export class BridgeSession {
   readonly localCapabilities: string[];
   /** Capabilities both peers advertise for phone-to-PC v1.1 fields. */
   readonly receiveCapabilities: string[];
+  /** True when both peers advertise capture-id, so capture answers echo captureId. */
+  private readonly captureIdNegotiated: boolean;
 
   private readonly stream: BridgeFrameStream;
   private includeScreenshots: boolean;
@@ -325,6 +340,7 @@ export class BridgeSession {
     this.localCapabilities = [...options.prepared.localCapabilities];
     const localSet = new Set(this.localCapabilities);
     this.receiveCapabilities = this.phoneHello.capabilities.filter((capability) => localSet.has(capability));
+    this.captureIdNegotiated = this.receiveCapabilities.includes("capture-id");
     if (options.tunnel !== undefined) this.tunnel = options.tunnel;
     this.stream = options.prepared.stream;
     this.includeScreenshots = options.includeScreenshots;
@@ -488,12 +504,18 @@ export class BridgeSession {
               "capture_id_mismatch",
             );
           }
+        } else if (!this.captureIdNegotiated) {
+          // A v1 peer cannot echo capture ids, so a captureId-less frame answers the oldest pending capture.
+          matchedIndex = 0;
         }
         this.cache.addScreenshot(message, this.now());
         const entry = this.cache.getScreenshot();
         if (entry !== null) this.emitUpdate({ type: "screenshot", screenshot: entry });
-        const waiter =
-          matchedIndex >= 0 ? this.pendingCaptures.splice(matchedIndex, 1)[0] : this.pendingCaptures.shift();
+        // With capture-id negotiated a captureId-less frame is a streamed screenshot: it updates the
+        // cache but must never consume a pending capture waiter. Otherwise the capture would resolve
+        // with the wrong frame, and the phone's real answer would arrive with no waiter left, throwing
+        // capture_id_mismatch and tearing the session down.
+        const waiter = matchedIndex >= 0 ? this.pendingCaptures.splice(matchedIndex, 1)[0] : undefined;
         if (waiter !== undefined) {
           clearTimeout(waiter.timer);
           if (entry !== null) waiter.resolve(entry);
@@ -739,11 +761,13 @@ export class BridgeSession {
       pending.resolve({ ok: true, id: message.id, action: pending.actionName, elapsedMs });
       return;
     }
-    const remote = message.error?.trim();
+    // Phone-supplied action error text reaches MCP results and logs; sanitize it the
+    // same way as remote error messages so control characters cannot be embedded.
+    const remote = message.error !== undefined ? stripControlChars(message.error) : undefined;
     const details: Record<string, unknown> = {
       id: message.id,
       action: pending.actionName,
-      remoteError: message.error ?? null,
+      remoteError: remote ?? null,
       elapsedMs,
     };
     if (message.code !== undefined) details.code = message.code;
