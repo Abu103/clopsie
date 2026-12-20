@@ -1358,31 +1358,45 @@ class BridgeRuntimeLoopbackTest {
         }
     }
 
+    /** Workers stopped by [stopRuntimeWorkers], awaited by [awaitNoBridgeWorkers]. */
+    private var stoppingWorkers: List<Thread> = emptyList()
+
     /** Live threads named for the snapshot worker; the generation test counts survivors. */
     private fun liveSnapshotThreads(): Int =
         Thread.getAllStackTraces().keys.count { it.isAlive && it.name == "clopsie-bridge-snapshot" }
 
     /**
-     * Stops the runtime's background workers so a test can drive the pump by
-     * hand without the worker tick racing it. Production code is untouched:
-     * the pump is the same function the worker calls.
+     * Stops the runtime's background workers and remembers exactly those threads,
+     * so [awaitNoBridgeWorkers] waits for this runtime and not for every thread in
+     * the JVM. A worker leaked by another test in the same JVM must not fail this
+     * one (the old name-based wait turned one teardown hiccup into a cascade).
      */
     private fun stopRuntimeWorkers(runtime: BridgeRuntime) {
+        stoppingWorkers = workerThreadsOf(runtime)
         val method = BridgeRuntime::class.java.getDeclaredMethod("stopWorkers")
         method.isAccessible = true
         method.invoke(runtime)
     }
 
+    private fun workerThreadsOf(runtime: BridgeRuntime): List<Thread> =
+        listOf("snapshotThread", "actionThread", "screenshotThread").mapNotNull { name ->
+            BridgeRuntime::class.java.getDeclaredField(name).let { field ->
+                field.isAccessible = true
+                field.get(runtime) as Thread?
+            }
+        }
+
+    /** Waits, bounded, for the workers [stopRuntimeWorkers] stopped to die. */
     private fun awaitNoBridgeWorkers() {
-        assertTrue(
-            "the bridge workers must stop before the test drives the pump",
-            waitUntil(5_000) {
-                Thread.getAllStackTraces().keys.none { thread ->
-                    thread.isAlive &&
-                        (thread.name == "clopsie-bridge-snapshot" || thread.name == "clopsie-bridge-shot")
-                }
-            },
-        )
+        val workers = stoppingWorkers
+        stoppingWorkers = emptyList()
+        for (worker in workers) {
+            worker.join(5_000)
+            assertTrue(
+                "the bridge worker ${worker.name} must stop before the test drives the pump",
+                !worker.isAlive,
+            )
+        }
     }
 
     private fun subscribedSessionOf(runtime: BridgeRuntime): BridgeSession {
