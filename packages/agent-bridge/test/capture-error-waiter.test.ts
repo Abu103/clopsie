@@ -160,6 +160,14 @@ describe("issue 77 capture error correlation", () => {
     });
     await delay(100);
     expect(fixture.bridge.listDevices().devices[0].connected).toBe(true);
+
+    // Repeated late frames for the same settled capture stay harmless.
+    await fixture.mock.pushScreenshot({
+      captureId,
+      data: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x3d, 0xff, 0xd9]),
+    });
+    await delay(100);
+    expect(fixture.bridge.listDevices().devices[0].connected).toBe(true);
   });
 
   it("does not treat a prose capture error as a capture answer", async () => {
