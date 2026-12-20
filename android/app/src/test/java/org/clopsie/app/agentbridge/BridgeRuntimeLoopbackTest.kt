@@ -638,9 +638,11 @@ class BridgeRuntimeLoopbackTest {
             client = harness.connect()
             val snapshot = harness.subscribe(client, includeScreenshots = true)
             assertNotNull(snapshot)
-            // The first grabbed frame streams without a captureId.
-            val streamed = harness.readMatching(client, 3_000) { it is ScreenshotMessage && it.captureId == null } as? ScreenshotMessage
+            // The first grabbed frame streams without a captureId. The screenshot
+            // may arrive before the subscribe snapshot, so match on type only.
+            val streamed = harness.readMatching(client, 3_000) { it is ScreenshotMessage } as? ScreenshotMessage
             assertNotNull("a streamed frame on change", streamed)
+            assertNull(streamed!!.captureId)
             val grabsAfterFirst = harness.frames.grabCount
             // Time passes and an accessibility event arrives, but the pixels are
             // unchanged: the fps slot grabs again, the frame is not resent.
