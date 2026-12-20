@@ -70,15 +70,6 @@ class BridgeSessionLoopbackTest {
         )
     }
 
-    private fun waitUntil(timeoutMs: Long = 2_000, predicate: () -> Boolean): Boolean {
-        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
-        while (System.nanoTime() < deadline) {
-            if (predicate()) return true
-            Thread.sleep(20)
-        }
-        return predicate()
-    }
-
     private fun subscribedFixture(clock: ClockBox? = null): Pair<SessionFixture, RecordingHost> {
         val host = RecordingHost()
         val fixture = SessionFixture(
@@ -514,6 +505,68 @@ class BridgeSessionLoopbackTest {
             assertTrue(later.ok)
         } finally {
             pump.stop()
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun actionsBeforeSubscribeAreRefusedAndNeverReachTheHost() {
+        val fixture = SessionFixture()
+        try {
+            fixture.start()
+            fixture.exchangeHello()
+            fixture.pc.send(ActionMessage("early", "tap", x = 10, y = 10))
+            val result = fixture.pc.nextMatching { it is ActionResultMessage && it.id == "early" } as? ActionResultMessage
+                ?: fail("an action before subscribe must still be answered")
+            assertFalse(result.ok)
+            assertEquals(BridgeActionCodes.BUSY, result.code)
+            assertTrue("an unsubscribed action must not reach the host", fixture.host.actions.isEmpty())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * The session's private outbound ordering lock. Holding it from the test
+     * forces the interleaving where a snapshot is enqueued between the
+     * screenshot FIFO check and its seq allocation, which must be impossible.
+     */
+    private fun outboundLock(session: BridgeSession): Any {
+        val field = BridgeSession::class.java.getDeclaredField("lock")
+        field.isAccessible = true
+        return field.get(session)
+    }
+
+    @Test
+    fun screenshotSeqIsAllocatedWithTheFifoCheckUnderTheSameLock() {
+        val (fixture, _) = subscribedFixture()
+        try {
+            val lock = outboundLock(fixture.session)
+            fixture.session.offerScreenshot(FakeJpegEncoder.jpegBytes(1_000), 720, 1_600, null)
+            synchronized(lock) {
+                // The sender is idle-polling; it reaches takeScreenshotSlot within
+                // one poll cycle (1 s). While this thread holds the lock, a
+                // screenshot that checks the FIFO before locking takes the slot
+                // and then waits here.
+                Thread.sleep(1_500)
+                // Enqueue reentrantly: the snapshot is in the FIFO before the
+                // sender can allocate the screenshot seq if the check shares the lock.
+                assertEquals(
+                    BridgePublishOutcome.EMITTED,
+                    fixture.session.publishTree(treeWithButtons(1), 1_000L),
+                )
+            }
+            // Whichever frame went first, the wire seqs must not regress: the
+            // buggy interleaving writes screenshot seq 2 before snapshot seq 1.
+            fun seqOf(message: BridgeMessage?): Long? = when (message) {
+                is SnapshotMessage -> message.seq
+                is ScreenshotMessage -> message.seq
+                else -> null
+            }
+            val seqs = listOf(seqOf(fixture.pc.next()), seqOf(fixture.pc.next()))
+            assertEquals(listOf(1L, 2L), seqs)
+            assertTrue(fixture.pc.validationErrors.isEmpty())
+        } finally {
             fixture.close()
         }
     }

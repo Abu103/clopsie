@@ -140,6 +140,9 @@ class BridgeSession(
 
     val subscribeMessageOrNull: SubscribeMessage? get() = subscribeMessage.get()
 
+    /** True until the session starts closing; queued work checks this before running. */
+    val isActive: Boolean get() = running.get() && !closed.get()
+
     /** True while the outbound queue has room for the next sequenced frame (build-time backpressure). */
     fun hasOutboundRoom(): Boolean = fifo.size < OUTBOUND_BUILD_LIMIT
 
@@ -162,6 +165,15 @@ class BridgeSession(
     /** Close without an error frame: the listener is stopping or the peer was revoked silently. */
     fun shutdown() {
         closeSession()
+    }
+
+    /**
+     * Revocation (the pairing was forgotten): refuse all further work immediately
+     * without waiting on the writer; the caller closes the transport next. Queued
+     * actions for this session are dropped by the runtime instead of executing.
+     */
+    fun revoke() {
+        running.set(false)
     }
 
     /** Answer one recoverable error frame, then close (revocation, busy subscribe). */
@@ -309,6 +321,14 @@ class BridgeSession(
     }
 
     private fun handleAction(action: ActionMessage) {
+        if (!running.get()) return
+        if (!subscribed) {
+            // Actions target the last emitted tree and the subscription is the
+            // session's consent to be driven: refuse before the rate limit and
+            // before the runtime's action queue sees it.
+            deliverActionFailure(action.id, "subscribe before sending actions", BridgeActionCodes.BUSY)
+            return
+        }
         val now = clock()
         if (now - lastActionAt < ACTION_MIN_INTERVAL_MS) {
             deliverActionFailure(action.id, "the action rate limit is ten per second", BridgeActionCodes.BUSY)
@@ -376,30 +396,36 @@ class BridgeSession(
     /**
      * Screenshots live in a latest-wins slot outside the FIFO; the sender takes
      * the slot only when the FIFO is empty and allocates the seq at that moment,
-     * keeping wire order monotonic (design section 3.3).
+     * keeping wire order monotonic (design section 3.3). The FIFO check, the slot
+     * take, and the seq allocation all happen under [lock], the same lock the
+     * enqueue APIs allocate seqs under, so a snapshot enqueued concurrently can
+     * never carry a lower seq and land after this screenshot on the wire.
      */
     private fun takeScreenshotSlot() {
-        if (fifo.isNotEmpty()) return
-        val slot = screenshotSlot.get() ?: return
-        if (!screenshotSlot.compareAndSet(slot, null)) return
-        val encoded = synchronized(lock) {
-            val seq = seqCounter.incrementAndGet()
-            encodeMessage(
-                ScreenshotMessage(
-                    seq = seq,
-                    timestamp = clock(),
-                    width = slot.width,
-                    height = slot.height,
-                    data = Base64.getEncoder().encodeToString(slot.bytes),
-                    captureId = slot.captureId,
-                ),
-            )
-        }
+        val (slot, seq) = takeSlotAndSeq() ?: return
+        val encoded = encodeMessage(
+            ScreenshotMessage(
+                seq = seq,
+                timestamp = clock(),
+                width = slot.width,
+                height = slot.height,
+                data = Base64.getEncoder().encodeToString(slot.bytes),
+                captureId = slot.captureId,
+            ),
+        )
         try {
             writeFrame(encoded)
         } catch (_: Exception) {
             droppedScreenshots++
         }
+    }
+
+    /** Under [lock]: take the slot only when the FIFO is empty, allocating its seq at the same time. */
+    private fun takeSlotAndSeq(): Pair<ScreenshotSlot, Long>? = synchronized(lock) {
+        if (fifo.isNotEmpty()) return@synchronized null
+        val slot = screenshotSlot.get() ?: return@synchronized null
+        if (!screenshotSlot.compareAndSet(slot, null)) return@synchronized null
+        slot to seqCounter.incrementAndGet()
     }
 
     private fun writeFrame(value: JsonValue.Obj) {

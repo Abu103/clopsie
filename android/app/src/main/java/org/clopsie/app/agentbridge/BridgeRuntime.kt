@@ -9,6 +9,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.clopsie.app.link.LinkCrypto
 import org.clopsie.app.link.LocalLinkIdentity
 import org.clopsie.app.link.PairedPeer
 import kotlin.concurrent.thread
@@ -179,6 +180,18 @@ class BridgeRuntime(
             "Starting the Agent Bridge listener"
         }
 
+    /**
+     * The long notification body: what the bridge can do, the paired-only rule,
+     * and the honest Android 15+ dataSync limit. Nothing prompts the user when
+     * the platform stops the service, so the copy names the real restart path
+     * (Clopsie Settings) instead of promising one.
+     */
+    fun notificationDetail(): String =
+        "A paired PC can see and control this screen while the bridge runs. " +
+            "Only PCs paired in Clopsie Link can connect; passwords are never typed by the bridge, " +
+            "and Clopsie excludes its own screen. Android 15+ stops dataSync services after about " +
+            "six hours; Clopsie stops cleanly, and you can start it again from Clopsie Settings."
+
     // ------------------------------------------------------------------
     // Setting and listener lifecycle
     // ------------------------------------------------------------------
@@ -275,9 +288,32 @@ class BridgeRuntime(
         }
     }
 
-    /** Link forgot a peer: drop its live bridge sessions (one new call site, design section 8). */
+    /**
+     * Link forgot a peer: stop its live bridge sessions and drop their queued
+     * work before the sockets close (design section 8), so an action that was
+     * waiting behind another one never runs for a revoked peer.
+     */
     fun closePeerConnections(fingerprint: String) {
+        val normalized = LinkCrypto.normalizeFingerprint(fingerprint)
+        for (session in sessions) {
+            if (LinkCrypto.normalizeFingerprint(session.peer.fingerprint) != normalized) continue
+            try {
+                // running=false first: a dequeued action sees !isActive even
+                // before the socket teardown reaches the read loop.
+                session.revoke()
+            } catch (_: Exception) {
+                // Best effort; the queue cleanup and socket close still apply.
+            }
+        }
+        dropInactiveQueuedWork()
         server?.closePeerConnections(fingerprint)
+    }
+
+    /** Drops queued actions and a pending capture whose session is no longer active. */
+    private fun dropInactiveQueuedWork() {
+        actionQueue.removeIf { !it.session.isActive }
+        val capture = pendingCapture.get() ?: return
+        if (!capture.session.isActive) pendingCapture.compareAndSet(capture, null)
     }
 
     private fun newSession(
@@ -414,10 +450,12 @@ class BridgeRuntime(
     }
 
     override fun onSessionAction(session: BridgeSession, action: ActionMessage): Boolean {
+        if (!session.isActive) return false
         return actionQueue.offer(PendingAction(session, action))
     }
 
     override fun onSessionCapture(session: BridgeSession, captureId: String?) {
+        if (!session.isActive) return
         // Requests arriving while one is in flight coalesce to the latest.
         pendingCapture.set(PendingCapture(session, captureId))
     }
@@ -439,6 +477,7 @@ class BridgeRuntime(
             }
         }
         sessions.clear()
+        dropInactiveQueuedWork()
     }
 
     // ------------------------------------------------------------------
@@ -581,12 +620,15 @@ class BridgeRuntime(
     }
 
     /**
-     * The oversize rebuild guard: first without text fields, then with a lower
-     * node cap so whole subtrees drop (prefix-closed) and `truncated` reports it.
+     * The oversize rebuild guard: first without any text (both `text` and
+     * `label`, because for most nodes the label is derived from the same node
+     * text and clearing only `text` leaves the payload at full size), then with
+     * a lower node cap so whole subtrees drop (prefix-closed) and `truncated`
+     * reports it.
      */
     private fun rebuildSmaller(source: BridgeWindowSource, previous: SnapshotTree, attempt: Int): SnapshotTree? {
         if (attempt == 1) {
-            return previous.copy(nodes = previous.nodes.map { it.copy(text = null) })
+            return previous.copy(nodes = previous.nodes.map { it.copy(label = null, text = null) })
         }
         val read = try {
             source.readWindows(SNAPSHOT_READ_BUDGET_MS)
@@ -628,6 +670,13 @@ class BridgeRuntime(
 
     private fun executeAction(pending: PendingAction) {
         val session = pending.session
+        if (!session.isActive) {
+            // The peer was forgotten or the session closed while this action
+            // waited: never drive the phone for a revoked peer, and there is no
+            // live socket to deliver a result to.
+            actionsFailed++
+            return
+        }
         val currentSensor = sensor
         if (!enabled || currentSensor == null || sensorDegraded) {
             // Revocation is immediate: the action fails with the accessibility

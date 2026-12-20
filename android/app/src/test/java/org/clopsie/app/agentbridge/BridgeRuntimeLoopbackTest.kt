@@ -2,6 +2,8 @@ package org.clopsie.app.agentbridge
 
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLSocket
 import org.clopsie.app.link.LinkConnection
 import org.clopsie.app.link.LinkCrypto
@@ -343,13 +345,118 @@ class BridgeRuntimeLoopbackTest {
             client = harness.connect()
             val snapshot = harness.subscribe(client)
             assertNotNull("the oversize tree must be rebuilt and delivered", snapshot)
-            assertTrue("rebuilt snapshot must report truncation", snapshot!!.truncated)
-            assertTrue("rebuilt snapshot must be smaller: ${snapshot.nodes.size}", snapshot.nodes.size < 2_000)
+            // The first rebuild is free (no re-traversal) and now also drops the
+            // label, which duplicated the text: it fits without truncation.
+            assertFalse("rebuilt snapshot must not need truncation", snapshot!!.truncated)
+            assertEquals(2_000, snapshot.nodes.size)
+            assertEquals("the first rebuild must not re-traverse", 1, harness.windows.readCount)
             assertEquals(0, harness.runtime.counters().oversizeSkips)
             assertEquals(1, harness.runtime.counters().snapshotsEmitted)
         } finally {
             client?.close()
             harness.stop()
+        }
+    }
+
+    @Test
+    fun oversizeTreeThatStaysOversizeAfterTextDropsIsTruncatedByTheCapLadder() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        try {
+            harness.windows.windows = listOf(maximalWindowTree(2_000))
+            harness.start()
+            client = harness.connect()
+            val snapshot = harness.subscribe(client)
+            assertNotNull("the capped rebuild must deliver", snapshot)
+            assertTrue("the capped rebuild must report truncation", snapshot!!.truncated)
+            assertTrue("the cap ladder must drop nodes: ${snapshot.nodes.size}", snapshot.nodes.size < 2_000)
+            assertTrue("the ladder must re-traverse", harness.windows.readCount >= 2)
+            assertEquals(1, harness.runtime.counters().snapshotsEmitted)
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun oversizeRebuildReadFailureSkipsTheSnapshotAndCountsIt() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        try {
+            harness.windows.windows = listOf(maximalWindowTree(2_000))
+            // The initial build reads; the rebuild's re-traversal fails.
+            harness.windows.readFailAfter = 1
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.readMatching(client) { it is HelloMessage })
+            client.send(
+                HelloMessage(
+                    protocol = BridgeProtocol.VERSION,
+                    device = BridgeDevice(harness.pcIdentity.deviceId, "Test PC", "windows", "0.1.0"),
+                    capabilities = FakePc.PC_CAPABILITIES.toList(),
+                ),
+            )
+            client.send(SubscribeMessage(includeScreenshots = false, maxFps = 5, maxEvents = 500))
+            assertTrue(
+                "the failed rebuild must count an oversize skip",
+                waitUntil(5_000) { harness.runtime.counters().oversizeSkips == 1 },
+            )
+            assertEquals(0, harness.runtime.counters().snapshotsEmitted)
+            assertEquals(2, harness.windows.readCount)
+            assertNull("no snapshot after a failed rebuild", harness.readMatching(client, 600) { it is SnapshotMessage })
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun forgottenPeerQueuedActionsNeverExecute() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        val executing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        try {
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.subscribe(client))
+            harness.windows.beforePress = {
+                executing.countDown()
+                release.await(5, TimeUnit.SECONDS)
+            }
+            client.send(ActionMessage("a1", "tap", x = 10, y = 10))
+            assertTrue("the first action starts", executing.await(2, TimeUnit.SECONDS))
+            harness.now += 150
+            client.send(ActionMessage("a2", "tap", x = 20, y = 20))
+            harness.now += 150
+            client.send(ActionMessage("a3", "tap", x = 30, y = 30))
+            // Let the read thread enqueue a2/a3 behind the blocked a1.
+            Thread.sleep(500)
+            harness.trust.forget(harness.peer.fingerprint)
+            harness.runtime.closePeerConnections(harness.peer.fingerprint)
+            release.countDown()
+            // a1 (already executing) completes; a2/a3 must be dropped, not run.
+            assertTrue("a1 completes", waitUntil(5_000) { harness.runtime.counters().actionsOk >= 1 })
+            Thread.sleep(300)
+            assertEquals("only a1 may execute", 1, harness.runtime.counters().actionsOk)
+            assertEquals(listOf(10 to 10), harness.windows.pressCalls)
+        } finally {
+            release.countDown()
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun notificationDetailNamesTheRealRestartPath() {
+        val runtime = BridgeRuntime(FakeTrust(testIdentity("phone")))
+        try {
+            val detail = runtime.notificationDetail()
+            assertTrue("the copy must say where to restart: $detail", detail.contains("Clopsie Settings"))
+            assertTrue("the copy must say the user can start it again: $detail", detail.contains("start it again"))
+            assertFalse("nothing prompts the user automatically: $detail", detail.contains("asks you"))
+        } finally {
+            runtime.shutdown()
         }
     }
 
