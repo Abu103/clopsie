@@ -1,14 +1,20 @@
 package org.clopsie.app
 
 import android.content.Context
+import android.util.Log
 import androidx.compose.runtime.Stable
 import org.clopsie.app.ai.AiClient
 import org.clopsie.app.ai.ApiKeyStore
 import org.clopsie.app.ai.CatalogRepository
 import org.clopsie.app.ai.ProviderConfigStore
+import org.clopsie.app.agentbridge.AndroidJpegEncoder
+import org.clopsie.app.agentbridge.BridgeRuntime
+import org.clopsie.app.agentbridge.BridgeTrust
 import org.clopsie.app.bridge.BridgeManager
 import org.clopsie.app.interactions.InteractionCaptureRuntime
 import org.clopsie.app.link.LinkRuntime
+import org.clopsie.app.link.LocalLinkIdentity
+import org.clopsie.app.link.PairedPeer
 import org.clopsie.app.privilege.PrivilegeManager
 import org.clopsie.app.privilege.RootDetectionProbes
 import org.clopsie.app.recording.RecordingStateStore
@@ -38,7 +44,27 @@ class AppGraph private constructor(context: Context) {
         InteractionCaptureRuntime(appContext, privilege)
     }
 
+    /**
+     * The Agent Bridge coordinator. It reuses the Link identity and paired-peer
+     * store through read-only accessors, and Link's forgetPeer closes its live
+     * sessions through the registered listener.
+     */
+    val agentBridge: BridgeRuntime by lazy {
+        BridgeRuntime(
+            trust = object : BridgeTrust {
+                override fun localIdentity(): LocalLinkIdentity? = link.bridgeIdentity()
+                override fun pairedPeer(fingerprint: String): PairedPeer? = link.bridgePairedPeer(fingerprint)
+            },
+            jpegEncoder = AndroidJpegEncoder(),
+            onLog = { message -> Log.i(AGENT_BRIDGE_LOG_TAG, message) },
+        ).also { runtime ->
+            link.setBridgePeerForgottenListener { fingerprint -> runtime.closePeerConnections(fingerprint) }
+        }
+    }
+
     companion object {
+        private const val AGENT_BRIDGE_LOG_TAG = "ClopsieAgentBridge"
+
         @Volatile
         private var instance: AppGraph? = null
 

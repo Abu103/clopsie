@@ -74,7 +74,7 @@ class BridgeServer(
         // Mutual TLS: the client certificate is required at the TLS layer; the
         // paired-peer check is the application layer below, before any bridge data.
         val tls = LinkCrypto.newTlsContext(
-            identity = identity,
+            identity = identity.identity,
             expectedPeerFingerprints = emptySet(),
             allowUnknownPeer = true,
         )
@@ -253,8 +253,8 @@ class BridgeServer(
                 }
             }
             val session = sessionFactory.createSession(socket.inputStream, socket.outputStream, peer, control)
-            handedOff = true
             session.start()
+            handedOff = true
             // The session owns the socket from here; this handler thread returns to the pool.
         } catch (_: BridgeServerException) {
             // Rejections above already answered or need no answer; just close.

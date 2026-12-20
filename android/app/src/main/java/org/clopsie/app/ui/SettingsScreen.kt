@@ -38,6 +38,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 import org.clopsie.app.AppGraph
+import org.clopsie.app.agentbridge.AgentBridgeService
+import org.clopsie.app.agentbridge.BridgeProtocol
 import org.clopsie.app.bridge.BridgeState
 import org.clopsie.app.interactions.InteractionAccessibilityService
 import org.clopsie.app.ui.power.PowerPanelScreen
@@ -57,8 +59,10 @@ fun SettingsScreen(graph: AppGraph) {
     val scope = rememberCoroutineScope()
     val dynamicColorSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
     var backendMessage by rememberSaveable { mutableStateOf<String?>(null) }
+    var bridgeMessage by rememberSaveable { mutableStateOf<String?>(null) }
     var showPowerPanel by rememberSaveable { mutableStateOf(false) }
     val bridgeState by graph.bridge.state.collectAsStateWithLifecycle()
+    val agentBridgeState by graph.agentBridge.state.collectAsStateWithLifecycle()
     if (showPowerPanel) {
         PowerPanelScreen(graph = graph, onBack = { showPowerPanel = false })
         return
@@ -72,6 +76,13 @@ fun SettingsScreen(graph: AppGraph) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 accessibilityEnabled = InteractionAccessibilityService.isEnabled(context)
+                // Completing the documented flow: the Agent Bridge setting was
+                // left on while accessibility was off; returning here after
+                // enabling it starts the listener. Enabling accessibility never
+                // starts the listener by itself otherwise.
+                if (settings.agentBridgeEnabled && accessibilityEnabled && !agentBridgeState.listening) {
+                    AgentBridgeService.start(context)
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -361,6 +372,128 @@ fun SettingsScreen(graph: AppGraph) {
                 )
             }
         }
+
+        item {
+            SectionCard(
+                title = "Agent Bridge",
+                subtitle = "Remote control for AI agents over a pinned TLS connection that reuses Link pairing. " +
+                    "Independent of interaction capture; off by default.",
+            ) {
+                SettingSwitchRow(
+                    title = "Agent Bridge",
+                    subtitle = "Let a paired PC see and control this screen for AI agents. " +
+                        "Only PCs paired in Link can connect.",
+                    checked = settings.agentBridgeEnabled,
+                    onCheckedChange = { checked ->
+                        bridgeMessage = null
+                        graph.settings.setAgentBridgeEnabled(checked)
+                        if (checked) {
+                            if (accessibilityEnabled) {
+                                AgentBridgeService.start(context)
+                            } else {
+                                if (!openAccessibilitySettings(context)) {
+                                    bridgeMessage = "No Accessibility settings screen could be opened. Enable " +
+                                        "\"Clopsie interaction capture\" in Android Settings > Accessibility."
+                                } else {
+                                    bridgeMessage = "Turn on \"Clopsie interaction capture\" in Android " +
+                                        "Accessibility, then return here."
+                                }
+                            }
+                        } else {
+                            graph.agentBridge.setSettingEnabled(false)
+                            AgentBridgeService.stop(context)
+                        }
+                    },
+                )
+                val status = when {
+                    !settings.agentBridgeEnabled -> "OFF" to PillTone.NEUTRAL
+                    !accessibilityEnabled -> "NEEDS SYSTEM ACCESS" to PillTone.ERROR
+                    agentBridgeState.connectedPeerName != null -> "CONNECTED" to PillTone.PRIMARY
+                    agentBridgeState.listening -> "LISTENING" to PillTone.PRIMARY
+                    else -> "STOPPED" to PillTone.TERTIARY
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "Status",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    StatusPill(label = status.first, tone = status.second)
+                }
+                Text(
+                    text = when {
+                        !settings.agentBridgeEnabled ->
+                            "No listener is running. Nothing leaves this phone."
+                        !accessibilityEnabled ->
+                            "Open Accessibility settings and turn on \"Clopsie interaction capture\"."
+                        agentBridgeState.connectedPeerName != null ->
+                            "Listening for a paired PC. Connected: ${agentBridgeState.connectedPeerName}."
+                        agentBridgeState.listening ->
+                            "Only paired PCs can connect on port ${BridgeProtocol.DEFAULT_PORT}. Passwords are " +
+                                "never typed by the bridge, and Clopsie excludes its own screen."
+                        else ->
+                            "The listener is starting or stopped. Toggle the switch off and on to retry."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (settings.agentBridgeEnabled && !accessibilityEnabled) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (settings.agentBridgeEnabled) {
+                        OutlinedButton(
+                            onClick = {
+                                bridgeMessage = null
+                                if (!openAccessibilitySettings(context)) {
+                                    bridgeMessage = "No Accessibility settings screen could be opened."
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Open Accessibility settings")
+                        }
+                        TextButton(
+                            onClick = {
+                                accessibilityEnabled = InteractionAccessibilityService.isEnabled(context)
+                            },
+                        ) {
+                            Text("Refresh")
+                        }
+                    }
+                    if (settings.agentBridgeEnabled && accessibilityEnabled) {
+                        Button(
+                            onClick = {
+                                bridgeMessage = null
+                                graph.settings.setAgentBridgeEnabled(false)
+                                graph.agentBridge.setSettingEnabled(false)
+                                AgentBridgeService.stop(context)
+                            },
+                        ) {
+                            Text("Stop")
+                        }
+                    }
+                }
+                agentBridgeState.lastError?.let { error ->
+                    Text(
+                        text = error,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        }
+
+        item { MessageText(bridgeMessage, isError = true) }
 
         item {
             SectionCard(

@@ -91,7 +91,7 @@ class BridgeSession(
     private val output: OutputStream,
     val peer: PairedPeer,
     private val localDevice: BridgeDevice,
-    advertisedCapabilities: List<String>,
+    private val advertisedCapabilities: List<String>,
     private val host: BridgeSessionHost,
     private val control: BridgeSessionControl? = null,
     private val clock: () -> Long = System::currentTimeMillis,

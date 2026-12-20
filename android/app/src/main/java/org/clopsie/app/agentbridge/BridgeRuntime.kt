@@ -522,19 +522,20 @@ class BridgeRuntime(
         if (!immediate && !shouldBuild) return
         if (!session.hasOutboundRoom()) return
 
-        var tree = buildTree(currentSensor)
-        if (tree == null) {
+        val built = buildTree(currentSensor.windowSource)
+        if (built == null) {
             // A build that could not complete is skipped and replaced by the next build.
             synchronized(coalescer) { coalescer.onBuilt(now) }
             immediateRebuild = false
             timeoutSkips++
             return
         }
+        var tree: SnapshotTree = built
         var outcome = session.publishTree(tree, now)
         var attempt = 0
         while (outcome == BridgePublishOutcome.OVERSIZE && attempt < MAX_OVERSIZE_ATTEMPTS) {
             attempt++
-            val smaller = rebuildSmaller(currentSensor, tree, attempt) ?: break
+            val smaller = rebuildSmaller(currentSensor.windowSource, tree, attempt) ?: break
             tree = smaller
             outcome = session.publishTree(tree, now)
         }

@@ -94,10 +94,20 @@ class BridgeRuntimeLoopbackTest {
             assertTrue("expected the connection closed, got $read", read is ClientRead.Eof)
         }
 
-        /** Completes the hello exchange and subscribe; returns the first snapshot. */
-        fun subscribe(client: LinkConnection, includeScreenshots: Boolean = false): SnapshotMessage? {
-            val hello = readMatching(client) { it is HelloMessage } as? HelloMessage
-            assertNotNull("phone hello", hello)
+        /**
+         * Completes the hello exchange and subscribe; returns the first snapshot.
+         * [readPhoneHello] is false when the caller already consumed the phone
+         * hello (the phone sends exactly one).
+         */
+        fun subscribe(
+            client: LinkConnection,
+            includeScreenshots: Boolean = false,
+            readPhoneHello: Boolean = true,
+        ): SnapshotMessage? {
+            if (readPhoneHello) {
+                val hello = readMatching(client) { it is HelloMessage } as? HelloMessage
+                assertNotNull("phone hello", hello)
+            }
             client.send(
                 HelloMessage(
                     protocol = BridgeProtocol.VERSION,
@@ -132,7 +142,7 @@ class BridgeRuntimeLoopbackTest {
                 ),
             )
 
-            val snapshot = harness.subscribe(client)
+            val snapshot = harness.subscribe(client, readPhoneHello = false)
             assertNotNull("first full snapshot after subscribe", snapshot)
             assertEquals(1L, snapshot!!.seq)
             assertEquals("com.example.app", snapshot.packageName)
