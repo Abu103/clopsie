@@ -212,32 +212,57 @@ class BridgeSessionLoopbackTest {
     fun outboundBackpressureStopsBuildingAtTheLimit() {
         val (fixture, _) = subscribedFixture()
         try {
-            // Block the writer so the FIFO fills deterministically.
+            // Block the writer and park one frame in flight before measuring, so
+            // the sender cannot dequeue a queued frame mid-assertion (#72). Without
+            // this latch the test races the sender's first poll: the FIFO may hold
+            // 32 frames, then the sender takes one into the paused write, leaving
+            // 31 queued (plus 1 in flight) and hasOutboundRoom() true.
             fixture.phoneToPc.pause()
+            assertEquals(
+                BridgePublishOutcome.EMITTED,
+                fixture.session.publishTree(treeWithButtons(1), 1_000L),
+            )
+            assertTrue(
+                "the sender never blocked on the paused pipe",
+                fixture.phoneToPc.awaitPausedWriter(),
+            )
             var emitted = 0
             var noRoom = 0
             var other = 0
             repeat(60) { index ->
-                val outcome = fixture.session.publishTree(treeWithButtons(index % 7 + 1), 1_000L + index)
+                val outcome = fixture.session.publishTree(treeWithButtons(index % 7 + 2), 1_001L + index)
                 when (outcome) {
                     BridgePublishOutcome.EMITTED -> emitted++
                     BridgePublishOutcome.NO_ROOM -> noRoom++
                     else -> other++
                 }
             }
-            // The sender may already hold one frame when the pipe pauses, so the
-            // deterministic emitted count is 32 or 33: the limit stops building
-            // and everything after it is refused (#72). The upper bound matters
-            // too: a publisher above the build limit would defeat the memory bound.
+            // One frame is in flight and the sender is parked writing it, so
+            // exactly OUTBOUND_BUILD_LIMIT frames fill the FIFO and every later
+            // publish is refused: building never goes past the limit.
             assertEquals("other=$other", 0, other)
-            assertTrue("the build limit must be reached: emitted=$emitted", emitted >= 32)
-            assertTrue("the build limit must not be overshot: emitted=$emitted", emitted <= 33)
+            assertEquals(
+                "the build limit must be reached exactly",
+                BridgeSession.OUTBOUND_BUILD_LIMIT,
+                emitted,
+            )
             assertEquals("every publish past the limit is refused", 60 - emitted, noRoom)
             assertFalse(fixture.session.hasOutboundRoom())
             assertEquals(
                 BridgePublishOutcome.NO_ROOM,
                 fixture.session.publishTree(treeWithButtons(2), 9_000L),
             )
+            // The refused publishes spent no seq and the queue preserves FIFO
+            // order: the 33 frames on the wire are seq 1..33, strictly increasing.
+            fixture.phoneToPc.resume()
+            val snapshots = (1L..(emitted + 1L)).map { expectedSeq ->
+                val snapshot = fixture.pc.nextSnapshot()
+                assertNotNull("missing snapshot seq $expectedSeq", snapshot)
+                assertEquals("wire order must match seq order", expectedSeq, snapshot!!.seq)
+                snapshot
+            }
+            assertTrue("frames after the drain", snapshots.isNotEmpty())
+            assertTrue("PC rejected frames: ${fixture.pc.validationErrors}", fixture.pc.validationErrors.isEmpty())
         } finally {
             fixture.phoneToPc.resume()
             fixture.close()
