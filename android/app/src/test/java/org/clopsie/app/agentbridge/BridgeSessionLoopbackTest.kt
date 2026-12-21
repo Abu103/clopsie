@@ -226,11 +226,13 @@ class BridgeSessionLoopbackTest {
                 }
             }
             // The sender may already hold one frame when the pipe pauses, so the
-            // exact emitted count is 32 or 33; the invariant is that the limit
-            // stops building and everything after it is refused (#72).
+            // deterministic emitted count is 32 or 33: the limit stops building
+            // and everything after it is refused (#72). The upper bound matters
+            // too: a publisher above the build limit would defeat the memory bound.
             assertEquals("other=$other", 0, other)
             assertTrue("the build limit must be reached: emitted=$emitted", emitted >= 32)
-            assertTrue("noRoom=$noRoom", noRoom >= 1)
+            assertTrue("the build limit must not be overshot: emitted=$emitted", emitted <= 33)
+            assertEquals("every publish past the limit is refused", 60 - emitted, noRoom)
             assertFalse(fixture.session.hasOutboundRoom())
             assertEquals(
                 BridgePublishOutcome.NO_ROOM,
