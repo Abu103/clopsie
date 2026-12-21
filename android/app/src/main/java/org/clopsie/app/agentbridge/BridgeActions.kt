@@ -72,6 +72,9 @@ interface BridgeWindowSource {
     fun isOwnAppForeground(): Boolean
     fun isKeyguardLockedSecure(): Boolean
 
+    /** True when the current window is FLAG_SECURE: actions fail with `secure_window`. */
+    fun isSecureWindow(): Boolean = false
+
     /** Current windows as pure copies, bounded by [budgetMs]; never blocks past the budget. */
     fun readWindows(budgetMs: Long): BridgeWindowRead
 
@@ -100,8 +103,25 @@ interface BridgeWindowSource {
 interface BridgeRefResolver {
     fun indexEntry(ref: String): RefIndexEntry?
 
+    /** Entries of the last emitted tree, used to hit-test coordinate actions. */
+    fun indexEntries(): Collection<RefIndexEntry>
+
     /** Assigns refs to [tree] against the last emitted index without committing it. */
     fun assignForResolution(tree: SnapshotTree): AssignedSnapshot
+}
+
+/**
+ * Foreground guard that fails closed: when the foreground window or package
+ * cannot be determined, the bridge refuses to act instead of assuming a safe
+ * screen. Returning true means the action fails with `own_app_refused`.
+ */
+object BridgeForegroundGuard {
+    fun isOwnAppForeground(ownPackage: String, foregroundPackage: () -> String?): Boolean = try {
+        val packageName = foregroundPackage()
+        packageName.isNullOrBlank() || packageName == ownPackage
+    } catch (_: Exception) {
+        true
+    }
 }
 
 /** Closed action.result code enum from the contract; anything else degrades to `failed`. */
@@ -138,6 +158,8 @@ class BridgeActionEngine(
     private val ownPackage: String = DEFAULT_OWN_PACKAGE,
     private val resolveBudgetMs: Long = DEFAULT_RESOLVE_BUDGET_MS,
     private val maxDurationMs: Int = DEFAULT_MAX_DURATION_MS,
+    /** Opt-in denylist of packages where actions are refused (see [SENSITIVE_PACKAGES]). */
+    private val sensitivePackages: Set<String> = emptySet(),
 ) {
     fun execute(action: ActionMessage, resolver: BridgeRefResolver): BridgeActionOutcome {
         // Global protection checks come first: they answer with the specific
@@ -145,11 +167,32 @@ class BridgeActionEngine(
         if (windows.isKeyguardLockedSecure()) {
             return BridgeActionOutcome.fail("the screen is locked", BridgeActionCodes.LOCKED)
         }
-        if (windows.isOwnAppForeground()) {
+        val ownAppForeground = try {
+            windows.isOwnAppForeground()
+        } catch (_: Exception) {
+            // Fail closed: an unknown foreground is not permission to act.
+            true
+        }
+        if (ownAppForeground) {
             return BridgeActionOutcome.fail(
                 "Clopsie is in the foreground; the bridge does not drive its own UI",
                 BridgeActionCodes.OWN_APP_REFUSED,
             )
+        }
+        val secureWindow = try {
+            windows.isSecureWindow()
+        } catch (_: Exception) {
+            // Fail closed: a secure-window state that cannot be read is not safe.
+            true
+        }
+        if (secureWindow) {
+            return BridgeActionOutcome.fail(
+                "the current window blocks screenshots and actions",
+                BridgeActionCodes.SECURE_WINDOW,
+            )
+        }
+        if (action.action !in GLOBAL_ACTIONS) {
+            sensitivePackageRefusal(resolver)?.let { return it }
         }
         action.durationMs?.let { duration ->
             if (duration > maxDurationMs) {
@@ -170,7 +213,7 @@ class BridgeActionEngine(
         return when (action.action) {
             "tap" -> tapOrLongPress(action, resolver, screen, longPress = false)
             "longPress" -> tapOrLongPress(action, resolver, screen, longPress = true)
-            "swipe" -> swipe(action, screen)
+            "swipe" -> swipe(action, resolver, screen)
             "type" -> type(action, resolver)
             "scroll" -> scroll(action, resolver, screen)
             "focus" -> focus(action, resolver)
@@ -247,7 +290,61 @@ class BridgeActionEngine(
                 BridgeActionOutcome.fail("ref $ref changed role since the last snapshot", BridgeActionCodes.STALE_REF),
             )
         }
+        if (entry.label != node.label || entry.text != node.text) {
+            return Resolution.Failed(
+                BridgeActionOutcome.fail("ref $ref changed label or text since the last snapshot", BridgeActionCodes.STALE_REF),
+            )
+        }
+        if ("password" in node.flags) {
+            return Resolution.Failed(
+                BridgeActionOutcome.fail("refusing to act on a password field", BridgeActionCodes.PASSWORD_REFUSED),
+            )
+        }
+        if (node.packageName != null && node.packageName in sensitivePackages) {
+            return Resolution.Failed(
+                BridgeActionOutcome.fail("package ${node.packageName} is on the sensitive-package denylist"),
+            )
+        }
         return Resolution.Resolved(ResolvedTarget(node, match.path))
+    }
+
+    /** Fails when the last tree belongs to an opted-in sensitive package. */
+    private fun sensitivePackageRefusal(resolver: BridgeRefResolver): BridgeActionOutcome? {
+        if (sensitivePackages.isEmpty()) return null
+        val entries = readIndex(resolver) ?: return BridgeActionOutcome.fail("the ref index is unavailable")
+        val denied = entries.firstOrNull { it.packageName != null && it.packageName in sensitivePackages }?.packageName
+        return denied?.let {
+            BridgeActionOutcome.fail("package $it is on the sensitive-package denylist")
+        }
+    }
+
+    private fun readIndex(resolver: BridgeRefResolver): List<RefIndexEntry>? = try {
+        resolver.indexEntries().toList()
+    } catch (_: Exception) {
+        null
+    }
+
+    /** Half-open screen-bounds containment, matching the live hit test. */
+    private fun containsPoint(bounds: BridgeBounds, x: Int, y: Int): Boolean =
+        bounds.hasArea && x >= bounds.left && x < bounds.right && y >= bounds.top && y < bounds.bottom
+
+    /**
+     * Coordinate actions must not land inside any password field in the last
+     * emitted tree, including a descendant point of a password container.
+     */
+    private fun passwordHitRefusal(
+        x: Int,
+        y: Int,
+        entries: Collection<RefIndexEntry>,
+    ): BridgeActionOutcome? {
+        val onPassword = entries.any { entry ->
+            "password" in entry.flags && containsPoint(entry.bounds, x, y)
+        }
+        return if (onPassword) {
+            BridgeActionOutcome.fail("refusing to act on a password field", BridgeActionCodes.PASSWORD_REFUSED)
+        } else {
+            null
+        }
     }
 
     /** Design step 3: positive-area bounds with a centre inside the screen, or an actionable node. */
@@ -304,6 +401,8 @@ class BridgeActionEngine(
         if (x !in 0 until screen.width || y !in 0 until screen.height) {
             return BridgeActionOutcome.fail("coordinates are outside the screen")
         }
+        val entries = readIndex(resolver) ?: return BridgeActionOutcome.fail("the ref index is unavailable")
+        passwordHitRefusal(x, y, entries)?.let { return it }
         return if (windows.dispatchPress(x, y, duration)) {
             BridgeActionOutcome.ok()
         } else {
@@ -328,7 +427,7 @@ class BridgeActionEngine(
         }
     }
 
-    private fun swipe(action: ActionMessage, screen: BridgeScreen): BridgeActionOutcome {
+    private fun swipe(action: ActionMessage, resolver: BridgeRefResolver, screen: BridgeScreen): BridgeActionOutcome {
         val x1 = action.x
         val x2 = action.x2
         val y1 = action.y
@@ -343,6 +442,9 @@ class BridgeActionEngine(
         ) {
             return BridgeActionOutcome.fail("swipe coordinates are outside the screen")
         }
+        val entries = readIndex(resolver) ?: return BridgeActionOutcome.fail("the ref index is unavailable")
+        passwordHitRefusal(x1, y1, entries)?.let { return it }
+        passwordHitRefusal(x2, y2, entries)?.let { return it }
         val duration = action.durationMs ?: DEFAULT_SWIPE_MS
         return if (windows.dispatchSwipe(x1, y1, x2, y2, duration)) {
             BridgeActionOutcome.ok()
@@ -493,6 +595,20 @@ class BridgeActionEngine(
         const val TAP_STROKE_MS = 100
         const val DEFAULT_LONG_PRESS_MS = 500
         const val DEFAULT_SWIPE_MS = 300
+
+        /**
+         * Packages where an action is refused when a caller opts in by passing
+         * this set as `sensitivePackages`: Settings (uninstall), package
+         * installer, and permission controller. Mirrors the PC-side denylist.
+         */
+        val SENSITIVE_PACKAGES: Set<String> = setOf(
+            "com.android.packageinstaller",
+            "com.google.android.packageinstaller",
+            "com.android.permissioncontroller",
+            "com.google.android.permissioncontroller",
+            "com.android.settings",
+        )
+        private val GLOBAL_ACTIONS = setOf("back", "home", "recents")
         private val ACTIONABLE_FLAGS = setOf(
             "clickable", "long-clickable", "editable", "focusable", "scrollable", "checkable",
         )

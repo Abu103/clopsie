@@ -634,6 +634,8 @@ class BridgeSession(
 
     override fun indexEntry(ref: String): RefIndexEntry? = synchronized(lock) { allocator.index(ref) }
 
+    override fun indexEntries(): Collection<RefIndexEntry> = synchronized(lock) { allocator.entries() }
+
     override fun assignForResolution(tree: SnapshotTree): AssignedSnapshot = synchronized(lock) { allocator.assign(tree) }
 
     companion object {

@@ -44,6 +44,19 @@ class AccessibilityBridgeSensor(
     private val sensorHandler = Handler(sensorThread.looper)
     private val sensorExecutor = Executor { command -> sensorHandler.post(command) }
 
+    /**
+     * Set when the platform refuses a screenshot with ERROR_TAKE_SCREENSHOT_SECURE
+     * (the window is FLAG_SECURE), cleared on the next successful grab. This is
+     * the only FLAG_SECURE signal accessibility exposes, so actions in that
+     * package are refused with `secure_window` until a grab succeeds again.
+     */
+    @Volatile
+    private var secureWindowObserved = false
+
+    /** Package whose window blocked the last screenshot; null when unknown. */
+    @Volatile
+    private var secureWindowPackage: String? = null
+
     override val windowSource: BridgeWindowSource get() = this
     override val frameSource: BridgeFrameSource get() = this
 
@@ -73,20 +86,32 @@ class AccessibilityBridgeSensor(
         }
     }
 
-    override fun isOwnAppForeground(): Boolean {
-        return try {
-            val windows = service.windows
-            val target = windows.firstOrNull { it.isFocused }
-                ?: windows.firstOrNull { it.isActive }
-                ?: return false
-            val root = acquireRoot(target) ?: return false
-            try {
-                root.packageName == ownPackage
-            } finally {
-                recycle(root)
-            }
+    override fun isOwnAppForeground(): Boolean =
+        BridgeForegroundGuard.isOwnAppForeground(ownPackage) { currentForegroundPackage() }
+
+    override fun isSecureWindow(): Boolean {
+        if (!secureWindowObserved) return false
+        val current = try {
+            currentForegroundPackage()
         } catch (_: Exception) {
-            false
+            null
+        }
+        // Fail closed when the foreground is unknown; otherwise only the package
+        // that blocked the screenshot stays refused until a grab succeeds again.
+        return current == null || secureWindowPackage == null || current == secureWindowPackage
+    }
+
+    /** Focused (else active) window's root package, or null when it cannot be determined. */
+    private fun currentForegroundPackage(): String? {
+        val windows = service.windows
+        val target = windows.firstOrNull { it.isFocused }
+            ?: windows.firstOrNull { it.isActive }
+            ?: return null
+        val root = acquireRoot(target) ?: return null
+        return try {
+            readString(root.packageName)
+        } finally {
+            recycle(root)
         }
     }
 
@@ -672,11 +697,18 @@ class AccessibilityBridgeSensor(
     private fun grabInternal(): BridgeGrabResult {
         val completed = CountDownLatch(1)
         val outcome = AtomicReference<BridgeGrabResult?>()
+        val packageAtGrab = try {
+            currentForegroundPackage()
+        } catch (_: Exception) {
+            null
+        }
         service.takeScreenshot(
             Display.DEFAULT_DISPLAY,
             sensorExecutor,
             object : AccessibilityService.TakeScreenshotCallback {
                 override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
+                    secureWindowObserved = false
+                    secureWindowPackage = null
                     val bitmap = try {
                         Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, screenshot.colorSpace)
                             ?.copy(Bitmap.Config.ARGB_8888, false)
@@ -699,6 +731,10 @@ class AccessibilityBridgeSensor(
                 }
 
                 override fun onFailure(errorCode: Int) {
+                    if (errorCode == ERROR_TAKE_SCREENSHOT_SECURE) {
+                        secureWindowObserved = true
+                        secureWindowPackage = packageAtGrab
+                    }
                     outcome.set(
                         when (errorCode) {
                             ERROR_TAKE_SCREENSHOT_SECURE -> BridgeGrabResult.SecureWindow("the current window blocks screenshots")
