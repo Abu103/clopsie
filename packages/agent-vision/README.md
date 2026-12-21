@@ -35,6 +35,7 @@ The package entry point `src/index.ts` re-exports every module. Main entry point
 
 - `parseArecDocument(text)`, `ingestArecBundle(path, options?)`, `resolveBundleAsset(root, rel)`
 - `LiveIngest`, `LiveVisionSession`, `runVisionPipeline(ingest, options?)`, `analyzeArecBundle(path, options?)`
+- `LiveDriver`, `parseLiveDecision`, `LIVE_DRIVER_MAX_FPS` (bounded observe-decide-act loop; see below)
 - `KeyframeGate`, `runKeyframeGate(frames, options?)`
 - `enrichKeyframes(...)`, `enrichAudio(...)`, `runAsrStream(...)`, `EnergyVadProvider`, `LocalCaptionProvider`, `LocalOcrProvider`, `NoopOcrProvider`, `NoopAsrProvider`, `FakeOcrProvider`, `FakeCaptionProvider`, `FakeAsrProvider`, `FakeVadProvider`
 - `segmentEpisodes(...)`, `buildEventGraph(...)`, `packBudget(...)`, `formatTimelineEntryLine(...)`
@@ -42,6 +43,17 @@ The package entry point `src/index.ts` re-exports every module. Main entry point
 - `VisionMcpServer`, `serveVisionMcpStdio(...)`, `runVisionMcpStdioMain()`
 - Image helpers: `decodeJpeg`, `encodeJpeg`, `resizeImageMaxSide`, `resizeImageContainSquare`, `computeFingerprint`, `hammingDistanceHex`, `histogramDistance`
 - Audio helpers: `pcm16FromBytesLE`, `pcm16ToBytesLE`, `pcm16FromBase64`, `detectSpeechSegments`, `rmsDbfs`
+
+## Live observe-decide-act driver
+
+`LiveDriver` runs one bounded observe-decide-act session over an injected bridge port, without a per-step MCP turn:
+
+- **Observe:** bridge snapshot/event/screenshot messages are pushed into a `LiveVisionSession`; the pipeline result becomes the adapter context. JPEG-in-JSON is capped at 3 fps (`LIVE_DRIVER_MAX_FPS`); no H.264 path exists.
+- **Decide:** the configured `VisionModelAdapter` is prepared and invoked with `explicit: true` only while an approved session is running. The response must be a strict JSON decision (`act`, `stop`, or `refuse`); malformed or unsafe output ends the loop with `invalid_decision` and sends no action.
+- **Act:** at most one validated action per decision is sent through the bridge port.
+- **Session consent:** `consent: { approved: true, maxDurationMs, maxActions }` is validated before any subscribe, listener, adapter call, or action. Denial or invalid bounds return `status: "refused"` with a consent refusal and no network activity.
+- **Limits and stop path:** `maxDurationMs` expires the session, `maxActions` ends it with `action_budget_exhausted`, adapter and bridge refusals propagate in `result.refusal`, and `stop(reason)` ends the loop promptly, aborts the adapter signal, unsubscribes, and restores the bridge subscription. `status()` and the optional `onEvent` callback expose running/stopped state and the final result.
+- **Bridge port:** `LiveDriverBridgePort` is a small structural seam (`subscribe`, `onMessage`, `act`, optional `unsubscribe`) implemented on the bridge side by `createLiveDriverPort` in `@clopsie/agent-bridge`. Offline golden tests use a local stub adapter and simulated frames/actions.
 
 ## MCP tools
 

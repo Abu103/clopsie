@@ -121,7 +121,7 @@ describe("live driver bridge port", () => {
 
     const refused = await port.act({ action: "type", text: "secret", ref: "n3" });
     expect(refused).toMatchObject({ ok: false, code: "action_failed", reason: "password_refused" });
-    expect(refused.message).toContain("password_refused");
+    expect(refused.message).toContain("password field refused");
 
     const stale = await port.act({ action: "tap", ref: "n999" });
     expect(stale).toMatchObject({ ok: false, code: "stale_ref" });
