@@ -837,11 +837,6 @@ function parseDecisionValue(raw: unknown): ParsedLiveDecision {
       : { kind: "refuse", reason: reason.slice(0, MAX_REASON_CHARS) };
   }
   if (type === "act" || type === "action") {
-    for (const key of Object.keys(raw)) {
-      if (key !== "type" && key !== "action" && key !== "reason") {
-        return invalidDecision(`unknown field "${key}" on act decision`);
-      }
-    }
     if (raw.reason !== undefined && typeof raw.reason !== "string") {
       return invalidDecision("act reason must be a string");
     }
@@ -852,6 +847,11 @@ function parseDecisionValue(raw: unknown): ParsedLiveDecision {
       delete flat.reason;
       actionRaw = flat;
     } else if (isPlainObject(raw.action)) {
+      for (const key of Object.keys(raw)) {
+        if (key !== "type" && key !== "action" && key !== "reason") {
+          return invalidDecision(`unknown field "${key}" on act decision`);
+        }
+      }
       actionRaw = raw.action;
     } else {
       return invalidDecision('act decision requires an "action" name or object');
