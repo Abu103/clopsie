@@ -11,6 +11,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.clopsie.app.core.concurrentSnapshot
 import org.clopsie.app.link.LinkCrypto
 import org.clopsie.app.link.LocalLinkIdentity
 import org.clopsie.app.link.PairedPeer
@@ -555,7 +556,7 @@ class BridgeRuntime(
     }
 
     private fun closeAllSessions(code: String?, message: String?) {
-        for (session in sessions.toList()) {
+        for (session in sessions.concurrentSnapshot()) {
             try {
                 if (code != null && message != null) {
                     session.rejectAndClose(code, message)

@@ -11,6 +11,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
 import kotlin.concurrent.thread
+import org.clopsie.app.core.concurrentSnapshot
 
 sealed interface PairingAttemptDecision {
     data class Ready(val password: String, val attemptId: Long) : PairingAttemptDecision
@@ -109,7 +110,7 @@ class LinkServer(
             // ignore
         }
         serverSocket = null
-        val open = connections.toList()
+        val open = connections.concurrentSnapshot()
         connections.clear()
         connectionFingerprints.clear()
         for (socket in open) {
@@ -125,7 +126,7 @@ class LinkServer(
     /** Drop live sessions from a peer whose pairing was just revoked. */
     fun closePeerConnections(fingerprint: String) {
         val normalized = LinkCrypto.normalizeFingerprint(fingerprint)
-        for ((socket, peerFingerprint) in connectionFingerprints.toMap()) {
+        for ((socket, peerFingerprint) in connectionFingerprints.entries.concurrentSnapshot()) {
             if (peerFingerprint == normalized) {
                 try {
                     socket.close()

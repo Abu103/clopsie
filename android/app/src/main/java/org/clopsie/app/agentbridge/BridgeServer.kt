@@ -10,6 +10,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
+import org.clopsie.app.core.concurrentSnapshot
 import org.clopsie.app.link.LinkCrypto
 import org.clopsie.app.link.LocalLinkIdentity
 import org.clopsie.app.link.PairedPeer
@@ -110,7 +111,7 @@ class BridgeServer(
             // ignore
         }
         serverSocket = null
-        val open = connections.toList()
+        val open = connections.concurrentSnapshot()
         connections.clear()
         connectionFingerprints.clear()
         for (socket in open) {
@@ -126,7 +127,7 @@ class BridgeServer(
     /** Drop live sessions from a peer whose pairing was just revoked (Link forgetPeer). */
     fun closePeerConnections(fingerprint: String) {
         val normalized = LinkCrypto.normalizeFingerprint(fingerprint)
-        for ((socket, peerFingerprint) in connectionFingerprints.toMap()) {
+        for ((socket, peerFingerprint) in connectionFingerprints.entries.concurrentSnapshot()) {
             if (peerFingerprint == normalized) {
                 try {
                     socket.close()
