@@ -1,5 +1,8 @@
 package org.clopsie.app.link
 
+import org.clopsie.app.core.concurrentSnapshot
+import org.clopsie.app.core.concurrentSnapshotSet
+
 /** Shared inbox limits and stale-part defaults for the receiver. */
 object LinkInboxLimits {
     /** Default per-transfer cap (512 MiB) before a user even sees the offer. */
@@ -60,9 +63,9 @@ class IncomingOfferBroker(
     }
 
     fun cancelAll() {
-        val ids = pending.keys.toList()
+        val ids = pending.keys.concurrentSnapshot()
         for (id in ids) pending.remove(id)?.complete(false)
     }
 
-    fun pendingIds(): Set<String> = pending.keys.toSet()
+    fun pendingIds(): Set<String> = pending.keys.concurrentSnapshotSet()
 }

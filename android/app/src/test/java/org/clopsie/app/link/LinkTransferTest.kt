@@ -512,6 +512,22 @@ class LinkTransferTest {
         assertTrue(first.get(1, TimeUnit.SECONDS))
     }
 
+    @Test
+    fun incomingOfferBrokerPendingIdsSnapshotSurvivesCancelAll() {
+        val broker = IncomingOfferBroker()
+        val result = CompletableFuture<Boolean>()
+        val thread = Thread { result.complete(broker.request("offer-single", 2_000)) }
+        thread.start()
+        waitForPending(broker, "offer-single")
+        val snapshot = broker.pendingIds()
+        assertEquals(setOf("offer-single"), snapshot)
+        broker.cancelAll()
+        thread.join(2_000)
+        assertFalse(result.get(1, TimeUnit.SECONDS))
+        assertTrue(broker.pendingIds().isEmpty())
+        assertEquals(setOf("offer-single"), snapshot)
+    }
+
     private fun waitForPending(broker: IncomingOfferBroker, transferId: String) {
         val deadline = System.currentTimeMillis() + 2_000
         while (transferId !in broker.pendingIds()) {

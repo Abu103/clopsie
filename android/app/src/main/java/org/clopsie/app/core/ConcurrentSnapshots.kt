@@ -10,3 +10,13 @@ package org.clopsie.app.core
  * copies through `toArray()`, which tolerates the removal.
  */
 internal fun <T> Collection<T>.concurrentSnapshot(): List<T> = ArrayList(this)
+
+/**
+ * Copies a collection that another thread may mutate into a stable set.
+ *
+ * Do not use Kotlin's `toSet()` here: for a single-element non-List
+ * Collection it reads `size` and then calls `iterator().next()`, the same
+ * race as issue #83. `LinkedHashSet(collection)` adds elements through the
+ * weakly consistent iterator instead.
+ */
+internal fun <T> Collection<T>.concurrentSnapshotSet(): Set<T> = LinkedHashSet(this)
