@@ -142,6 +142,17 @@ All tools return compact text plus `structuredContent`. Tool-level failures set 
 
 `device` accepts paired device id, name, or fingerprint. When exactly one phone is connected (or paired for `bridge_connect`), `device` can be omitted. Eye state/act/clip/video/ask require `eye_start`; `eye_status` and `eye_stop` work while stopped.
 
+## Live driver bridge port
+
+`createLiveDriverPort(bridge, { device?, maxEvents? })` adapts a connected `AgentBridge` session for the agent-vision `LiveDriver`:
+
+- `subscribe({ includeScreenshots, maxFps, maxEvents? })` rejects `maxFps` above 3 (the JPEG-in-JSON live cap), saves the previous subscription, and sends a repeat `subscribe`.
+- `onMessage(handler)` forwards resolved snapshot/event/screenshot updates as `LiveIngest`-shaped bridge messages.
+- `act(action)` maps the validated driver action to a wire action and sends it through `AgentBridge.act`, which keeps the capability gate, kill switch, sensitive-package guard, rate limit, and audit choke point. Bridge refusals return `{ ok: false, code, reason?, message }` so the driver propagates the phone's code.
+- `unsubscribe()` restores the previous subscription so screenshot streaming does not stay on after a live session stops.
+
+The underlying `AgentBridge` helpers are also public: `getSessionSubscription`, `setSessionSubscription`, `addSessionListener`, and `act`.
+
 ## PC safety controls
 
 Every action (bridge tools and `eye_act`) passes one choke point in `AgentBridge` before it is queued: kill switch, sensitive-package guard, per-device rate limit, then the audit log. Refusals throw actionable errors (`kill_switch`, `package_denied`, `rate_limited`) and are audited too.

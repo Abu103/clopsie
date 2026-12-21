@@ -82,6 +82,8 @@ import {
   openBridgeConnection,
   type BridgeActionInput,
   type BridgeConnectionStatus,
+  type BridgeSessionSubscription,
+  type BridgeSessionUpdate,
 } from "./session.js";
 import {
   BridgePeerCache,
@@ -1056,6 +1058,29 @@ export class AgentBridge {
     const session = this.resolveSession(deviceRef);
     const slice = session.cache.eventsSince(sinceSeq);
     return { device: { ...session.peer.device }, ...slice };
+  }
+
+  /** Current streaming subscription for the connected session. */
+  getSessionSubscription(deviceRef?: string): BridgeSessionSubscription {
+    return this.resolveSession(deviceRef).getSubscription();
+  }
+
+  /** Update streaming options on the connected session (repeat subscribe). */
+  async setSessionSubscription(
+    deviceRef: string | undefined,
+    options: { includeScreenshots?: boolean; maxFps?: number; maxEvents?: number },
+  ): Promise<BridgeSessionSubscription> {
+    return this.resolveSession(deviceRef).setSubscription(options);
+  }
+
+  /** Observe resolved stream updates (snapshot, event, screenshot) from the connected session. */
+  addSessionListener(deviceRef: string | undefined, listener: (update: BridgeSessionUpdate) => void): () => void {
+    return this.resolveSession(deviceRef).addListener(listener);
+  }
+
+  /** Send one validated action through the safety choke point (kill switch, package guard, rate limit, audit). */
+  async act(deviceRef: string | undefined, input: BridgeActionInput): Promise<BridgeActionResponse> {
+    return this.runAction(deviceRef, input);
   }
 
   async screenshot(deviceRef?: string): Promise<BridgeScreenshotResult> {

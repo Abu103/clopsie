@@ -20,5 +20,6 @@ export * from "./graph.js";
 export * from "./packer.js";
 export * from "./adapters.js";
 export * from "./pipeline.js";
+export * from "./live-driver.js";
 export * from "./format.js";
 export * from "./mcp-server.js";
