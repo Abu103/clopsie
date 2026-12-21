@@ -963,18 +963,12 @@ class BridgeRuntime(
     }
 
     private fun fulfilCapture(capture: PendingCapture, frameSource: BridgeFrameSource, grab: BridgeGrabResult) {
-        if (isCaptureAnswerStale(capture)) {
-            // Waiting for the shared grab interval can eat the whole answer budget:
-            // release the grabbed frame and refuse instead of offering it.
-            if (grab is BridgeGrabResult.Success) releaseHandle(frameSource, grab.handle)
-            answerCaptureStale(capture)
-            return
-        }
         when (grab) {
             is BridgeGrabResult.Success -> {
                 val encoded = encodeGrab(grab, frameSource)
-                // Encoding counts against the answer budget too: a slow JPEG on a
-                // loaded phone must not turn into a stale frame.
+                // Encoding counts against the answer budget: a slow JPEG on a loaded
+                // phone must not turn a question into a stale frame whose PC waiter is
+                // already gone.
                 if (isCaptureAnswerStale(capture)) {
                     answerCaptureStale(capture)
                     return
