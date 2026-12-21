@@ -885,6 +885,54 @@ class BridgeRuntimeLoopbackTest {
     }
 
     @Test
+    fun runtimeRefusesActionsInSensitivePackagesByDefault() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        try {
+            harness.windows.windows = listOf(
+                rawWindow(
+                    packageName = "com.android.settings",
+                    root = rawNode(
+                        packageName = "com.android.settings",
+                        children = listOf(
+                            rawNode(
+                                className = "android.widget.Button",
+                                packageName = "com.android.settings",
+                                text = "Uninstall",
+                                clickable = true,
+                                bounds = BridgeBounds(0, 100, 200, 200),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            harness.start()
+            client = harness.connect()
+            val snapshot = harness.subscribe(client)
+            assertNotNull("first snapshot", snapshot)
+            assertEquals("com.android.settings", snapshot!!.packageName)
+
+            client.send(ActionMessage("a1", "tap", x = 100, y = 150))
+            val result = harness.readMatching(client, 3_000) {
+                it is ActionResultMessage && it.id == "a1"
+            } as? ActionResultMessage
+            assertNotNull("action.result", result)
+            assertFalse("sensitive package action must be refused", result!!.ok)
+            assertEquals(BridgeActionCodes.FAILED, result.code)
+            assertTrue(
+                "error must name the sensitive-package denylist: ${result.error}",
+                result.error?.contains("sensitive-package denylist") == true,
+            )
+            assertEquals(0, harness.runtime.counters().actionsOk)
+            assertEquals(1, harness.runtime.counters().actionsFailed)
+            assertEquals(0, harness.windows.pressCalls.size)
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
     fun streamingFramesCarryNoCaptureIdAndUnchangedFramesAreNotResent() {
         val harness = Harness()
         var client: LinkConnection? = null
