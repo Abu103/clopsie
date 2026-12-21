@@ -1420,6 +1420,31 @@ class BridgeRuntimeLoopbackTest {
         }
     }
 
+    @Test
+    fun pairedPeerWithoutControlConsentIsRefusedWithControlNotAllowed() {
+        // Issue #60: a Link pairing made for file/text transfer must not grant
+        // remote control by itself. Default is deny; the phone must answer
+        // `error control_not_allowed` before any hello/snapshot/action flows.
+        val harness = Harness()
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            val first = harness.readFrame(client)
+            val message = (first as? ClientRead.Message)?.message
+            assertTrue("expected error control_not_allowed, got $message", message is ErrorMessage)
+            assertEquals("control_not_allowed", (message as ErrorMessage).code)
+            harness.assertClosed(client)
+            assertNotNull(
+                "Link pairing must remain intact for file and text transfer",
+                harness.trust.pairedPeer(harness.peer.fingerprint),
+            )
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
     /** Workers stopped by [stopRuntimeWorkers], awaited by [awaitNoBridgeWorkers]. */
     private var stoppingWorkers: List<Thread> = emptyList()
 
