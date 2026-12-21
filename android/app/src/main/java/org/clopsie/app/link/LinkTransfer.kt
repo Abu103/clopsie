@@ -4,6 +4,7 @@ import org.clopsie.app.core.AtomicFiles
 import org.clopsie.app.core.Formats
 import org.clopsie.app.core.Json
 import org.clopsie.app.core.buildJson
+import org.clopsie.app.core.concurrentSnapshotSet
 import org.clopsie.app.core.jsonLong
 import org.clopsie.app.core.jsonString
 import org.clopsie.app.core.obj
@@ -777,7 +778,7 @@ class LinkTransferReceiver(
             val lock = lockFor(root)
             lock.lock()
             try {
-                val activeIds = activeByDestination[root.path]?.keys?.toSet() ?: emptySet()
+                val activeIds = activeByDestination[root.path]?.keys?.concurrentSnapshotSet() ?: emptySet()
                 val cutoff = nowMs - olderThanMs
                 var removed = 0
                 fun visit(directory: File) {

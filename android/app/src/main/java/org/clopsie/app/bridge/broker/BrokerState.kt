@@ -8,6 +8,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import org.clopsie.app.bridge.BridgeCapabilities
 import org.clopsie.app.core.JsonValue
+import org.clopsie.app.core.concurrentSnapshot
 import org.clopsie.app.bridge.commands.OpSpec
 
 enum class CaptureMode { HEAD, TAIL }
@@ -113,7 +114,7 @@ class BrokerState(
         children.remove(child.id)
     }
 
-    fun trackedChildren(): List<TrackedChild> = children.values.toList()
+    fun trackedChildren(): List<TrackedChild> = children.values.concurrentSnapshot()
 
     fun killTrackedChildren(hard: Boolean) {
         for (child in children.values) {
