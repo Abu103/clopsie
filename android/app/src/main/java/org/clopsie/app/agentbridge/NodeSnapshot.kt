@@ -285,6 +285,9 @@ class RefAllocator(private val maxEntries: Int = BridgeProtocol.PHONE_MAX_NODES)
 
     fun index(ref: String): RefIndexEntry? = index[ref]
 
+    /** All entries of the last committed tree, for coordinate hit-testing. */
+    fun entries(): Collection<RefIndexEntry> = index.values
+
     fun assign(tree: SnapshotTree): AssignedSnapshot {
         val used = HashSet<String>()
         val paths = ArrayList<String>(tree.nodes.size)

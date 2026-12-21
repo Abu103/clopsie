@@ -349,7 +349,9 @@ class FakeWindowSource(
     var windows: List<RawWindow> = initialWindows
     var screen = BridgeScreen(720, 1600)
     var ownAppForeground = false
+    var ownAppForegroundThrows = false
     var lockedSecure = false
+    var secureWindow = false
 
     /** Non-null overrides the read result (timeout / unavailable / custom windows). */
     var readOverride: BridgeWindowRead? = null
@@ -384,9 +386,14 @@ class FakeWindowSource(
 
     override fun screen(): BridgeScreen = screen
 
-    override fun isOwnAppForeground(): Boolean = ownAppForeground
+    override fun isOwnAppForeground(): Boolean {
+        if (ownAppForegroundThrows) throw IllegalStateException("window read failed")
+        return ownAppForeground
+    }
 
     override fun isKeyguardLockedSecure(): Boolean = lockedSecure
+
+    override fun isSecureWindow(): Boolean = secureWindow
 
     override fun readWindows(budgetMs: Long): BridgeWindowRead {
         readCount++

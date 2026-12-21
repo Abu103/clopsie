@@ -794,7 +794,11 @@ class BridgeRuntime(
         }
         val started = clock()
         val outcome = try {
-            val engine = BridgeActionEngine(currentSensor.windowSource, ownPackage = OWN_PACKAGE)
+            val engine = BridgeActionEngine(
+                currentSensor.windowSource,
+                ownPackage = OWN_PACKAGE,
+                sensitivePackages = BridgeActionEngine.SENSITIVE_PACKAGES,
+            )
             engine.execute(pending.action, session)
         } catch (error: Exception) {
             BridgeActionOutcome(false, error.message ?: error.javaClass.simpleName, BridgeActionCodes.FAILED)
