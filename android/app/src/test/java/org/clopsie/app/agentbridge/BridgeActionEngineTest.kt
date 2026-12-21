@@ -18,6 +18,7 @@ class BridgeActionEngineTest {
         val allocator = RefAllocator()
         val resolver = object : BridgeRefResolver {
             override fun indexEntry(ref: String): RefIndexEntry? = allocator.index(ref)
+            override fun indexEntries(): Collection<RefIndexEntry> = allocator.entries()
             override fun assignForResolution(tree: SnapshotTree): AssignedSnapshot = allocator.assign(tree)
         }
 
@@ -64,10 +65,11 @@ class BridgeActionEngineTest {
     }
 
     @Test
-    fun labelChangedSamePathNodeStillResolves() {
+    fun labelChangedSamePathNodeIsStaleRef() {
         val windows = FakeWindowSource(defaultWindows())
         val resolver = ResolverFixture().also { it.commit(windows.windows) }
-        // The button is renamed Save -> Done: same path, same role, still that button.
+        // The button is renamed Save -> Done: same path, same role, but the
+        // ref identity no longer matches, so the action must fail stale_ref.
         windows.windows = listOf(
             rawWindow(
                 packageName = "com.example.app",
@@ -94,9 +96,80 @@ class BridgeActionEngineTest {
         val engine = BridgeActionEngine(windows)
         // n2 is the first button child (path 0/0) of the committed tree.
         val outcome = engine.execute(ActionMessage("a1", "tap", ref = "n2"), resolver.resolver)
-        assertTrue("label change must not break the ref: ${outcome.error}", outcome.ok)
-        assertTrue(windows.performCalls.any { it.second == BridgeNodeOp.CLICK })
+        assertFalse("label change must be stale: ${outcome.error}", outcome.ok)
+        assertEquals(BridgeActionCodes.STALE_REF, outcome.code)
+        assertEquals(0, windows.performCalls.size)
         assertEquals(0, windows.pressCalls.size)
+    }
+
+    @Test
+    fun textChangedSamePathNodeIsStaleRef() {
+        fun textWindows(value: String) = listOf(
+            rawWindow(
+                packageName = "com.example.app",
+                root = rawNode(
+                    packageName = "com.example.app",
+                    children = listOf(
+                        rawNode(
+                            className = "android.widget.TextView",
+                            text = value,
+                            bounds = BridgeBounds(0, 100, 200, 200),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val windows = FakeWindowSource(textWindows("Before"))
+        val resolver = ResolverFixture().also { it.commit(windows.windows) }
+        windows.windows = textWindows("After")
+        val engine = BridgeActionEngine(windows)
+        val outcome = engine.execute(ActionMessage("a1", "tap", ref = "n2"), resolver.resolver)
+        assertFalse("text change must be stale: ${outcome.error}", outcome.ok)
+        assertEquals(BridgeActionCodes.STALE_REF, outcome.code)
+        assertEquals(0, windows.performCalls.size)
+    }
+
+    @Test
+    fun reorderedSiblingsFailStaleRefInsteadOfRebinding() {
+        fun settingsWindow(children: List<RawNode>) = listOf(
+            rawWindow(
+                packageName = "com.example.app",
+                root = rawNode(packageName = "com.example.app", children = children),
+            ),
+        )
+        val wifi = rawNode(
+            className = "android.widget.Button",
+            text = "Wi-Fi",
+            clickable = true,
+            bounds = BridgeBounds(0, 100, 200, 200),
+        )
+        val bluetooth = rawNode(
+            className = "android.widget.Button",
+            text = "Bluetooth",
+            clickable = true,
+            bounds = BridgeBounds(0, 200, 200, 300),
+        )
+        val windows = FakeWindowSource(settingsWindow(listOf(wifi, bluetooth)))
+        val resolver = ResolverFixture().also { it.commit(windows.windows) }
+        // Insert Airplane mode at the top: path 0/0 now holds a different button.
+        val airplane = rawNode(
+            className = "android.widget.Button",
+            text = "Airplane mode",
+            clickable = true,
+            bounds = BridgeBounds(0, 100, 200, 200),
+        )
+        windows.windows = settingsWindow(listOf(airplane, bluetooth, wifi))
+        val engine = BridgeActionEngine(windows)
+        val rebound = engine.execute(ActionMessage("a1", "tap", ref = "n2"), resolver.resolver)
+        assertFalse("reorder must not rebind n2 to Airplane mode: ${rebound.error}", rebound.ok)
+        assertEquals(BridgeActionCodes.STALE_REF, rebound.code)
+        assertEquals(0, windows.performCalls.size)
+        assertEquals(0, windows.pressCalls.size)
+
+        // The unchanged sibling still resolves: same path, role, label and text.
+        val unchanged = engine.execute(ActionMessage("a2", "tap", ref = "n3"), resolver.resolver)
+        assertTrue("unchanged sibling must still resolve: ${unchanged.error}", unchanged.ok)
+        assertEquals(BridgeNodeOp.CLICK, windows.performCalls.last().second)
     }
 
     @Test
@@ -256,6 +329,191 @@ class BridgeActionEngineTest {
         val outcome = engine.execute(ActionMessage("t1", "type", ref = "n3", text = oversized), resolver.resolver)
         assertFalse(outcome.ok)
         assertTrue(outcome.error?.contains("bytes UTF-8") == true)
+    }
+
+    @Test
+    fun coordinateOverPasswordIsRefused() {
+        val passwordWindows = listOf(
+            rawWindow(
+                packageName = "com.example.app",
+                root = rawNode(
+                    packageName = "com.example.app",
+                    children = listOf(
+                        rawNode(
+                            className = "android.widget.Button",
+                            text = "Safe",
+                            clickable = true,
+                            bounds = BridgeBounds(0, 0, 200, 100),
+                        ),
+                        rawNode(
+                            className = "android.widget.EditText",
+                            editable = true,
+                            password = true,
+                            bounds = BridgeBounds(0, 100, 400, 200),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val windows = FakeWindowSource(passwordWindows)
+        val resolver = ResolverFixture().also { it.commit(windows.windows) }
+        val engine = BridgeActionEngine(windows)
+
+        val tap = engine.execute(ActionMessage("a1", "tap", x = 100, y = 150), resolver.resolver)
+        assertFalse(tap.ok)
+        assertEquals(BridgeActionCodes.PASSWORD_REFUSED, tap.code)
+        val longPress = engine.execute(ActionMessage("a2", "longPress", x = 100, y = 150), resolver.resolver)
+        assertFalse(longPress.ok)
+        assertEquals(BridgeActionCodes.PASSWORD_REFUSED, longPress.code)
+        assertEquals(0, windows.pressCalls.size)
+
+        // A coordinate tap on a safe node still works.
+        val safe = engine.execute(ActionMessage("a3", "tap", x = 100, y = 50), resolver.resolver)
+        assertTrue("safe coordinate tap must still work: ${safe.error}", safe.ok)
+        assertEquals(1, windows.pressCalls.size)
+    }
+
+    @Test
+    fun swipeEndpointsOverPasswordAreRefused() {
+        val passwordWindows = listOf(
+            rawWindow(
+                packageName = "com.example.app",
+                root = rawNode(
+                    packageName = "com.example.app",
+                    children = listOf(
+                        rawNode(
+                            className = "android.widget.EditText",
+                            editable = true,
+                            password = true,
+                            bounds = BridgeBounds(0, 100, 400, 200),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val windows = FakeWindowSource(passwordWindows)
+        val resolver = ResolverFixture().also { it.commit(windows.windows) }
+        val engine = BridgeActionEngine(windows)
+
+        val startsOnPassword = engine.execute(
+            ActionMessage("s1", "swipe", x = 100, y = 150, x2 = 100, y2 = 800),
+            resolver.resolver,
+        )
+        assertFalse(startsOnPassword.ok)
+        assertEquals(BridgeActionCodes.PASSWORD_REFUSED, startsOnPassword.code)
+        val endsOnPassword = engine.execute(
+            ActionMessage("s2", "swipe", x = 100, y = 800, x2 = 100, y2 = 150),
+            resolver.resolver,
+        )
+        assertFalse(endsOnPassword.ok)
+        assertEquals(BridgeActionCodes.PASSWORD_REFUSED, endsOnPassword.code)
+        assertEquals(0, windows.swipeCalls.size)
+
+        // A swipe whose endpoints are both on safe nodes still works.
+        val safe = engine.execute(
+            ActionMessage("s3", "swipe", x = 10, y = 500, x2 = 10, y2 = 900),
+            resolver.resolver,
+        )
+        assertTrue("safe swipe must still work: ${safe.error}", safe.ok)
+        assertEquals(1, windows.swipeCalls.size)
+    }
+
+    @Test
+    fun coordinateActionsOverSecureWindowAreRefused() {
+        val windows = FakeWindowSource(defaultWindows())
+        windows.secureWindow = true
+        val resolver = ResolverFixture().also { it.commit(windows.windows) }
+        val engine = BridgeActionEngine(windows)
+
+        val tap = engine.execute(ActionMessage("a1", "tap", x = 10, y = 10), resolver.resolver)
+        assertFalse(tap.ok)
+        assertEquals(BridgeActionCodes.SECURE_WINDOW, tap.code)
+        val longPress = engine.execute(ActionMessage("a2", "longPress", x = 10, y = 10), resolver.resolver)
+        assertFalse(longPress.ok)
+        assertEquals(BridgeActionCodes.SECURE_WINDOW, longPress.code)
+        val swipe = engine.execute(ActionMessage("a3", "swipe", x = 10, y = 10, x2 = 10, y2 = 800), resolver.resolver)
+        assertFalse(swipe.ok)
+        assertEquals(BridgeActionCodes.SECURE_WINDOW, swipe.code)
+        assertEquals(0, windows.pressCalls.size)
+        assertEquals(0, windows.swipeCalls.size)
+    }
+
+    @Test
+    fun sensitivePackageDenylistIsOptIn() {
+        val sensitiveWindows = listOf(
+            rawWindow(
+                packageName = "com.android.settings",
+                root = rawNode(
+                    packageName = "com.android.settings",
+                    children = listOf(
+                        rawNode(
+                            className = "android.widget.Button",
+                            packageName = "com.android.settings",
+                            text = "Uninstall",
+                            clickable = true,
+                            bounds = BridgeBounds(0, 100, 200, 200),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        assertTrue(
+            "the opt-in list covers Settings, package installer and permission controller",
+            BridgeActionEngine.SENSITIVE_PACKAGES.containsAll(
+                listOf(
+                    "com.android.settings",
+                    "com.android.packageinstaller",
+                    "com.android.permissioncontroller",
+                ),
+            ),
+        )
+
+        // Default engine: the denylist is off, so coordinate taps still work.
+        val defaultWindows = FakeWindowSource(sensitiveWindows)
+        val defaultResolver = ResolverFixture().also { it.commit(defaultWindows.windows) }
+        val defaultEngine = BridgeActionEngine(defaultWindows)
+        val allowed = defaultEngine.execute(ActionMessage("a1", "tap", x = 100, y = 150), defaultResolver.resolver)
+        assertTrue("denylist must be opt-in: ${allowed.error}", allowed.ok)
+
+        // Opted in: coordinate and ref actions are refused, navigation keys stay allowed.
+        val windows = FakeWindowSource(sensitiveWindows)
+        val resolver = ResolverFixture().also { it.commit(windows.windows) }
+        val engine = BridgeActionEngine(windows, sensitivePackages = BridgeActionEngine.SENSITIVE_PACKAGES)
+        val coordinate = engine.execute(ActionMessage("a2", "tap", x = 100, y = 150), resolver.resolver)
+        assertFalse(coordinate.ok)
+        assertEquals(BridgeActionCodes.FAILED, coordinate.code)
+        val byRef = engine.execute(ActionMessage("a3", "tap", ref = "n2"), resolver.resolver)
+        assertFalse(byRef.ok)
+        assertEquals(BridgeActionCodes.FAILED, byRef.code)
+        val back = engine.execute(ActionMessage("a4", "back"), resolver.resolver)
+        assertTrue("navigation must remain available: ${back.error}", back.ok)
+        assertEquals(0, windows.pressCalls.size)
+        assertEquals(0, windows.performCalls.size)
+    }
+
+    @Test
+    fun ownAppGuardFailsClosedWhenForegroundIsUnknown() {
+        assertTrue(BridgeForegroundGuard.isOwnAppForeground("org.clopsie.app") { null })
+        assertTrue(BridgeForegroundGuard.isOwnAppForeground("org.clopsie.app") { "  " })
+        assertTrue(BridgeForegroundGuard.isOwnAppForeground("org.clopsie.app") { "org.clopsie.app" })
+        assertTrue(
+            BridgeForegroundGuard.isOwnAppForeground("org.clopsie.app") {
+                throw IllegalStateException("window read failed")
+            },
+        )
+        assertFalse(BridgeForegroundGuard.isOwnAppForeground("org.clopsie.app") { "com.example.app" })
+    }
+
+    @Test
+    fun ownAppGuardExceptionRefusesTheAction() {
+        val windows = FakeWindowSource(defaultWindows())
+        windows.ownAppForegroundThrows = true
+        val resolver = ResolverFixture().also { it.commit(windows.windows) }
+        val engine = BridgeActionEngine(windows)
+        val outcome = engine.execute(ActionMessage("a1", "tap", x = 10, y = 10), resolver.resolver)
+        assertFalse(outcome.ok)
+        assertEquals(BridgeActionCodes.OWN_APP_REFUSED, outcome.code)
+        assertEquals(0, windows.pressCalls.size)
     }
 
     @Test
