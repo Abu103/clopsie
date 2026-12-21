@@ -86,7 +86,7 @@ describe("live driver bridge port", () => {
   it("maps driver actions to wire actions and propagates bridge refusals", async () => {
     const fixture = await makeFixture({
       mock: {
-        capabilities: [...BRIDGE_DEFAULT_CAPABILITIES, "launch-app"],
+        capabilities: [...BRIDGE_DEFAULT_CAPABILITIES, "launch-app", "action-error-code"],
         actionHandler: (action) =>
           action.action === "type"
             ? { ok: false, error: "password field refused", code: "password_refused" }
