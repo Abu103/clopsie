@@ -41,4 +41,15 @@ class ConcurrentSnapshotsTest {
     fun snapshotKeepsEveryElement() {
         assertEquals(listOf("a", "b"), linkedSetOf("a", "b").concurrentSnapshot())
     }
+
+    @Test
+    fun snapshotSetOfAConcurrentlyEmptiedSetIsEmptyInsteadOfThrowing() {
+        val set = RemovedAfterSizeSet("offer")
+        assertEquals(emptySet<String>(), set.concurrentSnapshotSet())
+    }
+
+    @Test
+    fun snapshotSetKeepsEveryElement() {
+        assertEquals(linkedSetOf("a", "b"), linkedSetOf("a", "b").concurrentSnapshotSet())
+    }
 }
