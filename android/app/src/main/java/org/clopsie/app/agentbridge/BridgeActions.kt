@@ -158,7 +158,7 @@ class BridgeActionEngine(
     private val ownPackage: String = DEFAULT_OWN_PACKAGE,
     private val resolveBudgetMs: Long = DEFAULT_RESOLVE_BUDGET_MS,
     private val maxDurationMs: Int = DEFAULT_MAX_DURATION_MS,
-    /** Opt-in denylist of packages where actions are refused (see [SENSITIVE_PACKAGES]). */
+    /** Denylist of packages where actions are refused; the runtime passes [SENSITIVE_PACKAGES]. */
     private val sensitivePackages: Set<String> = emptySet(),
 ) {
     fun execute(action: ActionMessage, resolver: BridgeRefResolver): BridgeActionOutcome {
@@ -597,9 +597,9 @@ class BridgeActionEngine(
         const val DEFAULT_SWIPE_MS = 300
 
         /**
-         * Packages where an action is refused when a caller opts in by passing
-         * this set as `sensitivePackages`: Settings (uninstall), package
-         * installer, and permission controller. Mirrors the PC-side denylist.
+         * Packages where an action is refused when passed as `sensitivePackages`:
+         * Settings (uninstall), package installer, and permission controller.
+         * Mirrors the PC-side default denylist; [BridgeRuntime] passes this set.
          */
         val SENSITIVE_PACKAGES: Set<String> = setOf(
             "com.android.packageinstaller",
