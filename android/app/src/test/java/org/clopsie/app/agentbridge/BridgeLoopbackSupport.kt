@@ -37,15 +37,44 @@ class BytePipe {
 
     @Volatile
     private var paused = false
+    private var pausedWriters = 0
 
     /** Blocks writers until [resume]; used to test build-time backpressure deterministically. */
     fun pause() = synchronized(lock) {
         paused = true
     }
 
+    /**
+     * Waits until a writer is actually parked in the paused pipe, so a test
+     * knows one frame is in flight and the writer cannot drain the queue until
+     * [resume]. Returns false if no writer blocked within [timeoutMs].
+     */
+    fun awaitPausedWriter(timeoutMs: Long = 5_000L): Boolean {
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        synchronized(lock) {
+            while (pausedWriters == 0) {
+                val remainingMs = (deadline - System.nanoTime()) / 1_000_000L
+                if (remainingMs <= 0) return false
+                lock.wait(remainingMs)
+            }
+            return true
+        }
+    }
+
     fun resume() = synchronized(lock) {
         paused = false
         lock.notifyAll()
+    }
+
+    /** Called under [lock]; signals the test and waits for [resume]. */
+    private fun awaitResume() {
+        pausedWriters++
+        lock.notifyAll()
+        try {
+            lock.wait()
+        } finally {
+            pausedWriters--
+        }
     }
 
     fun closeWrite() = synchronized(lock) {
@@ -89,7 +118,7 @@ class BytePipe {
         override fun write(value: Int) = synchronized(lock) {
             ensureWritable()
             while (paused && !readerClosed) {
-                lock.wait()
+                awaitResume()
             }
             ensureWritable()
             data.add(value.toByte())
@@ -99,7 +128,7 @@ class BytePipe {
         override fun write(b: ByteArray, off: Int, len: Int) = synchronized(lock) {
             ensureWritable()
             while (paused && !readerClosed) {
-                lock.wait()
+                awaitResume()
             }
             ensureWritable()
             repeat(len) { index -> data.add(b[off + index]) }
