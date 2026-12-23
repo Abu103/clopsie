@@ -7,7 +7,10 @@ import org.clopsie.app.ai.AiClient
 import org.clopsie.app.ai.ApiKeyStore
 import org.clopsie.app.ai.CatalogRepository
 import org.clopsie.app.ai.ProviderConfigStore
+import java.io.File
 import org.clopsie.app.agentbridge.AndroidJpegEncoder
+import org.clopsie.app.agentbridge.BridgeAuditLog
+import org.clopsie.app.agentbridge.BridgeConsentStore
 import org.clopsie.app.agentbridge.BridgeRuntime
 import org.clopsie.app.agentbridge.BridgeTrust
 import org.clopsie.app.bridge.BridgeManager
@@ -56,6 +59,10 @@ class AppGraph private constructor(context: Context) {
                 override fun pairedPeer(fingerprint: String): PairedPeer? = link.bridgePairedPeer(fingerprint)
             },
             jpegEncoder = AndroidJpegEncoder(),
+            // Per-peer remote-control consent (default off) and the bounded
+            // action audit live in app-private storage (issue #60).
+            consent = BridgeConsentStore(File(appContext.filesDir, "agentbridge/control-consent.json")),
+            audit = BridgeAuditLog(File(appContext.filesDir, "agentbridge/audit.jsonl")),
             onLog = { message -> Log.i(AGENT_BRIDGE_LOG_TAG, message) },
         ).also { runtime ->
             link.setBridgePeerForgottenListener { fingerprint -> runtime.closePeerConnections(fingerprint) }

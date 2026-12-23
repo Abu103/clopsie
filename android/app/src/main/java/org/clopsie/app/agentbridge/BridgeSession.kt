@@ -47,6 +47,9 @@ interface BridgeSessionHost {
     /** Enqueue for the app-wide action worker; false means the queue is full (answer busy). */
     fun onSessionAction(session: BridgeSession, action: ActionMessage): Boolean
 
+    /** One action refused before the runtime queue; counts/logs only, never typed text. */
+    fun onSessionActionRefused(session: BridgeSession, action: ActionMessage, code: String, reason: String) {}
+
     /** Queue one on-demand capture request (latest wins); the capture worker fulfils it. */
     fun onSessionCapture(session: BridgeSession, captureId: String?)
 
@@ -64,6 +67,7 @@ interface BridgeSessionControl {
 object BridgeErrorCodes {
     const val UNPAIRED = "unpaired"
     const val PERMISSION_DENIED = "permission_denied"
+    const val CONTROL_NOT_ALLOWED = "control_not_allowed"
     const val BUSY = "busy"
     const val SECURE_WINDOW = "secure_window"
     const val UNAVAILABLE = "unavailable"
@@ -192,9 +196,19 @@ class BridgeSession(
         running.set(false)
     }
 
-    /** Answer one recoverable error frame, then close (revocation, busy subscribe). */
-    fun rejectAndClose(code: String, message: String) {
-        sendError(code, message)
+    /**
+     * Revocation with a final error frame (remote-control consent revoked or
+     * stopped): stop queued work first so no waiting action executes, answer
+     * [code] so the PC knows why, then close and flush the frame.
+     */
+    fun revokeWithError(code: String, message: String) {
+        running.set(false)
+        val encoded = encodeMessage(ErrorMessage(code, message))
+        try {
+            if (fifo.offer(encoded, CONTROL_ENQUEUE_TIMEOUT_MS, TimeUnit.MILLISECONDS)) wakeSender()
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
         closeSession()
     }
 
@@ -353,16 +367,19 @@ class BridgeSession(
             // Actions target the last emitted tree and the subscription is the
             // session's consent to be driven: refuse before the rate limit and
             // before the runtime's action queue sees it.
+            host.onSessionActionRefused(this, action, BridgeActionCodes.BUSY, "not subscribed")
             deliverActionFailure(action.id, "subscribe before sending actions", BridgeActionCodes.BUSY)
             return
         }
         val now = clock()
         if (now - lastActionAt < ACTION_MIN_INTERVAL_MS) {
+            host.onSessionActionRefused(this, action, BridgeActionCodes.BUSY, "rate limited")
             deliverActionFailure(action.id, "the action rate limit is ten per second", BridgeActionCodes.BUSY)
             return
         }
         lastActionAt = now
         if (!host.onSessionAction(this, action)) {
+            host.onSessionActionRefused(this, action, BridgeActionCodes.BUSY, "queue full")
             deliverActionFailure(action.id, "the action queue is full", BridgeActionCodes.BUSY)
         }
     }

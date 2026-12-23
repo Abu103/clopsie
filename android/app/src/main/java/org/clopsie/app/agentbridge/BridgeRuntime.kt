@@ -23,6 +23,10 @@ data class BridgeUiState(
     val listening: Boolean = false,
     val port: Int = BridgeProtocol.DEFAULT_PORT,
     val connectedPeerName: String? = null,
+    /** Peer with a consented live session; the foreground notification's visible indicator. */
+    val controllingPeerName: String? = null,
+    /** The on-phone dialog's pending subject, set by a denied connection or Settings. */
+    val pendingControlRequest: BridgeControlRequest? = null,
     val sensorConnected: Boolean = false,
     val sensorDegraded: Boolean = false,
     val lastError: String? = null,
@@ -85,10 +89,20 @@ class BridgeRuntime(
     private val monotonicClock: () -> Long = { System.nanoTime() / 1_000_000L },
     /** Minimum spacing between platform grabs; injectable so tests can pin it. */
     private val minGrabIntervalMs: Long = MIN_GRAB_INTERVAL_MS,
+    /** Per-peer remote-control consent; defaults to deny-all for pure JVM tests. */
+    private val consent: BridgeControlConsent = InMemoryBridgeControlConsent(),
+    /** Bounded action audit; defaults to in-memory for pure JVM tests. */
+    private val audit: BridgeAudit = InMemoryBridgeAudit(),
 ) : BridgeSessionHost {
     private val stateLock = Any()
     private val _state = MutableStateFlow(BridgeUiState())
     val state: StateFlow<BridgeUiState> = _state.asStateFlow()
+
+    /** Normalized fingerprints currently allowed to control this phone (default empty). */
+    val controlConsentAllowed: StateFlow<Set<String>> get() = consent.allowedFingerprints
+
+    /** Bounded append-only action audit (timestamps, action, peer, result/code). */
+    val actionAudit: StateFlow<List<BridgeAuditEntry>> get() = audit.entries
 
     @Volatile
     private var enabled = false
@@ -232,23 +246,16 @@ class BridgeRuntime(
     )
 
     fun notificationText(): String =
-        if (running) {
-            "Listening for paired PCs on port ${_state.value.port} · only PCs paired in Link can connect"
-        } else {
-            "Starting the Agent Bridge listener"
-        }
+        BridgeNotificationPolicy.text(_state.value.controllingPeerName, listening = running)
 
     /**
-     * The long notification body: what the bridge can do, the paired-only rule,
-     * and the honest Android 15+ dataSync limit. Nothing prompts the user when
-     * the platform stops the service, so the copy names the real restart path
-     * (Clopsie Settings) instead of promising one.
+     * The long notification body: what the bridge can do, the paired-and-allowed
+     * rule, and the honest Android 15+ dataSync limit. Nothing prompts the user
+     * when the platform stops the service, so the copy names the real restart
+     * path (Clopsie Settings) instead of promising one.
      */
     fun notificationDetail(): String =
-        "A paired PC can see and control this screen while the bridge runs. " +
-            "Only PCs paired in Clopsie Link can connect; passwords are never typed by the bridge, " +
-            "and Clopsie excludes its own screen. Android 15+ stops dataSync services after about " +
-            "six hours; Clopsie stops cleanly, and you can start it again from Clopsie Settings."
+        BridgeNotificationPolicy.detail(_state.value.controllingPeerName)
 
     // ------------------------------------------------------------------
     // Setting and listener lifecycle
@@ -270,7 +277,15 @@ class BridgeRuntime(
         }
         enabled = false
         refreshGateFlag()
-        updateState { it.copy(enabled = false, listening = false, connectedPeerName = null) }
+        updateState {
+            it.copy(
+                enabled = false,
+                listening = false,
+                connectedPeerName = null,
+                controllingPeerName = null,
+                pendingControlRequest = null,
+            )
+        }
         // Closing sessions joins each sender (up to 3 s per session) and stopping
         // the listener closes sockets and joins workers: hand both to the
         // teardown worker so the main thread never blocks (issue #53, finding 1).
@@ -295,6 +310,8 @@ class BridgeRuntime(
                     control: BridgeSessionControl,
                 ): BridgeSession = newSession(input, output, peer, control)
             },
+            controlConsent = { fingerprint -> consent.isAllowed(fingerprint) },
+            onControlDenied = { peer -> handleControlDenied(peer) },
             onListening = { boundPort ->
                 updateState { it.copy(listening = true, port = boundPort, lastError = null) }
                 onLog("Agent Bridge listening on port $boundPort")
@@ -351,7 +368,9 @@ class BridgeRuntime(
         server = null
         stopWorkers()
         closeAllSessions(code = null, message = null)
-        updateState { it.copy(listening = false, connectedPeerName = null) }
+        updateState {
+            it.copy(listening = false, connectedPeerName = null, controllingPeerName = null)
+        }
     }
 
     /** Full teardown for tests and process shutdown. */
@@ -363,7 +382,14 @@ class BridgeRuntime(
         stopListening()
         sensor = null
         updateState {
-            it.copy(enabled = false, listening = false, connectedPeerName = null, sensorConnected = false)
+            it.copy(
+                enabled = false,
+                listening = false,
+                connectedPeerName = null,
+                controllingPeerName = null,
+                pendingControlRequest = null,
+                sensorConnected = false,
+            )
         }
     }
 
@@ -374,7 +400,18 @@ class BridgeRuntime(
      */
     fun closePeerConnections(fingerprint: String) {
         val normalized = LinkCrypto.normalizeFingerprint(fingerprint)
-        for (session in sessions) {
+        // A forgotten peer must not keep remote-control consent for a future pairing.
+        val hadConsent = consent.isAllowed(normalized)
+        if (hadConsent) {
+            consent.setAllowed(normalized, false)
+            appendAudit("consent_revoked", shortFingerprint(normalized), "ok", null)
+        }
+        updateState { state ->
+            state.copy(
+                pendingControlRequest = state.pendingControlRequest?.takeUnless { it.fingerprint == normalized },
+            )
+        }
+        for (session in sessions.concurrentSnapshot()) {
             if (LinkCrypto.normalizeFingerprint(session.peer.fingerprint) != normalized) continue
             try {
                 // running=false first: a dequeued action sees !isActive even
@@ -386,6 +423,151 @@ class BridgeRuntime(
         }
         dropInactiveQueuedWork()
         server?.closePeerConnections(fingerprint)
+    }
+
+    // ------------------------------------------------------------------
+    // Per-peer remote-control consent and action audit (issue #60)
+    // ------------------------------------------------------------------
+
+    fun isControlAllowed(fingerprint: String): Boolean = consent.isAllowed(fingerprint)
+
+    /**
+     * Settings / prompt entry: raise the on-phone dialog naming the paired peer
+     * that owns [fingerprint]. Returns false when the fingerprint is not paired.
+     */
+    fun requestControlConsent(fingerprint: String): Boolean {
+        val normalized = LinkCrypto.normalizeFingerprint(fingerprint)
+        val peer = trust.pairedPeer(normalized) ?: return false
+        updateState { it.copy(pendingControlRequest = BridgeControlRequest(peer.name, normalized)) }
+        return true
+    }
+
+    /** Grant from the on-phone dialog: persists per fingerprint and clears the prompt. */
+    fun grantControlConsent(fingerprint: String): Boolean {
+        val normalized = LinkCrypto.normalizeFingerprint(fingerprint)
+        val peer = trust.pairedPeer(normalized) ?: return false
+        consent.setAllowed(normalized, true)
+        updateState { state ->
+            state.copy(
+                pendingControlRequest = state.pendingControlRequest?.takeUnless { it.fingerprint == normalized },
+            )
+        }
+        appendAudit("consent_granted", peer?.name ?: shortFingerprint(normalized), "ok", null)
+        return true
+    }
+
+    /** Deny from the on-phone dialog: nothing is stored (still default off). */
+    fun denyControlConsent(fingerprint: String) {
+        val normalized = LinkCrypto.normalizeFingerprint(fingerprint)
+        val peer = trust.pairedPeer(normalized)
+        updateState { state ->
+            state.copy(
+                pendingControlRequest = state.pendingControlRequest?.takeUnless { it.fingerprint == normalized },
+            )
+        }
+        appendAudit(
+            "consent_denied",
+            peer?.name ?: shortFingerprint(normalized),
+            "denied",
+            BridgeErrorCodes.CONTROL_NOT_ALLOWED,
+        )
+    }
+
+    /** Revocation applies immediately: persisted off and live sessions closed with control_not_allowed. */
+    fun revokeControlConsent(fingerprint: String) {
+        val normalized = LinkCrypto.normalizeFingerprint(fingerprint)
+        val peer = trust.pairedPeer(normalized)
+        consent.setAllowed(normalized, false)
+        updateState { state ->
+            state.copy(
+                pendingControlRequest = state.pendingControlRequest?.takeUnless { it.fingerprint == normalized },
+            )
+        }
+        appendAudit(
+            "consent_revoked",
+            peer?.name ?: shortFingerprint(normalized),
+            "ok",
+            BridgeErrorCodes.CONTROL_NOT_ALLOWED,
+        )
+        closePeerSessionsWithError(
+            normalized,
+            BridgeErrorCodes.CONTROL_NOT_ALLOWED,
+            "Remote control is not allowed for this PC. Allow it on the phone first.",
+        )
+    }
+
+    /**
+     * Notification Stop action: ends live sessions and turns per-peer control
+     * consent off so the PC cannot reconnect without a fresh on-phone grant.
+     */
+    fun stopControl() {
+        val allowed = consent.allowedFingerprints.value
+        for (fingerprint in allowed) {
+            val peer = trust.pairedPeer(fingerprint)
+            consent.setAllowed(fingerprint, false)
+            appendAudit(
+                "control_stopped",
+                peer?.name ?: shortFingerprint(fingerprint),
+                "ok",
+                BridgeErrorCodes.CONTROL_NOT_ALLOWED,
+            )
+        }
+        updateState { it.copy(pendingControlRequest = null) }
+        closeAllSessions(
+            BridgeErrorCodes.CONTROL_NOT_ALLOWED,
+            "Remote control was stopped on the phone. Allow it on the phone first.",
+        )
+    }
+
+    /** Clears the bounded action audit from the Settings UI. */
+    fun clearActionAudit() {
+        try {
+            audit.clear()
+        } catch (_: Exception) {
+            // The in-memory view still clears on the next append/clear.
+        }
+    }
+
+    private fun handleControlDenied(peer: PairedPeer) {
+        val normalized = LinkCrypto.normalizeFingerprint(peer.fingerprint)
+        appendAudit("control_denied", peer.name, "denied", BridgeErrorCodes.CONTROL_NOT_ALLOWED)
+        updateState { state ->
+            if (state.pendingControlRequest != null) {
+                state
+            } else {
+                state.copy(pendingControlRequest = BridgeControlRequest(peer.name, normalized))
+            }
+        }
+    }
+
+    private fun closePeerSessionsWithError(fingerprint: String, code: String, message: String) {
+        for (session in sessions.concurrentSnapshot()) {
+            if (LinkCrypto.normalizeFingerprint(session.peer.fingerprint) != fingerprint) continue
+            try {
+                session.revokeWithError(code, message)
+            } catch (_: Exception) {
+                // Best effort; the socket close and queue cleanup still apply.
+            }
+        }
+        dropInactiveQueuedWork()
+        server?.closePeerConnections(fingerprint)
+    }
+
+    private fun appendAudit(action: String, peer: String, result: String, code: String?) {
+        try {
+            audit.append(BridgeAuditEntry(clock(), action, peer, result, code))
+        } catch (_: Exception) {
+            // Auditing must never break control or teardown.
+        }
+    }
+
+    private fun shortFingerprint(fingerprint: String): String = fingerprint.take(12)
+
+    private fun refreshControllingState() {
+        val active = sessions.concurrentSnapshot().map { it.peer.name }.distinct().firstOrNull()
+        updateState { state ->
+            if (state.controllingPeerName == active) state else state.copy(controllingPeerName = active)
+        }
     }
 
     /** Drops queued actions and captures whose session is no longer active. */
@@ -400,6 +582,11 @@ class BridgeRuntime(
         peer: PairedPeer,
         control: BridgeSessionControl,
     ): BridgeSession {
+        // Defense in depth: consent could have been revoked between the server's
+        // check and session creation; the server closes the socket on this throw.
+        if (!consent.isAllowed(peer.fingerprint)) {
+            throw BridgeServerException("remote control consent is not granted")
+        }
         val identity = trust.localIdentity()
         val device = BridgeDevice(
             id = identity?.deviceId ?: "unknown",
@@ -409,6 +596,7 @@ class BridgeRuntime(
         )
         val session = BridgeSession(input, output, peer, device, advertisedCapabilities(), this, control, clock)
         sessions.add(session)
+        refreshControllingState()
         return session
     }
 
@@ -499,6 +687,7 @@ class BridgeRuntime(
     // ------------------------------------------------------------------
 
     override fun onSessionSubscribeRequest(session: BridgeSession, subscribe: SubscribeMessage): Boolean {
+        if (!consent.isAllowed(session.peer.fingerprint)) return false
         synchronized(this) {
             val current = subscribedSession
             if (current != null && current !== session) return false
@@ -533,12 +722,18 @@ class BridgeRuntime(
             lastStreamFingerprintValid = false
             updateState { it.copy(connectedPeerName = null) }
         }
+        refreshControllingState()
         dropInactiveQueuedWork()
     }
 
     override fun onSessionAction(session: BridgeSession, action: ActionMessage): Boolean {
         if (!session.isActive) return false
         return actionQueue.offer(PendingAction(session, action))
+    }
+
+    override fun onSessionActionRefused(session: BridgeSession, action: ActionMessage, code: String, reason: String) {
+        // Only the closed action name and code are recorded: never typed text.
+        appendAudit(action.action, session.peer.name, "denied", code)
     }
 
     override fun onSessionCapture(session: BridgeSession, captureId: String?) {
@@ -559,7 +754,8 @@ class BridgeRuntime(
         for (session in sessions.concurrentSnapshot()) {
             try {
                 if (code != null && message != null) {
-                    session.rejectAndClose(code, message)
+                    // Stop queued work before the final error frame leaves.
+                    session.revokeWithError(code, message)
                 } else {
                     session.shutdown()
                 }
@@ -569,6 +765,7 @@ class BridgeRuntime(
         }
         sessions.clear()
         dropInactiveQueuedWork()
+        refreshControllingState()
     }
 
     // ------------------------------------------------------------------
@@ -773,6 +970,7 @@ class BridgeRuntime(
             // The peer was forgotten or the session closed while this action
             // waited: never drive the phone for a revoked peer, and there is no
             // live socket to deliver a result to.
+            appendAudit(pending.action.action, session.peer.name, "failed", "session_closed")
             actionsFailed++
             return
         }
@@ -782,6 +980,7 @@ class BridgeRuntime(
             // permission state instead of queueing behind a dead sensor. The
             // contract code enum has no permission_denied; `failed` carries it
             // in the human-readable error.
+            appendAudit(pending.action.action, session.peer.name, "failed", BridgeActionCodes.FAILED)
             session.deliverActionResult(
                 pending.action.id,
                 false,
@@ -804,6 +1003,14 @@ class BridgeRuntime(
             BridgeActionOutcome(false, error.message ?: error.javaClass.simpleName, BridgeActionCodes.FAILED)
         }
         val elapsed = (clock() - started).coerceAtLeast(0L)
+        // Audit only the closed action name, peer, result and code: never
+        // pending.action.text, node labels, or password values.
+        appendAudit(
+            pending.action.action,
+            session.peer.name,
+            if (outcome.ok) "ok" else "failed",
+            outcome.code,
+        )
         session.deliverActionResult(pending.action.id, outcome.ok, outcome.error, outcome.code, elapsed)
         if (outcome.ok) {
             actionsOk++
