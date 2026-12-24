@@ -158,7 +158,7 @@ class BridgeAuditLog(
         val target = file ?: return
         try {
             if (fileLineCount >= maxEntries * 2) {
-                AtomicFiles.writeAtomic(target, all.joinToString("\n") { encodeLine(it) })
+                AtomicFiles.writeAtomic(target, all.joinToString("") { encodeLine(it) + "\n" })
                 fileLineCount = all.size
             } else {
                 val parent = target.absoluteFile.parentFile
