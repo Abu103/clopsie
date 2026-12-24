@@ -38,11 +38,11 @@ class AndroidAppLauncher(
             }
             val intent = pm.getLaunchIntentForPackage(packageName)
                 ?: return BridgeAppResult.NOT_LAUNCHABLE
-            val resolved = intent.resolveActivity(pm)
+            val launchComponent = intent.component
                 ?: return BridgeAppResult.NOT_LAUNCHABLE
-            val resolvedPackage = resolved.activityInfo?.packageName
+            val resolvedComponent = intent.resolveActivity(pm)
                 ?: return BridgeAppResult.NOT_LAUNCHABLE
-            if (resolvedPackage == ownPackage || intent.component?.packageName == ownPackage) {
+            if (resolvedComponent.packageName == ownPackage || launchComponent.packageName == ownPackage) {
                 return BridgeAppResult.OWN_APP_REFUSED
             }
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
