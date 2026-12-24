@@ -171,7 +171,7 @@ negotiation, framing, size limits, and rate limits are unchanged.
 
 ## MCP tools (PC server)
 
-The bridge MCP server exposes one of two profiles selected by `CLOPSIE_BRIDGE_PROFILE`: `weak` (default when unset or empty) or `full`; any other non-empty value fails startup. The `weak` profile exposes exactly 8 `phone_*` tools; raw bridge tools, `bridge_kill_switch`, all `eye_*` tools (`eye_ask` and `eye_video` included), and the separate `vision_*` server are not exposed. The `full` profile keeps all 23 tools in this contract: 14 bridge tools (`bridge_devices`, `bridge_connect`, `screen_snapshot`, `wait_for_change`, `tap`, `long_press`, `swipe`, `type_text`, `press_key`, `screenshot`, `events_since`, `bridge_status`, `bridge_disconnect`, `bridge_kill_switch`) plus 9 Eye tools. The vision server stays a separate opt-in MCP server in both profiles.
+The bridge MCP server exposes one of two profiles selected by `CLOPSIE_BRIDGE_PROFILE`: `weak` (default when unset or empty) or `full`; any other non-empty value fails startup. The `weak` profile exposes exactly 9 `phone_*` tools; raw bridge tools, `bridge_kill_switch`, all `eye_*` tools (`eye_ask` and `eye_video` included), and the separate `vision_*` server are not exposed. The `full` profile keeps all 24 tools in this contract: 14 bridge tools (`bridge_devices`, `bridge_connect`, `screen_snapshot`, `wait_for_change`, `tap`, `long_press`, `swipe`, `type_text`, `press_key`, `screenshot`, `events_since`, `bridge_status`, `bridge_disconnect`, `bridge_kill_switch`), 9 Eye tools, and the shared `phone_run` script tool. The vision server stays a separate opt-in MCP server in both profiles.
 
 | Weak tool | Parameters | Wraps / result |
 | --- | --- | --- |
@@ -179,12 +179,15 @@ The bridge MCP server exposes one of two profiles selected by `CLOPSIE_BRIDGE_PR
 | `phone_connect` | `device?`, `transport?` (`auto`/`adb`/`lan`), `maxFps?` (1-60) | `bridge_connect` then `eye_start`; all-or-nothing, disconnects on `eye_start` failure. |
 | `phone_observe` | `device?`, `sinceRevision?` (>=0), `timeoutMs?` (0-60000, default 15000) | With neither cursor nor timeout: `eye_state` wrapped with the same top-level keys as the watch shape (`device, state, changed:false, timedOut:false, diff:null, sinceRevision:null, sinceSeq:null, revision, seq, timestamp`). Otherwise `eye_watch` with the supplied cursor and timeout. |
 | `phone_act` | `device?`, all 13 `eye_act` actions and fields below | `eye_act`; checks the connected phone's advertised capability before sending a v1.2 action and returns PC error `unsupported` without sending. |
+| `phone_run` | `script` (required inline YAML, <= 32 KiB, <= 50 steps), `device?`, `dryRun?`, `stopOnFailure?` (default true), `maxSteps?` (1-50) | Runs the bounded Maestro-like YAML subset with five command families (`open`, `tap`, `type`, `wait`, `expect`) over `eye_state`/`eye_watch`/`eye_act`, checks state between steps, and stops at the first failure by default. PC-side only: no wire message changes; every step still passes the existing validation, capability gate, kill switch, sensitive-package guard, rate limit, and audit log. |
 | `phone_screenshot` | `device?` | One fresh JPEG image block plus metadata. |
 | `phone_clip` | `device?`, `seconds?` (1-10, default 10), `maxKeyframes?` (1-4, default 4) | `eye_clip` with frames; no video/FFmpeg. |
 | `phone_status` | `device?` | `bridge_status` plus `eye_status` as one line and `{bridge, eye}`; an Eye status error is reported inline. |
 | `phone_disconnect` | `device?` | `eye_stop` ignoring `eye_not_started`, then `bridge_disconnect`; other Eye teardown errors are reported inline. |
 
 Weak-profile notes: `bridge_kill_switch` is hidden from the weak model surface and is an operator control (full profile, CLI, or API); switch state is still reported in `phone_status.bridge.killSwitch`. Weak hints and text do not reference hidden full-profile tool names.
+
+`phone_run` is available in both profiles. Its accepted YAML subset, aliases, limits, output shape, and error semantics are documented in `packages/agent-bridge/README.md`.
 
 Each tool returns compact text plus structured content. Errors are actionable: not paired, unreachable, permission denied, stale ref, timeout.
 
