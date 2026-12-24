@@ -16,7 +16,7 @@ This package implements the PC side and a loopback mock of the phone side:
 - Event-driven `wait_for_change(sinceSeq, timeoutMs)` resolved by incoming frames, never by device polling.
 - Serialized per-peer action queue with `action.result` id correlation and ref validation against the latest tree before sending.
 - Eye v1 daemon per peer: materialized state with stable refs, state diffs, 5-minute event log, 60-second encoded-frame ring with synchronous drop-oldest backpressure, OCR cache keyed by region hash, bounded settle waits, clip/timeline transcript, MP4 export (FFmpeg 6+ external runtime or injected encoder), and optional local ask provider.
-- Minimal hand-rolled MCP JSON-RPC stdio server with two profiles: `weak` (default) exposes 8 `phone_*` tools, and `full` keeps all 23 tools (14 bridge tools including the local kill switch + 9 Eye tools, including `eye_ask` and `eye_video`).
+- Minimal hand-rolled MCP JSON-RPC stdio server with two profiles: `weak` (default) exposes 9 `phone_*` tools, and `full` keeps all 24 tools (14 bridge tools including the local kill switch, 9 Eye tools including `eye_ask` and `eye_video`, and the shared `phone_run` script tool).
 - Loopback mock phone bridge and Vitest unit tests.
 
 **The Android accessibility service is not in this package.** It is a separate future session in the Android app. The mock bridge is test-only. A real phone will not answer on port 47924 until the Android side implements the phone side of the contract described below (including the Eye v1 additions).
@@ -53,7 +53,7 @@ The installed binary name is `clopsie-agent-bridge` (pointing at `dist/mcp-serve
 Environment:
 
 - `CLOPSIE_LINK_STATE_DIR` overrides the Link state directory. Default is `~/.clopsie/link`, the same directory used by `clopsie link`.
-- `CLOPSIE_BRIDGE_PROFILE` selects the MCP tool surface: `weak` (default, 8 `phone_*` tools for small models) or `full` (all 23 bridge and Eye tools, including raw-ref workflows, `eye_ask`, and `eye_video`). Any other value fails startup with a clear message instead of silently changing the surface.
+- `CLOPSIE_BRIDGE_PROFILE` selects the MCP tool surface: `weak` (default, 9 `phone_*` tools for small models) or `full` (all 24 bridge, Eye, and script tools, including raw-ref workflows, `eye_ask`, and `eye_video`). Any other value fails startup with a clear message instead of silently changing the surface.
 - `CLOPSIE_BRIDGE_SENSITIVE_PACKAGES` overrides the sensitive-package denylist as a comma-separated list (an empty value disables the guard; unset keeps the default package-manager, permission-controller, and Settings list).
 - `CLOPSIE_EYE_OUTPUT_DIR` overrides where `eye_video` writes generated MP4 files. Default is `<OS temp>/clopsie-eye-exports`.
 - `CLOPSIE_FFMPEG` overrides the `ffmpeg` executable name or path used by `eye_video`.
@@ -94,7 +94,7 @@ All tools return compact text plus `structuredContent`. Tool-level failures set 
 
 ### Profile: weak (default) or full
 
-`CLOPSIE_BRIDGE_PROFILE` selects the surface. The weak profile exposes only the 8 `phone_*` tools below; the raw bridge names, `screen_snapshot`, `wait_for_change`, `eye_state`, `eye_watch`, `eye_start`, `eye_stop`, `eye_clip`, `eye_ask`, `eye_video`, and `eye_status` are hidden. Weak-profile text, hints, and tool descriptions use only the `phone_*` names (a translation layer maps hidden references), and `phone_clip` keeps the 10-second cap. The local kill switch is hidden in weak and stays an operator control (Clopsie CLI/API or the full profile); `phone_status` still reports its state. Use the weak loop: `phone_connect` -> `phone_observe` -> `phone_act` -> `phone_observe`. The full profile keeps the 23 tools in the tables below for existing clients and raw-ref or `eye_ask`/`eye_video` workflows.
+`CLOPSIE_BRIDGE_PROFILE` selects the surface. The weak profile exposes only the 9 `phone_*` tools below; the raw bridge names, `screen_snapshot`, `wait_for_change`, `eye_state`, `eye_watch`, `eye_start`, `eye_stop`, `eye_clip`, `eye_ask`, `eye_video`, and `eye_status` are hidden. Weak-profile text, hints, and tool descriptions use only the `phone_*` names (a translation layer maps hidden references), and `phone_clip` keeps the 10-second cap. The local kill switch is hidden in weak and stays an operator control (Clopsie CLI/API or the full profile); `phone_status` still reports its state. Use the weak loop: `phone_connect` -> `phone_observe` -> `phone_act` -> `phone_observe`, or `phone_run` for a bounded multi-step script. The full profile keeps the 24 tools in the tables below for existing clients and raw-ref or `eye_ask`/`eye_video` workflows. `phone_run` is available in both profiles.
 
 | Weak tool | Wraps | Result |
 | --- | --- | --- |
@@ -106,6 +106,7 @@ All tools return compact text plus `structuredContent`. Tool-level failures set 
 | `phone_clip` | `eye_clip` (1-10 s, 1-4 keyframes) | Recent keyframes, OCR, transcript, timeline, and state; no video or FFmpeg. |
 | `phone_status` | `bridge_status` + `eye_status` | One status line and `{bridge, eye}` structured content. An Eye error is reported inline, not thrown. |
 | `phone_disconnect` | `eye_stop` then `bridge_disconnect` | One teardown call; ignores `eye_not_started` and still closes the bridge. |
+| `phone_run` | `eye_state` / `eye_watch` / `eye_act` per step | Bounded Maestro-like YAML script (open, tap, type, wait, expect); checks state between steps, stops at first failure by default, and supports `dryRun`. |
 
 ### Full-profile bridge tools (14)
 
@@ -139,6 +140,70 @@ All tools return compact text plus `structuredContent`. Tool-level failures set 
 | `eye_status` | `device?` | Daemon lifecycle and counters: running state, uptime, event log stats, frame ring stats, OCR provider/cache/pending/dropped stats, stable refs, ask provider/model, video encoder/output dir. Works while stopped. |
 | `eye_start` | `device?`, `maxFps?` (1-60) | Starts the Eye daemon for the connected phone, enables screenshot streaming if needed, seeds from bridge cache, triggers one seed capture if the ring is empty. Idempotent; requires `bridge_connect` first. |
 | `eye_stop` | `device?` | Stops the Eye daemon for one or all phones, clears its buffers and waiters; the bridge connection stays open. |
+
+### `phone_run` script tool (weak and full)
+
+`phone_run` runs a bounded Maestro-like YAML subset on the connected phone and checks the latest materialized Eye state between steps. It uses only the existing Eye actions and state, with no new wire messages, and is available in both `weak` and `full` profiles.
+
+| Parameter | Type | Meaning |
+| --- | --- | --- |
+| `script` | string, required | Inline YAML script. Max 32 KiB UTF-8 and 50 steps. |
+| `device?` | string | Paired device id or name. |
+| `dryRun?` | boolean (default false) | Parse and validate only; returns planned steps without touching the phone or needing a connection. |
+| `stopOnFailure?` | boolean (default true) | Stop at the first failed step. When false, remaining steps still run and `ok` stays false. |
+| `maxSteps?` | integer 1-50 (default 50) | Maximum allowed steps. |
+
+Accepted YAML subset: a block list of steps (`- ...`), an optional top-level `appId: com.example.app` header (used by a bare `- launchApp`) and optional `---` separator; `#` comments (line or trailing outside quotes); blank lines; single or double quoted scalars (double-quoted uses JSON escapes); and unquoted scalars. Not supported: flow style (`{...}`, `[...]`), tabs for indentation, nested maps, anchors/aliases, multi-document files, or any command outside the five families. Command names match case-insensitively but are documented in canonical Maestro spelling. Unknown commands are rejected with the accepted command list in the hint.
+
+Exactly five command families:
+
+| Family | Accepted names | Forms | Maps to |
+| --- | --- | --- | --- |
+| `open` | `open`, `launchApp`, `openLink` | `- launchApp` (uses `appId`), `- launchApp: com.example.app`, `- open:` with `package:` or `url:`, `- open: <package-or-http-url>`, `- openLink: https://...` | v1.2 `launchApp` (`package`, validated dotted package) or `openUrl` (`http`/`https` only, validated URL). Capability gated: an older phone returns `unsupported` before sending. |
+| `tap` | `tapOn`, `tap` | `- tapOn: "Save"`, `- tapOn:` with exactly one of `text:`, `id:`, `ref:`, `x:` + `y:`, or `point: "x,y"` / `point: "50%,50%"` | `tap` action. `text` matches an interactive node label/text (exact first, then substring); `id` matches a current stable or wire ref; `ref` goes straight to the existing ref resolution; coordinates use screen pixels or percentages of the latest state screen. |
+| `type` | `inputText`, `type` | `- inputText: "hello"`, `- type: "hello"`, or a `text:` field | `type` action into the focused field. Typed text is never echoed in step details, results, or the audit log (only byte count plus `text redacted`). |
+| `wait` | `wait`, `extendedWaitUntil` | `- wait: 5000` or `- wait:` with `timeout:`/`timeoutMs:` (wait for a state revision change); `- wait: "Done"`, `- wait:` with `visible:` or `notVisible:` (plus optional timeout); `- extendedWaitUntil:` with `visible:`/`notVisible:` and `timeout:` | Event-driven `eyeWatch` against `sinceRevision` (no polling), bounded by timeout (default 5000 ms, max 60000 ms). |
+| `expect` | `assertVisible`, `assertNotVisible`, `expect` | `- assertVisible: "Done"`, `- assertNotVisible: "Error"`, `- assertVisible:` / `- assertNotVisible:` with `text:`, `- expect:` with `visible:` or `notVisible:` | Checks the latest state `visibleText` (case-sensitive substring). A mismatch fails the step with an actionable hint. |
+
+Example script:
+
+```yaml
+appId: com.example.app
+---
+- launchApp
+- openLink: "https://example.com/path?q=1"
+- tapOn: "Search"
+- inputText: "hello world"
+- extendedWaitUntil:
+    visible: "Done"
+    timeout: 5000
+- assertVisible: "Done"
+- assertNotVisible: "Error"
+```
+
+Explicit fields and coordinate tap example:
+
+```yaml
+- open:
+    package: com.example.app
+- tapOn:
+    id: e2
+- tapOn:
+    point: "50%,50%"
+- tapOn:
+    x: 120
+    y: 400
+- type:
+    text: "secret"
+- expect:
+    notVisible: "Loading"
+```
+
+Output is compact text plus `structuredContent`: `{ ok, dryRun, stopOnFailure, stepsRun, steps: [{ index, command, ok, detail }], failedStep?, revision?, seq?, state?, error? }`. `index` and `failedStep` are 1-based, `command` is the canonical family, and `state` is a compact final summary `{ revision, seq, app{package,title}, screen{width,height}, focused, interactiveCount, visibleTextCount, visibleText[<=25], truncated }`. `error` is `{ code, message, hint, reason?, stepIndex? }`.
+
+- `dryRun` plans steps with `stepsRun: 0`, no state/revision, and never touches the phone.
+- Script parse and argument errors are standard tool errors (`isError: true`, `{ error: { code, message, hint } }`). Step failures return `isError: true` with the partial `phone_run` shape above and stop at the first failure by default; `stopOnFailure: false` continues and keeps `ok: false`.
+- Safety reuse: every step action still goes through the existing action validation, capability gate, kill switch, sensitive-package guard, per-device rate limit, and local audit log. URL targets are redacted to origin in step details and output, typed text stays redacted, and no new runtime dependency or wire message is added.
 
 `device` accepts paired device id, name, or fingerprint. When exactly one phone is connected (or paired for `bridge_connect`), `device` can be omitted. Eye state/act/clip/video/ask require `eye_start`; `eye_status` and `eye_stop` work while stopped.
 
@@ -273,7 +338,8 @@ Conformance fixtures live in `test/fixtures/agent-bridge-v1.json` and are consum
 - `test/eye-integration.test.ts`: `eye_start`/`eye_state`/`eye_watch`/`eye_act`/`eye_clip`/`eye_ask`/`eye_status`/`eye_stop` lifecycle over the mock bridge, OCR cache over the daemon feed, disconnect/reconnect cleanup, and all nine Eye MCP tools including image/video content and error mapping.
 - `test/eye-perf.test.ts`: local query, action round trip, and model-turn measurements printed as `EYE_PERF {...}` in CI logs.
 - `test/v12.test.ts`: v1.2 wire constants and validation, capability gating, package/URL policy tables, mock round trips for the four new actions, and reason-aware hints.
-- `test/mcp-profile.test.ts`: weak profile is exactly the 8 `phone_*` tools with `eye_ask`/`eye_video`/raw names absent, full profile is 23, `phone_connect` starts Eye and uses the connected device id with cleanup-failure reporting, `phone_observe` exact key parity between state and watch, shared v1.2 capability gate on `eye_act`/`phone_act`, weak text/hints free of hidden names and the 60 s cap with the kill switch as operator control, merged `phone_status`, tolerant and non-tolerant `phone_disconnect`, URL phone-error redaction in MCP errors and clip timelines, and phone action codes mapped to reasons and hints.
+- `test/mcp-profile.test.ts`: weak profile is exactly the 9 `phone_*` tools with `eye_ask`/`eye_video`/raw names absent, full profile is 24, `phone_run` schema is present in both profiles, `phone_connect` starts Eye and uses the connected device id with cleanup-failure reporting, `phone_observe` exact key parity between state and watch, shared v1.2 capability gate on `eye_act`/`phone_act`, weak text/hints free of hidden names and the 60 s cap with the kill switch as operator control, merged `phone_status`, tolerant and non-tolerant `phone_disconnect`, URL phone-error redaction in MCP errors and clip timelines, and phone action codes mapped to reasons and hints.
+- `test/phone-run.test.ts`: `phone_run` YAML subset parser (five families, aliases, tap targets, waits, comments, malformed YAML, bounds and unknown commands), execution over the loopback mock bridge (all five commands, capability gating for `launchApp`/`openUrl`, failure stop and `stopOnFailure`, expect mismatch, wait change/visible/timeout, URL and typed-text redaction, sensitive-package and kill-switch blocking, dry-run planning, argument validation, and weak-profile hidden-name checks).
 - `test/eye-actions-v12.test.ts`: per-action field allowlists, exact wire construction without ref resolution, and URL path/query redaction in summaries.
 - `test/safety.test.ts`: audit redaction (typed text never written, byte count only), append-only prefix preservation, rotation into bounded numbered backups, audit-failure status, kill switch (blocks actions/connect/Eye, disconnects, MCP tool, bridge_status), per-device rate limit refill, sensitive-package refusal with navigation escape, `launchApp` sensitive-package refusal with refused audit entry, and v1.2 audit target fields (`urlOrigin`, `package`, `mode`).
 

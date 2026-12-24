@@ -1,7 +1,7 @@
 /**
- * Issue #73/#75 weak/full MCP profile: the 9-tool phone_* surface, the 24-tool
- * full surface, lifecycle composition, capability gating, phone_run schema,
- * and status merging.
+ * Weak/full MCP profile: the 9-tool phone_* surface, the 24-tool full surface,
+ * lifecycle composition, capability gating, phone_run schema, and status
+ * merging.
  */
 import { afterEach, describe, expect, it } from "vitest";
 import { BridgeError } from "../src/errors.js";

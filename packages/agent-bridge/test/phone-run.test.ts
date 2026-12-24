@@ -1,6 +1,6 @@
 /**
- * Issue #75 phone_run: Maestro-like YAML subset parser, bounded execution over
- * the loopback mock bridge, capability gating, failure handling, dry-run, and
+ * phone_run: Maestro-like YAML subset parser, bounded execution over the
+ * loopback mock bridge, capability gating, failure handling, dry-run, and
  * safety reuse (sensitive packages, kill switch, audit redaction).
  */
 import { readFile } from "node:fs/promises";

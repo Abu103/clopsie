@@ -55,6 +55,13 @@ import {
   formatSnapshotText,
 } from "./format.js";
 import {
+  PHONE_RUN_DEFAULT_MAX_STEPS,
+  PHONE_RUN_MAX_SCRIPT_BYTES,
+  PHONE_RUN_MAX_STEPS,
+  executePhoneRun,
+  formatPhoneRunText,
+} from "./phone-run.js";
+import {
   BRIDGE_MAX_ACTION_COORDINATE,
   BRIDGE_MAX_ACTION_TEXT_BYTES,
   BRIDGE_MAX_DURATION_MS,
@@ -104,11 +111,11 @@ export interface McpTool {
 export interface McpServerOptions {
   bridge: AgentBridge;
   version?: string;
-  /** MCP tool surface profile (default "weak": the 8 phone_* tools). */
+  /** MCP tool surface profile (default "weak": the 9 phone_* tools). */
   profile?: BridgeMcpProfile;
 }
 
-/** MCP tool surface. "weak" exposes 8 phone_* tools; "full" keeps the 23 bridge and Eye tools. */
+/** MCP tool surface. "weak" exposes 9 phone_* tools; "full" keeps the 24 bridge and Eye tools. */
 export type BridgeMcpProfile = "weak" | "full";
 
 export const DEFAULT_BRIDGE_MCP_PROFILE: BridgeMcpProfile = "weak";
@@ -126,7 +133,7 @@ export function parseBridgeMcpProfile(value: string | undefined): BridgeMcpProfi
     "invalid_argument",
     `CLOPSIE_BRIDGE_PROFILE must be "weak" or "full"; got "${normalized}"`,
     {
-      hint: "Set CLOPSIE_BRIDGE_PROFILE=weak (default, 8 phone_* tools) or CLOPSIE_BRIDGE_PROFILE=full (23 bridge and Eye tools).",
+      hint: "Set CLOPSIE_BRIDGE_PROFILE=weak (default, 9 phone_* tools) or CLOPSIE_BRIDGE_PROFILE=full (24 bridge and Eye tools).",
     },
   );
 }
@@ -163,10 +170,10 @@ const ACTION_ENUM = [
 ] as const;
 
 const FULL_PROFILE_INSTRUCTIONS =
-  "Clopsie Agent Bridge v1: pair the phone with `clopsie link pair` first, call bridge_devices, then bridge_connect (optionally includeScreenshots). Use screen_snapshot for raw refs, wait_for_change after UI changes, and actions with refs from the latest snapshot. Every action is rate limited per device, guarded against sensitive packages, and recorded in the local redacted audit log; bridge_kill_switch blocks actions and disconnects immediately, and bridge_status shows all PC safety state. For low-turn phone vision/control call eye_start, then eye_state or eye_watch, and eye_act with stable refs; eye_clip/eye_video give recent keyframes/video and eye_ask answers over the materialized state. Local only: no telemetry or Clopsie hosted service.";
+  "Clopsie Agent Bridge v1: pair the phone with `clopsie link pair` first, call bridge_devices, then bridge_connect (optionally includeScreenshots). Use screen_snapshot for raw refs, wait_for_change after UI changes, and actions with refs from the latest snapshot. Every action is rate limited per device, guarded against sensitive packages, and recorded in the local redacted audit log; bridge_kill_switch blocks actions and disconnects immediately, and bridge_status shows all PC safety state. For low-turn phone vision/control call eye_start, then eye_state or eye_watch, and eye_act with stable refs; eye_clip/eye_video give recent keyframes/video and eye_ask answers over the materialized state. phone_run executes a bounded Maestro-like YAML script (open, tap, type, wait, expect) over the Eye actions, checking state between steps. Local only: no telemetry or Clopsie hosted service.";
 
 const WEAK_PROFILE_INSTRUCTIONS =
-  "Clopsie Agent Bridge v1.2 weak profile: pair the phone with `clopsie link pair`, then use phone_devices, phone_connect, phone_observe, and phone_act. phone_connect connects and starts Eye in one call; phone_observe returns the current state or waits on sinceRevision; phone_act performs one action with a stable E ref or coordinates (including launchApp, openUrl, notificationShade, and imeAction when the phone advertises the capability) and returns the settled diff and state. phone_screenshot returns one JPEG, phone_clip returns recent keyframes, phone_status shows diagnostics, and phone_disconnect tears the session down. Every action is rate limited per device, guarded against sensitive packages, and recorded in the local redacted audit log; the local kill switch is the operator's control (released through the Clopsie CLI/API or the full profile, CLOPSIE_BRIDGE_PROFILE=full), and phone_status reports its state. Local only: no telemetry or Clopsie hosted service.";
+  "Clopsie Agent Bridge v1.2 weak profile: pair the phone with `clopsie link pair`, then use phone_devices, phone_connect, phone_observe, and phone_act. phone_connect connects and starts Eye in one call; phone_observe returns the current state or waits on sinceRevision; phone_act performs one action with a stable E ref or coordinates (including launchApp, openUrl, notificationShade, and imeAction when the phone advertises the capability) and returns the settled diff and state. phone_run executes a bounded Maestro-like YAML script (open, tap, type, wait, expect) over those actions, checking state between steps and stopping at the first failure by default. phone_screenshot returns one JPEG, phone_clip returns recent keyframes, phone_status shows diagnostics, and phone_disconnect tears the session down. Every action is rate limited per device, guarded against sensitive packages, and recorded in the local redacted audit log; the local kill switch is the operator's control (released through the Clopsie CLI/API or the full profile, CLOPSIE_BRIDGE_PROFILE=full), and phone_status reports its state. Local only: no telemetry or Clopsie hosted service.";
 
 const EYE_ACT_SCHEMA: Record<string, unknown> = {
   type: "object",
@@ -218,6 +225,37 @@ const EYE_ACT_SCHEMA: Record<string, unknown> = {
 /** phone_act schema: the shared action schema with weak-profile descriptions. */
 const PHONE_ACT_SCHEMA: Record<string, unknown> = translateWeakSchema(EYE_ACT_SCHEMA);
 
+/** phone_run schema: shared by both profiles; wording uses no hidden tool names. */
+const PHONE_RUN_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  properties: {
+    device: DEVICE_PROPERTY,
+    script: {
+      type: "string",
+      description: `Maestro-like YAML script: a block list of steps using only open, tap, type, wait, expect. Max ${PHONE_RUN_MAX_SCRIPT_BYTES} bytes UTF-8 and ${PHONE_RUN_MAX_STEPS} steps.`,
+    },
+    dryRun: {
+      type: "boolean",
+      description: "Parse and validate only; return planned steps without touching the phone (default false).",
+    },
+    stopOnFailure: {
+      type: "boolean",
+      description: "Stop at the first failed step (default true). When false, remaining steps still run and ok stays false.",
+    },
+    maxSteps: {
+      type: "integer",
+      minimum: 1,
+      maximum: PHONE_RUN_MAX_STEPS,
+      description: `Maximum steps allowed (default ${PHONE_RUN_DEFAULT_MAX_STEPS}).`,
+    },
+  },
+  required: ["script"],
+  additionalProperties: false,
+};
+
+const PHONE_RUN_DESCRIPTION =
+  "Run a bounded Maestro-like YAML script against the connected phone. Steps are exactly open (launchApp/openLink or open with package/url), tap (tapOn with text/id/ref/coordinates), type (inputText), wait (wait/extendedWaitUntil with timeout), and expect (assertVisible/assertNotVisible). Checks the latest phone state between steps and stops at the first failure by default. Requires an active connected session with Eye running.";
+
 function attachCleanupFailure(error: unknown, cleanupError: unknown): BridgeError {
   const original = toBridgeError(error, "internal_error");
   const cleanup = toBridgeError(cleanupError, "internal_error");
@@ -239,6 +277,8 @@ function attachCleanupFailure(error: unknown, cleanupError: unknown): BridgeErro
 interface ToolPayload {
   content: McpContent[];
   structuredContent: Record<string, unknown>;
+  /** Set true when the tool ran but reports failure in structuredContent. */
+  isError?: boolean;
 }
 
 type ToolHandler = (args: Record<string, unknown>) => Promise<ToolPayload>;
@@ -1194,10 +1234,46 @@ export class McpServer {
         };
       },
     );
+
+    this.registerPhoneRunTool();
+  }
+
+  private registerPhoneRunTool(): void {
+    this.register(
+      "phone_run",
+      PHONE_RUN_DESCRIPTION,
+      PHONE_RUN_SCHEMA,
+      async (args) => {
+        rejectUnknownArgs(
+          args,
+          ["device", "script", "dryRun", "stopOnFailure", "maxSteps"],
+          "phone_run",
+        );
+        const device = optionalStringArg(args, "device", { maxChars: 256 });
+        const script = requiredStringArg(args, "script", { maxChars: PHONE_RUN_MAX_SCRIPT_BYTES });
+        const dryRun = optionalBooleanArg(args, "dryRun") ?? false;
+        const stopOnFailure = optionalBooleanArg(args, "stopOnFailure") ?? true;
+        const maxSteps =
+          optionalIntegerArg(args, "maxSteps", 1, PHONE_RUN_MAX_STEPS) ?? PHONE_RUN_DEFAULT_MAX_STEPS;
+        const result = await executePhoneRun(this.bridge, {
+          script,
+          ...(device !== undefined ? { device } : {}),
+          dryRun,
+          stopOnFailure,
+          maxSteps,
+          weak: this.profile === "weak",
+        });
+        return {
+          content: [{ type: "text", text: formatPhoneRunText(result) }],
+          structuredContent: asStructured(result),
+          isError: !result.ok,
+        };
+      },
+    );
   }
 
   /**
-   * Weak profile: 8 phone_* tools that wrap the existing bridge and Eye calls.
+   * Weak profile: 9 phone_* tools that wrap the existing bridge and Eye calls.
    * The raw and Eye names stay hidden; eye_ask and eye_video are full-profile
    * only (a provider failure mode and FFmpeg respectively add no control
    * capability). phone_connect and phone_disconnect make the lifecycle one call.
@@ -1482,6 +1558,8 @@ export class McpServer {
         };
       },
     );
+
+    this.registerPhoneRunTool();
   }
 
   async handle(message: unknown): Promise<JsonRpcResponse | null> {
@@ -1562,7 +1640,7 @@ export class McpServer {
             const result: McpToolResult = {
               content: payload.content,
               structuredContent: payload.structuredContent,
-              isError: false,
+              isError: payload.isError === true,
             };
             return jsonRpcSuccess(id, result);
           } catch (error) {
