@@ -1,0 +1,7 @@
+appId: com.openrecorder.app
+---
+- launchApp
+- extendedWaitUntil:
+    visible: "Start recording"
+    timeout: 8000
+- assertVisible: "Start recording"

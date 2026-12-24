@@ -1,0 +1,11 @@
+appId: com.sec.android.app.clockpackage
+---
+- launchApp
+- extendedWaitUntil:
+    visible: "Stopwatch"
+    timeout: 6000
+- tapOn: "Timer"
+- extendedWaitUntil:
+    visible: "Start"
+    timeout: 4000
+- assertVisible: "Start"

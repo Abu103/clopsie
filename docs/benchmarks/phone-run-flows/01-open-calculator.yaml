@@ -1,0 +1,7 @@
+appId: com.darkempire78.opencalculator
+---
+- launchApp
+- extendedWaitUntil:
+    visible: "AC"
+    timeout: 5000
+- assertVisible: "AC"
