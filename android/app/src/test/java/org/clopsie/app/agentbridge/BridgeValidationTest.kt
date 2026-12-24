@@ -607,4 +607,135 @@ class BridgeValidationTest {
             ),
         )
     }
+
+    private val v12Capabilities = setOf("launch-app", "open-url", "notification-shade", "ime-action")
+
+    @Test
+    fun v12ActionsRoundTripWithStrictFieldsAndCapabilityGates() {
+        val launchJson = """{"type":"action","id":"a4","action":"launchApp","package":"com.android.settings"}"""
+        assertEquals(bridgeJson(launchJson), roundTrip(launchJson, v12Capabilities))
+        val openJson = """{"type":"action","id":"a5","action":"openUrl","url":"https://example.com/path?q=1"}"""
+        assertEquals(bridgeJson(openJson), roundTrip(openJson, v12Capabilities))
+        val shadeJson = """{"type":"action","id":"a6","action":"notificationShade","mode":"open"}"""
+        assertEquals(bridgeJson(shadeJson), roundTrip(shadeJson, v12Capabilities))
+        val imeJson = """{"type":"action","id":"a8","action":"imeAction"}"""
+        assertEquals(bridgeJson(imeJson), roundTrip(imeJson, v12Capabilities))
+
+        val canonical = BridgeValidation.validate(
+            bridgeJson("""{"type":"action","id":"a9","action":"openUrl","url":"HTTP://example.com:8080/x"}"""),
+            v12Capabilities,
+        ) as ActionMessage
+        assertEquals("http://example.com:8080/x", canonical.url)
+
+        val gated = listOf(
+            "launch-app" to launchJson,
+            "open-url" to openJson,
+            "notification-shade" to shadeJson,
+            "ime-action" to imeJson,
+        )
+        for ((capability, json) in gated) {
+            val without = v12Capabilities - capability
+            assertThrows("$json without $capability", BridgeProtocolException::class.java) {
+                BridgeValidation.validate(bridgeJson(json), without)
+            }
+        }
+    }
+
+    @Test
+    fun v12ActionFieldsAreAllowlistedPerAction() {
+        val invalid = listOf(
+            // launchApp accepts package only.
+            """{"type":"action","id":"a1","action":"launchApp"}""",
+            """{"type":"action","id":"a1","action":"launchApp","package":"settings"}""",
+            """{"type":"action","id":"a1","action":"launchApp","package":"com.${"a".repeat(252)}"}""",
+            """{"type":"action","id":"a1","action":"launchApp","package":"com.example.app","ref":"n1"}""",
+            """{"type":"action","id":"a1","action":"launchApp","package":"com.example.app","x":1,"y":2}""",
+            """{"type":"action","id":"a1","action":"launchApp","package":"com.example.app","text":"x"}""",
+            """{"type":"action","id":"a1","action":"launchApp","package":"com.example.app","durationMs":100}""",
+            """{"type":"action","id":"a1","action":"launchApp","package":42}""",
+            // openUrl accepts url only and enforces the shared URL policy.
+            """{"type":"action","id":"a2","action":"openUrl"}""",
+            """{"type":"action","id":"a2","action":"openUrl","url":"javascript:alert(1)"}""",
+            """{"type":"action","id":"a2","action":"openUrl","url":"ftp://example.com/x"}""",
+            """{"type":"action","id":"a2","action":"openUrl","url":"http://user:pass@example.com/x"}""",
+            """{"type":"action","id":"a2","action":"openUrl","url":"https://example.com/a b"}""",
+            """{"type":"action","id":"a2","action":"openUrl","url":"https://example.com/a\\b"}""",
+            """{"type":"action","id":"a2","action":"openUrl","url":"https://\u4f8b\u3048.jp/x"}""",
+            """{"type":"action","id":"a2","action":"openUrl","url":"https://example.com/${"a".repeat(2048)}"}""",
+            """{"type":"action","id":"a2","action":"openUrl","url":"https://example.com/x","package":"com.example.app"}""",
+            """{"type":"action","id":"a2","action":"openUrl","url":"https://example.com/x","ref":"n1"}""",
+            // notificationShade accepts mode open|dismiss only.
+            """{"type":"action","id":"a3","action":"notificationShade"}""",
+            """{"type":"action","id":"a3","action":"notificationShade","mode":"close"}""",
+            """{"type":"action","id":"a3","action":"notificationShade","mode":"OPEN"}""",
+            """{"type":"action","id":"a3","action":"notificationShade","mode":"open","ref":"n1"}""",
+            """{"type":"action","id":"a3","action":"notificationShade","mode":"open","url":"https://example.com"}""",
+            // imeAction has no fields.
+            """{"type":"action","id":"a4","action":"imeAction","ref":"n1"}""",
+            """{"type":"action","id":"a4","action":"imeAction","x":1,"y":2}""",
+            """{"type":"action","id":"a4","action":"imeAction","text":"x"}""",
+            """{"type":"action","id":"a4","action":"imeAction","durationMs":100}""",
+            """{"type":"action","id":"a4","action":"imeAction","package":"com.example.app"}""",
+            """{"type":"action","id":"a4","action":"imeAction","mode":"open"}""",
+        )
+        for (text in invalid) {
+            assertThrows(text, BridgeProtocolException::class.java) {
+                BridgeValidation.validate(bridgeJson(text), v12Capabilities)
+            }
+        }
+    }
+
+    @Test
+    fun v12PackageAndUrlBoundsMatchThePolicy() {
+        val maxPackage = "com." + "a".repeat(251)
+        val maxPackageMessage = """{"type":"action","id":"a1","action":"launchApp","package":"$maxPackage"}"""
+        assertEquals(
+            maxPackage,
+            (BridgeValidation.validate(bridgeJson(maxPackageMessage), v12Capabilities) as ActionMessage).packageName,
+        )
+        val overPackage = """{"type":"action","id":"a1","action":"launchApp","package":"com.${"a".repeat(252)}"}"""
+        assertThrows(BridgeProtocolException::class.java) {
+            BridgeValidation.validate(bridgeJson(overPackage), v12Capabilities)
+        }
+
+        val maxUrl = "https://example.com/" + "a".repeat(2028)
+        val maxUrlMessage = """{"type":"action","id":"a2","action":"openUrl","url":"$maxUrl"}"""
+        assertEquals(
+            maxUrl,
+            (BridgeValidation.validate(bridgeJson(maxUrlMessage), v12Capabilities) as ActionMessage).url,
+        )
+        val overUrl = """{"type":"action","id":"a2","action":"openUrl","url":"https://example.com/${"a".repeat(2029)}"}"""
+        assertThrows(BridgeProtocolException::class.java) {
+            BridgeValidation.validate(bridgeJson(overUrl), v12Capabilities)
+        }
+    }
+
+    @Test
+    fun v12ActionErrorCodesAreClosedAndNormalized() {
+        val newCodes = listOf(
+            "app_not_found", "not_launchable", "invalid_url", "no_handler", "no_ime_target", "unsupported",
+        )
+        val capabilities = setOf("action-error-code")
+        for (code in newCodes) {
+            assertTrue("missing v1.2 code $code", code in BridgeProtocol.ACTION_ERROR_CODES)
+            assertEquals(code, BridgeProtocol.normalizeActionErrorCode(code))
+            val json = """{"type":"action.result","id":"a1","ok":false,"error":"failed","code":"$code","elapsedMs":5}"""
+            val decoded = BridgeValidation.validate(bridgeJson(json), capabilities) as ActionResultMessage
+            assertEquals(code, decoded.code)
+            assertEquals(5L, decoded.elapsedMs)
+            assertEquals(bridgeJson(json), BridgeMessageEncoder.encode(decoded, capabilities))
+        }
+        assertEquals("failed", BridgeProtocol.normalizeActionErrorCode("some_future_code"))
+        val unknown = BridgeValidation.validate(
+            bridgeJson("""{"type":"action.result","id":"a1","ok":false,"code":"some_future_code"}"""),
+            capabilities,
+        ) as ActionResultMessage
+        assertEquals("failed", unknown.code)
+
+        val bare = BridgeMessageEncoder.encode(
+            ActionResultMessage("a1", false, "failed", "app_not_found", 5L),
+            emptySet(),
+        )
+        assertFalse(bare.fields.containsKey("code"))
+    }
 }

@@ -767,4 +767,210 @@ class BridgeActionEngineTest {
         val outcome = engine.execute(ActionMessage("a1", "back"), resolverWith(windows))
         assertEquals(BridgeActionCodes.LOCKED, outcome.code)
     }
+
+    private fun v12ActionMessages(): List<ActionMessage> = listOf(
+        ActionMessage("a1", "launchApp", packageName = "com.android.settings"),
+        ActionMessage("a2", "openUrl", url = "https://example.com/"),
+        ActionMessage("a3", "notificationShade", mode = "open"),
+        ActionMessage("a4", "imeAction"),
+    )
+
+    @Test
+    fun v12ActionsRefuseLockedFirstAndThenOwnAppForeground() {
+        val windows = FakeWindowSource(defaultWindows())
+        val launcher = FakeAppLauncher()
+        val fixture = ResolverFixture().also { it.commit(windows.windows) }
+        val engine = BridgeActionEngine(windows, appLauncher = launcher)
+        windows.lockedSecure = true
+        windows.ownAppForeground = true
+        for (action in v12ActionMessages()) {
+            val locked = engine.execute(action, fixture.resolver)
+            assertFalse("${action.action} must be refused while locked", locked.ok)
+            assertEquals(BridgeActionCodes.LOCKED, locked.code)
+        }
+        windows.lockedSecure = false
+        for (action in v12ActionMessages()) {
+            val refused = engine.execute(action, fixture.resolver)
+            assertFalse("${action.action} must be refused while Clopsie is foreground", refused.ok)
+            assertEquals(BridgeActionCodes.OWN_APP_REFUSED, refused.code)
+        }
+        assertEquals(0, windows.imeCalls)
+        assertTrue(launcher.launchedPackages.isEmpty())
+        assertTrue(launcher.openedUrls.isEmpty())
+        assertTrue(launcher.shadeModes.isEmpty())
+    }
+
+    @Test
+    fun launchAppRefusesOwnPackageAndMapsLauncherOutcomes() {
+        val windows = FakeWindowSource(defaultWindows())
+        val launcher = FakeAppLauncher()
+        val fixture = ResolverFixture().also { it.commit(windows.windows) }
+        val ownPackage = "org.clopsie.app.proof"
+        val engine = BridgeActionEngine(windows, ownPackage = ownPackage, appLauncher = launcher)
+
+        val own = engine.execute(ActionMessage("a1", "launchApp", packageName = ownPackage), fixture.resolver)
+        assertFalse(own.ok)
+        assertEquals(BridgeActionCodes.OWN_APP_REFUSED, own.code)
+        assertTrue("the launcher must not be called for the own package", launcher.launchedPackages.isEmpty())
+
+        val ok = engine.execute(
+            ActionMessage("a2", "launchApp", packageName = "com.android.settings"),
+            fixture.resolver,
+        )
+        assertTrue("launch failed: ${ok.error}", ok.ok)
+        assertEquals(listOf("com.android.settings"), launcher.launchedPackages)
+
+        launcher.launchResult = BridgeAppResult.APP_NOT_FOUND
+        val missing = engine.execute(ActionMessage("a3", "launchApp", packageName = "com.missing.app"), fixture.resolver)
+        assertFalse(missing.ok)
+        assertEquals(BridgeActionCodes.APP_NOT_FOUND, missing.code)
+
+        launcher.launchResult = BridgeAppResult.NOT_LAUNCHABLE
+        val notLaunchable = engine.execute(
+            ActionMessage("a4", "launchApp", packageName = "com.example.service"),
+            fixture.resolver,
+        )
+        assertFalse(notLaunchable.ok)
+        assertEquals(BridgeActionCodes.NOT_LAUNCHABLE, notLaunchable.code)
+
+        launcher.launchResult = BridgeAppResult.OWN_APP_REFUSED
+        val resolvedOwn = engine.execute(
+            ActionMessage("a5", "launchApp", packageName = "com.example.app"),
+            fixture.resolver,
+        )
+        assertFalse(resolvedOwn.ok)
+        assertEquals(BridgeActionCodes.OWN_APP_REFUSED, resolvedOwn.code)
+
+        launcher.launchResult = BridgeAppResult.FAILED
+        val failed = engine.execute(ActionMessage("a6", "launchApp", packageName = "com.example.app"), fixture.resolver)
+        assertFalse(failed.ok)
+        assertEquals(BridgeActionCodes.FAILED, failed.code)
+
+        val beforeInvalid = launcher.launchedPackages.size
+        val invalid = engine.execute(ActionMessage("a7", "launchApp", packageName = "settings"), fixture.resolver)
+        assertFalse(invalid.ok)
+        assertEquals(BridgeActionCodes.FAILED, invalid.code)
+        assertEquals("invalid package names must not reach the launcher", beforeInvalid, launcher.launchedPackages.size)
+
+        val noLauncher = BridgeActionEngine(windows)
+        val unavailable = noLauncher.execute(
+            ActionMessage("a8", "launchApp", packageName = "com.android.settings"),
+            fixture.resolver,
+        )
+        assertFalse(unavailable.ok)
+        assertEquals(BridgeActionCodes.FAILED, unavailable.code)
+    }
+
+    @Test
+    fun openUrlValidatesPolicyAndMapsLauncherOutcomes() {
+        val windows = FakeWindowSource(defaultWindows())
+        val launcher = FakeAppLauncher()
+        val fixture = ResolverFixture().also { it.commit(windows.windows) }
+        val engine = BridgeActionEngine(windows, appLauncher = launcher)
+
+        val ok = engine.execute(
+            ActionMessage("u1", "openUrl", url = "HTTP://example.com:8080/x"),
+            fixture.resolver,
+        )
+        assertTrue("openUrl failed: ${ok.error}", ok.ok)
+        assertEquals(listOf("http://example.com:8080/x"), launcher.openedUrls)
+
+        launcher.openUrlResult = BridgeAppResult.NO_HANDLER
+        val noHandler = engine.execute(
+            ActionMessage("u2", "openUrl", url = "https://example.com/x"),
+            fixture.resolver,
+        )
+        assertFalse(noHandler.ok)
+        assertEquals(BridgeActionCodes.NO_HANDLER, noHandler.code)
+
+        launcher.openUrlResult = BridgeAppResult.INVALID_URL
+        val invalidFromPlatform = engine.execute(
+            ActionMessage("u3", "openUrl", url = "https://example.com/x"),
+            fixture.resolver,
+        )
+        assertFalse(invalidFromPlatform.ok)
+        assertEquals(BridgeActionCodes.INVALID_URL, invalidFromPlatform.code)
+
+        launcher.openUrlResult = BridgeAppResult.OWN_APP_REFUSED
+        val own = engine.execute(ActionMessage("u4", "openUrl", url = "https://example.com/x"), fixture.resolver)
+        assertFalse(own.ok)
+        assertEquals(BridgeActionCodes.OWN_APP_REFUSED, own.code)
+
+        launcher.openUrlResult = BridgeAppResult.FAILED
+        val failed = engine.execute(ActionMessage("u5", "openUrl", url = "https://example.com/x"), fixture.resolver)
+        assertFalse(failed.ok)
+        assertEquals(BridgeActionCodes.FAILED, failed.code)
+
+        // Defense in depth: a URL that bypassed wire validation never reaches the launcher.
+        val before = launcher.openedUrls.size
+        for (bad in listOf("javascript:alert(1)", "http://user:pass@example.com", "file:///sdcard/x")) {
+            val refused = engine.execute(ActionMessage("bad", "openUrl", url = bad), fixture.resolver)
+            assertFalse(refused.ok)
+            assertEquals(BridgeActionCodes.INVALID_URL, refused.code)
+        }
+        assertEquals(before, launcher.openedUrls.size)
+    }
+
+    @Test
+    fun notificationShadeMapsModesAndUnsupportedBelowApi31() {
+        val windows = FakeWindowSource(defaultWindows())
+        val launcher = FakeAppLauncher()
+        val fixture = ResolverFixture().also { it.commit(windows.windows) }
+        val engine = BridgeActionEngine(windows, appLauncher = launcher)
+
+        val open = engine.execute(ActionMessage("n1", "notificationShade", mode = "open"), fixture.resolver)
+        assertTrue("shade open failed: ${open.error}", open.ok)
+        val dismiss = engine.execute(ActionMessage("n2", "notificationShade", mode = "dismiss"), fixture.resolver)
+        assertTrue("shade dismiss failed: ${dismiss.error}", dismiss.ok)
+        assertEquals(listOf("open", "dismiss"), launcher.shadeModes)
+
+        launcher.shadeResult = BridgeAppResult.UNSUPPORTED
+        val unsupported = engine.execute(ActionMessage("n3", "notificationShade", mode = "dismiss"), fixture.resolver)
+        assertFalse(unsupported.ok)
+        assertEquals(BridgeActionCodes.UNSUPPORTED, unsupported.code)
+        assertTrue(
+            "the unsupported message must name the API floor: ${unsupported.error}",
+            unsupported.error?.contains("Android 12") == true,
+        )
+
+        launcher.shadeResult = BridgeAppResult.FAILED
+        val failed = engine.execute(ActionMessage("n4", "notificationShade", mode = "open"), fixture.resolver)
+        assertFalse(failed.ok)
+        assertEquals(BridgeActionCodes.FAILED, failed.code)
+
+        val before = launcher.shadeModes.size
+        val invalidMode = engine.execute(ActionMessage("n5", "notificationShade", mode = "close"), fixture.resolver)
+        assertFalse(invalidMode.ok)
+        assertEquals("invalid modes must not reach the launcher", before, launcher.shadeModes.size)
+    }
+
+    @Test
+    fun imeActionMapsFocusedEditorOutcomes() {
+        val windows = FakeWindowSource(defaultWindows())
+        val fixture = ResolverFixture().also { it.commit(windows.windows) }
+        val engine = BridgeActionEngine(windows)
+
+        windows.imeResult = BridgeImeResult.DONE
+        val done = engine.execute(ActionMessage("i1", "imeAction"), fixture.resolver)
+        assertTrue("imeAction failed: ${done.error}", done.ok)
+        assertEquals(1, windows.imeCalls)
+
+        windows.imeResult = BridgeImeResult.NO_TARGET
+        val noTarget = engine.execute(ActionMessage("i2", "imeAction"), fixture.resolver)
+        assertFalse(noTarget.ok)
+        assertEquals(BridgeActionCodes.NO_IME_TARGET, noTarget.code)
+        assertTrue(noTarget.error?.contains("focused editable") == true)
+
+        windows.imeResult = BridgeImeResult.UNSUPPORTED
+        val unsupported = engine.execute(ActionMessage("i3", "imeAction"), fixture.resolver)
+        assertFalse(unsupported.ok)
+        assertEquals(BridgeActionCodes.UNSUPPORTED, unsupported.code)
+        assertTrue(unsupported.error?.contains("Android 11") == true)
+
+        windows.imeResult = BridgeImeResult.FAILED
+        val failed = engine.execute(ActionMessage("i4", "imeAction"), fixture.resolver)
+        assertFalse(failed.ok)
+        assertEquals(BridgeActionCodes.FAILED, failed.code)
+        assertEquals(4, windows.imeCalls)
+    }
 }

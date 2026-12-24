@@ -12,9 +12,8 @@ package org.clopsie.app.agentbridge
  *
  * Failure codes come from the closed contract enum in
  * `docs/contracts/agent-bridge-v1.md` (see [BridgeActionCodes]); design-only
- * codes such as `not_actionable`, `out_of_bounds`, `unsupported`,
- * `permission_denied` and `timeout` degrade to `failed` with a human-readable
- * `error` message, exactly as the contract requires for unknown codes.
+ * codes such as `not_actionable`, `out_of_bounds`, `permission_denied` and
+ * `timeout` degrade to `failed` with a human-readable `error` message.
  */
 
 /** Node actions the window source performs on a live node found by merged-tree path. */
@@ -48,6 +47,31 @@ enum class BridgeNodeOpResult {
 
 /** Result of locating the currently focused editable node for `type` without a ref. */
 enum class BridgeFocusedTarget { NONE, EDITABLE, PASSWORD }
+
+/** Result of the v1.2 imeAction on the focused editor's configured IME action. */
+enum class BridgeImeResult { DONE, NO_TARGET, UNSUPPORTED, FAILED }
+
+/** Framework-free outcomes of the v1.2 launchApp, openUrl, and notificationShade seam. */
+enum class BridgeAppResult {
+    OK,
+    APP_NOT_FOUND,
+    NOT_LAUNCHABLE,
+    INVALID_URL,
+    NO_HANDLER,
+    OWN_APP_REFUSED,
+    UNSUPPORTED,
+    FAILED,
+}
+
+/**
+ * Android seam for v1.2 platform actions. The real implementation is
+ * `AndroidAppLauncher`; pure-JVM tests supply a fake.
+ */
+interface BridgeAppLauncher {
+    fun launchApp(packageName: String): BridgeAppResult
+    fun openUrl(url: String): BridgeAppResult
+    fun notificationShade(mode: String): BridgeAppResult
+}
 
 enum class BridgeGlobalAction { BACK, HOME, RECENTS }
 
@@ -83,6 +107,9 @@ interface BridgeWindowSource {
 
     fun focusedEditableTarget(): BridgeFocusedTarget
     fun performFocusedSetText(text: String): BridgeNodeOpResult
+
+    /** Sends the focused editable node's configured IME action (ACTION_IME_ENTER, API 30+). */
+    fun performImeEnter(): BridgeImeResult
 
     /** Scroll from the deepest node containing the anchor, walking up to the first scrollable ancestor. */
     fun performScrollFromPoint(x: Int, y: Int, op: BridgeNodeOp): BridgeNodeOpResult
@@ -133,6 +160,12 @@ object BridgeActionCodes {
     const val LOCKED = "locked"
     const val BUSY = "busy"
     const val FAILED = "failed"
+    const val APP_NOT_FOUND = "app_not_found"
+    const val NOT_LAUNCHABLE = "not_launchable"
+    const val INVALID_URL = "invalid_url"
+    const val NO_HANDLER = "no_handler"
+    const val NO_IME_TARGET = "no_ime_target"
+    const val UNSUPPORTED = "unsupported"
 }
 
 data class BridgeActionOutcome(
@@ -160,6 +193,8 @@ class BridgeActionEngine(
     private val maxDurationMs: Int = DEFAULT_MAX_DURATION_MS,
     /** Denylist of packages where actions are refused; the runtime passes [SENSITIVE_PACKAGES]. */
     private val sensitivePackages: Set<String> = emptySet(),
+    /** v1.2 platform action seam; null in pure-JVM callers that do not exercise those actions. */
+    private val appLauncher: BridgeAppLauncher? = null,
 ) {
     fun execute(action: ActionMessage, resolver: BridgeRefResolver): BridgeActionOutcome {
         // Global protection checks come first: they answer with the specific
@@ -218,6 +253,10 @@ class BridgeActionEngine(
             "scroll" -> scroll(action, resolver, screen)
             "focus" -> focus(action, resolver)
             "back", "home", "recents" -> global(action)
+            "launchApp" -> launchApp(action)
+            "openUrl" -> openUrl(action)
+            "notificationShade" -> notificationShade(action)
+            "imeAction" -> imeAction()
             else -> BridgeActionOutcome.fail("unsupported action \"${action.action}\"")
         }
     }
@@ -586,6 +625,105 @@ class BridgeActionEngine(
         } else {
             BridgeActionOutcome.fail("global action ${action.action} failed")
         }
+    }
+
+    // ------------------------------------------------------------------
+    // v1.2 actions (design section 3)
+    // ------------------------------------------------------------------
+
+    private fun launchApp(action: ActionMessage): BridgeActionOutcome {
+        val packageName = action.packageName
+            ?: return BridgeActionOutcome.fail("launchApp requires package")
+        if (!BridgeLaunchPolicy.isValidPackageName(packageName)) {
+            return BridgeActionOutcome.fail("launchApp package must be a dotted Android package name")
+        }
+        if (packageName == ownPackage) {
+            return BridgeActionOutcome.fail(
+                "Clopsie is the target package; the bridge never launches its own app",
+                BridgeActionCodes.OWN_APP_REFUSED,
+            )
+        }
+        val launcher = appLauncher
+            ?: return BridgeActionOutcome.fail("the app launcher is unavailable")
+        return mapLaunchResult(
+            launcher.launchApp(packageName),
+            unsupportedMessage = "launching an app requires a newer Android version",
+        )
+    }
+
+    private fun openUrl(action: ActionMessage): BridgeActionOutcome {
+        val rawUrl = action.url ?: return BridgeActionOutcome.fail("openUrl requires url")
+        val canonicalUrl = BridgeLaunchPolicy.validateUrl(rawUrl)
+            ?: return BridgeActionOutcome.fail(
+                "url must be an absolute http or https URL with a host and no credentials, " +
+                    "whitespace, control characters, or backslash",
+                BridgeActionCodes.INVALID_URL,
+            )
+        val launcher = appLauncher
+            ?: return BridgeActionOutcome.fail("the app launcher is unavailable")
+        return mapLaunchResult(
+            launcher.openUrl(canonicalUrl),
+            unsupportedMessage = "opening a URL requires a newer Android version",
+        )
+    }
+
+    private fun notificationShade(action: ActionMessage): BridgeActionOutcome {
+        val mode = action.mode ?: return BridgeActionOutcome.fail("notificationShade requires mode")
+        if (!BridgeLaunchPolicy.isValidShadeMode(mode)) {
+            return BridgeActionOutcome.fail("notificationShade mode must be open or dismiss")
+        }
+        val launcher = appLauncher
+            ?: return BridgeActionOutcome.fail("the app launcher is unavailable")
+        return mapLaunchResult(
+            launcher.notificationShade(mode),
+            unsupportedMessage = "dismissing the notification shade requires Android 12 or newer",
+        )
+    }
+
+    private fun imeAction(): BridgeActionOutcome {
+        val result = try {
+            windows.performImeEnter()
+        } catch (_: Exception) {
+            BridgeImeResult.FAILED
+        }
+        return when (result) {
+            BridgeImeResult.DONE -> BridgeActionOutcome.ok()
+            BridgeImeResult.NO_TARGET -> BridgeActionOutcome.fail(
+                "no focused editable field",
+                BridgeActionCodes.NO_IME_TARGET,
+            )
+            BridgeImeResult.UNSUPPORTED -> BridgeActionOutcome.fail(
+                "imeAction requires Android 11 or newer",
+                BridgeActionCodes.UNSUPPORTED,
+            )
+            BridgeImeResult.FAILED -> BridgeActionOutcome.fail("the IME action failed")
+        }
+    }
+
+    private fun mapLaunchResult(result: BridgeAppResult, unsupportedMessage: String): BridgeActionOutcome = when (result) {
+        BridgeAppResult.OK -> BridgeActionOutcome.ok()
+        BridgeAppResult.APP_NOT_FOUND -> BridgeActionOutcome.fail(
+            "the target package is not installed or not visible to Clopsie",
+            BridgeActionCodes.APP_NOT_FOUND,
+        )
+        BridgeAppResult.NOT_LAUNCHABLE -> BridgeActionOutcome.fail(
+            "the target package has no launchable MAIN/LAUNCHER activity",
+            BridgeActionCodes.NOT_LAUNCHABLE,
+        )
+        BridgeAppResult.INVALID_URL -> BridgeActionOutcome.fail(
+            "the platform URI parser rejected the URL",
+            BridgeActionCodes.INVALID_URL,
+        )
+        BridgeAppResult.NO_HANDLER -> BridgeActionOutcome.fail(
+            "no app can open the URL",
+            BridgeActionCodes.NO_HANDLER,
+        )
+        BridgeAppResult.OWN_APP_REFUSED -> BridgeActionOutcome.fail(
+            "Clopsie is the resolved target; the bridge refuses its own app",
+            BridgeActionCodes.OWN_APP_REFUSED,
+        )
+        BridgeAppResult.UNSUPPORTED -> BridgeActionOutcome.fail(unsupportedMessage, BridgeActionCodes.UNSUPPORTED)
+        BridgeAppResult.FAILED -> BridgeActionOutcome.fail("the platform action failed")
     }
 
     companion object {
