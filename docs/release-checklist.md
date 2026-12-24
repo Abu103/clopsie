@@ -2,7 +2,7 @@
 
 This checklist walks one Clopsie release from a green `main` to a published GitHub Release, and describes how to roll back. It is the process companion to [`BUILD.md`](../BUILD.md), which documents how the builds work.
 
-Current release line: `0.1.0` (Android `versionName` and Windows CLI `VERSION`). Tag pattern: `clopsie-vX.Y.Z`.
+Current release line: `0.1.0` (Android `versionName` and Windows CLI `VERSION`). Tag pattern: `clopsie-vX.Y.Z`. Developer previews use a suffix tag such as `clopsie-v0.1.0-dev.1` (see step 8).
 
 ## At a glance
 
@@ -69,7 +69,7 @@ gh run download <run-id> --repo Abu103/clopsie -n clopsie-windows-cli -D artifac
 
 | Artifact | Expected contents |
 | --- | --- |
-| `clopsie-android-debug` | `clopsie-android-0.1.0-debug.apk`, `clopsie-android-0.1.0-debug.apk.sha256`, `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md` |
+| `clopsie-android-debug` | `clopsie-android-0.1.0-debug.apk`, `clopsie-android-0.1.0-debug.apk.sha256`, `setup-dev.ps1`, `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md` |
 | `clopsie-windows-cli` | `clopsie-windows-x64.zip`, `clopsie-windows-x64.zip.sha256` |
 | Inside the CLI zip | `clopsie-windows-x64.exe`, `clopsie-windows-x64.exe.sha256`, `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, `README.md` |
 
@@ -100,7 +100,7 @@ sha256sum -c clopsie-windows-x64.zip.sha256
 ```
 
 - [ ] Each computed hash equals the value in its `.sha256` file (case-insensitive hex).
-- [ ] Repeat the check on the files attached to the GitHub Release after publishing; the release adds `SHA256SUMS` for the `.apk` and `.zip`.
+- [ ] Repeat the check on the files attached to the GitHub Release after publishing; the release adds `SHA256SUMS` for the `.apk`, `.zip`, and `setup-dev.ps1`.
 
 ## 5. Windows CLI smoke test
 
@@ -184,6 +184,8 @@ The APK built by CI is debug-signed and is suitable for testing only. Decide bef
 - [ ] **Release-signed**: requires a release keystore stored only in GitHub Actions secrets and a workflow change by the parent owner (`android` job signing config, key alias and password secrets). Never commit a keystore or password; the readiness gate fails if `*.jks` or `*.keystore` is tracked.
 - [ ] After a signed build, verify the signer: `apksigner verify --print-certs clopsie-android-0.1.0-debug.apk` (or the release APK name).
 - [ ] An upgrade over an installed build must keep the same application id (`org.clopsie.app`) and signer; switching from debug to release signing requires an uninstall first.
+- [ ] Debug preview note for testers: GitHub-hosted runners generate a fresh debug keystore per run, so a new preview build can have a different signer than the previous one. Installers must uninstall `org.clopsie.app` first (which deletes app data) when `adb install -r` reports a signature mismatch. The preview installer script explains this in its error message.
+- [ ] The installer `setup-dev.ps1` is staged with the Android artifact and attached to the release, and the README "Developer preview (sideload)" commands point at the published tag and the `main` raw script path.
 
 Signing decision and reason: `________________`
 
@@ -198,11 +200,28 @@ git push origin clopsie-v0.1.0
 
 The `Build apps` workflow runs on the tag and its `release` job publishes the GitHub Release. Then verify:
 
-- [ ] Release assets include `clopsie-android-0.1.0-debug.apk`, `clopsie-windows-x64.zip`, both `.sha256` files, `SHA256SUMS`, `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.md`, plus GitHub source archives.
+- [ ] Release assets include `clopsie-android-0.1.0-debug.apk`, `clopsie-windows-x64.zip`, both `.sha256` files, `setup-dev.ps1`, `SHA256SUMS`, `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.md`, plus GitHub source archives.
 - [ ] `release/sbom.cdx.json` is attached to the release (or uploaded as a workflow artifact) and its SHA-256 matches the readiness output. If the workflow does not attach it yet, upload it manually: `gh release upload clopsie-v0.1.0 release/sbom.cdx.json`.
 - [ ] Download the release assets again and re-run the checksum check from step 4 against the release copies.
 - [ ] Release notes use the generated notes, contain no AI-assistance disclosure line, and state the signing decision from step 7.
 - [ ] Announce the version with the release URL and checksum note.
+
+### Developer preview tag (`clopsie-v0.1.0-dev.N`)
+
+Use this flow for the first sideload previews before any production release. Tag `clopsie-v0.1.0-dev.N` (for example `clopsie-v0.1.0-dev.1`):
+
+```sh
+git tag -a clopsie-v0.1.0-dev.1 -m "Clopsie 0.1.0 dev preview 1"
+git push origin clopsie-v0.1.0-dev.1
+```
+
+The `Build apps` workflow matches `clopsie-v*`, so the dev tag builds both apps and publishes a GitHub Release with `clopsie-android-0.1.0-debug.apk`, its `.sha256`, `setup-dev.ps1`, `clopsie-windows-x64.zip`, `SHA256SUMS`, and the license files. Before announcing the preview:
+
+- [ ] `powershell -ExecutionPolicy Bypass -File scripts/setup-dev.ps1 -Version clopsie-v0.1.0-dev.1 -DryRun` resolves the tag and lists the APK, checksum asset, and target device without installing; the one-liner `irm https://raw.githubusercontent.com/Abu103/clopsie/main/scripts/setup-dev.ps1 | iex` works once the tagged commit is on `main`.
+- [ ] Release notes state that this is a debug-signed developer preview, not production, not on the Play Store, with no auto-update and possible data loss, and point to the README "Developer preview (sideload)" section.
+- [ ] The release carries no keystore or secret, and `SHA256SUMS` covers the APK, CLI zip, and `setup-dev.ps1`.
+- [ ] A test device installs, launches, and records with the published APK. If a previous preview is installed and the signer changed, uninstall `org.clopsie.app` first.
+- [ ] Dev tags are never reused or moved; cut `clopsie-v0.1.0-dev.2` (or higher) for the next preview.
 
 ## 9. Rollback
 

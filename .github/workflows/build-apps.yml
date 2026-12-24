@@ -55,7 +55,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           cp android/app/build/outputs/apk/debug/app-debug.apk dist/clopsie-android-0.1.0-debug.apk
-          cp LICENSE NOTICE THIRD_PARTY_NOTICES.md dist/
+          cp LICENSE NOTICE THIRD_PARTY_NOTICES.md scripts/setup-dev.ps1 dist/
           cd dist
           sha256sum clopsie-android-0.1.0-debug.apk > clopsie-android-0.1.0-debug.apk.sha256
 
@@ -162,9 +162,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-assets
-          find artifacts -type f \( -name "*.apk" -o -name "*.zip" -o -name "*.sha256" -o -name "sbom.cdx.json" -o -name "LICENSE" -o -name "NOTICE" -o -name "THIRD_PARTY_NOTICES.md" \) -exec cp {} release-assets/ \;
+          find artifacts -type f \( -name "*.apk" -o -name "*.zip" -o -name "*.sha256" -o -name "sbom.cdx.json" -o -name "LICENSE" -o -name "NOTICE" -o -name "THIRD_PARTY_NOTICES.md" -o -name "setup-dev.ps1" \) -exec cp {} release-assets/ \;
           cd release-assets
-          sha256sum *.apk *.zip > SHA256SUMS
+          sha256sum *.apk *.zip setup-dev.ps1 > SHA256SUMS
           ls -la
 
       - name: Create release
