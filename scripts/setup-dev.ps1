@@ -171,9 +171,23 @@ param(
         return $found.Groups[1].Value.ToLowerInvariant()
     }
 
+    function Get-Sha256Hex([string]$FilePath) {
+        # Compute in .NET instead of Get-FileHash, which is not available in
+        # every Windows PowerShell 5.1 installation.
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $stream = [System.IO.File]::OpenRead($FilePath)
+        try {
+            $bytes = $sha.ComputeHash($stream)
+            return ([System.BitConverter]::ToString($bytes)).Replace('-', '').ToLowerInvariant()
+        } finally {
+            $stream.Dispose()
+            $sha.Dispose()
+        }
+    }
+
     function Assert-Sha256([string]$FilePath, [string]$ChecksumFile) {
         $expected = Get-ExpectedSha256 $ChecksumFile
-        $actual = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $actual = Get-Sha256Hex $FilePath
         if ($actual -ne $expected) {
             throw "SHA-256 mismatch for $(Split-Path -Leaf $FilePath): expected $expected, got $actual. Refusing to install."
         }
