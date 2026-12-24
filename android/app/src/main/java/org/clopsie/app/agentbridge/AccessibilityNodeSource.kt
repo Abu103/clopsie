@@ -37,8 +37,16 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class AccessibilityBridgeSensor(
     private val service: AccessibilityService,
-    private val ownPackage: String = BridgeActionEngine.DEFAULT_OWN_PACKAGE,
+    override val ownPackage: String = service.packageName,
 ) : BridgeSensor, BridgeWindowSource, BridgeFrameSource {
+
+    override val appLauncher: BridgeAppLauncher = AndroidAppLauncher(service, ownPackage)
+
+    /**
+     * Platform-gated v1.2 capabilities: launch-app, open-url and
+     * notification-shade always; ime-action only on API 30+.
+     */
+    override val capabilities: Set<String> = BridgeProtocol.v12CapabilitiesForApi(Build.VERSION.SDK_INT)
 
     private val sensorThread = HandlerThread("clopsie-bridge-sensor").apply { start() }
     private val sensorHandler = Handler(sensorThread.looper)
@@ -479,6 +487,36 @@ class AccessibilityBridgeSensor(
             BridgeNodeOpResult.FAILED
         } finally {
             recycle(found)
+        }
+    }
+
+    /**
+     * Sends the focused editable node's configured IME action with
+     * ACTION_IME_ENTER (API 30+). The field text is never read or written; a
+     * password editor is allowed because only the editor's own action runs.
+     */
+    override fun performImeEnter(): BridgeImeResult {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return BridgeImeResult.UNSUPPORTED
+        val found = findFirstLiveNode { node ->
+            readBool { node.isEditable } && (readBool { node.isFocused } || readBool { node.isAccessibilityFocused })
+        } ?: return BridgeImeResult.NO_TARGET
+        return try {
+            performImeEnterOn(found)
+        } finally {
+            recycle(found)
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun performImeEnterOn(node: AccessibilityNodeInfo): BridgeImeResult {
+        return try {
+            if (readBool { node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id) }) {
+                BridgeImeResult.DONE
+            } else {
+                BridgeImeResult.FAILED
+            }
+        } catch (_: Exception) {
+            BridgeImeResult.FAILED
         }
     }
 

@@ -18,7 +18,10 @@ import org.clopsie.app.core.asLong
 object BridgeValidation {
     private val PLATFORMS = setOf("android", "windows", "linux", "macos", "unknown")
     private val ACTION_NAMES =
-        setOf("tap", "longPress", "swipe", "type", "scroll", "focus", "back", "home", "recents")
+        setOf(
+            "tap", "longPress", "swipe", "type", "scroll", "focus", "back", "home", "recents",
+            "launchApp", "openUrl", "notificationShade", "imeAction",
+        )
     private val SCROLL_DIRECTIONS = setOf("forward", "backward", "left", "right")
     private val BASE64_PATTERN = Regex("^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$")
     private const val MAX_SCREENSHOT_BASE64_CHARS = ((BridgeProtocol.MAX_SCREENSHOT_BYTES + 2) / 3) * 4
@@ -330,12 +333,54 @@ object BridgeValidation {
 
     private fun validateAction(obj: JsonValue.Obj, capabilities: Set<String>): ActionMessage {
         val actionName = obj.stringField("action")
-        if ((actionName == "scroll" || actionName == "focus") && actionName !in capabilities) {
-            fail("action $actionName requires peer capability \"$actionName\"")
+        val requiredCapability = BridgeProtocol.requiredCapability(actionName)
+        if (requiredCapability != null && requiredCapability !in capabilities) {
+            fail("action $actionName requires peer capability \"$requiredCapability\"")
         }
-        if (actionName !in ACTION_NAMES) fail("action must be tap, longPress, swipe, type, scroll, focus, back, home, or recents")
+        if (actionName !in ACTION_NAMES) {
+            fail(
+                "action must be tap, longPress, swipe, type, scroll, focus, back, home, recents, " +
+                    "launchApp, openUrl, notificationShade, or imeAction",
+            )
+        }
         val id = requireId(obj.fields["id"], "id")
         when (actionName) {
+            "launchApp" -> {
+                obj.rejectUnknownKeys(setOf("type", "id", "action", "package"), "launchApp")
+                val packageValue = obj.fields["package"] as? JsonValue.Str
+                    ?: fail("launchApp requires a string package")
+                val packageName = packageValue.value
+                if (!BridgeLaunchPolicy.isValidPackageName(packageName)) {
+                    fail(
+                        "launchApp package must be a dotted Android package name of " +
+                            "1-${BridgeProtocol.MAX_LAUNCH_PACKAGE_CHARS} characters",
+                    )
+                }
+                return ActionMessage(id = id, action = actionName, packageName = packageName)
+            }
+            "openUrl" -> {
+                obj.rejectUnknownKeys(setOf("type", "id", "action", "url"), "openUrl")
+                val urlValue = obj.fields["url"] as? JsonValue.Str
+                    ?: fail("openUrl requires a string url")
+                val canonicalUrl = BridgeLaunchPolicy.validateUrl(urlValue.value)
+                    ?: fail(
+                        "openUrl url must be an absolute http or https URL with a host and no credentials, " +
+                            "whitespace, control characters, or backslash",
+                    )
+                return ActionMessage(id = id, action = actionName, url = canonicalUrl)
+            }
+            "notificationShade" -> {
+                obj.rejectUnknownKeys(setOf("type", "id", "action", "mode"), "notificationShade")
+                val mode = obj.stringField("mode")
+                if (!BridgeLaunchPolicy.isValidShadeMode(mode)) {
+                    fail("notificationShade mode must be open or dismiss")
+                }
+                return ActionMessage(id = id, action = actionName, mode = mode)
+            }
+            "imeAction" -> {
+                obj.rejectUnknownKeys(setOf("type", "id", "action"), "imeAction")
+                return ActionMessage(id = id, action = actionName)
+            }
             "tap", "longPress" -> {
                 val allowed = if (actionName == "longPress") {
                     setOf("type", "id", "action", "ref", "x", "y", "durationMs")

@@ -54,6 +54,15 @@ data class BridgeCounters(
 interface BridgeSensor {
     val windowSource: BridgeWindowSource
     val frameSource: BridgeFrameSource
+
+    /** v1.2 platform action seam (launchApp, openUrl, notificationShade). */
+    val appLauncher: BridgeAppLauncher
+
+    /** Real package name of this installed app (a `.proof` clone reports its own suffix). */
+    val ownPackage: String
+
+    /** Platform-gated v1.2 capabilities this sensor advertises (ime-action only on API 30+). */
+    val capabilities: Set<String>
 }
 
 /**
@@ -617,6 +626,12 @@ class BridgeRuntime(
         capabilities += "node-package"
         capabilities += "snapshot-truncated"
         capabilities += "action-error-code"
+        val sensorCapabilities = sensor?.capabilities ?: emptySet()
+        for (capability in sensorCapabilities) {
+            if (capability in BridgeProtocol.V1_2_CAPABILITIES && capability !in capabilities) {
+                capabilities += capability
+            }
+        }
         return capabilities
     }
 
@@ -855,7 +870,8 @@ class BridgeRuntime(
         if (!immediate && !shouldBuild) return
         if (!session.hasOutboundRoom()) return
 
-        val built = buildTree(currentSensor.windowSource)
+        val ownPackage = currentSensor.ownPackage
+        val built = buildTree(currentSensor.windowSource, ownPackage)
         if (built == null) {
             // A build that could not complete is skipped and replaced by the next build.
             synchronized(coalescer) { coalescer.onBuilt(now) }
@@ -868,7 +884,7 @@ class BridgeRuntime(
         var attempt = 0
         while (outcome == BridgePublishOutcome.OVERSIZE && attempt < MAX_OVERSIZE_ATTEMPTS) {
             attempt++
-            val smaller = rebuildSmaller(currentSensor.windowSource, tree, attempt) ?: break
+            val smaller = rebuildSmaller(currentSensor.windowSource, tree, attempt, ownPackage) ?: break
             tree = smaller
             outcome = session.publishTree(tree, now)
         }
@@ -894,7 +910,7 @@ class BridgeRuntime(
         }
     }
 
-    private fun buildTree(source: BridgeWindowSource): SnapshotTree? {
+    private fun buildTree(source: BridgeWindowSource, ownPackage: String): SnapshotTree? {
         val read = try {
             source.readWindows(SNAPSHOT_READ_BUDGET_MS)
         } catch (_: Exception) {
@@ -908,7 +924,7 @@ class BridgeRuntime(
             SnapshotBuilder.build(
                 windows,
                 source.screen(),
-                SnapshotOptions(ownPackage = OWN_PACKAGE, lockedSecure = source.isKeyguardLockedSecure()),
+                SnapshotOptions(ownPackage = ownPackage, lockedSecure = source.isKeyguardLockedSecure()),
             )
         } catch (_: Exception) {
             null
@@ -922,7 +938,12 @@ class BridgeRuntime(
      * a lower node cap so whole subtrees drop (prefix-closed) and `truncated`
      * reports it.
      */
-    private fun rebuildSmaller(source: BridgeWindowSource, previous: SnapshotTree, attempt: Int): SnapshotTree? {
+    private fun rebuildSmaller(
+        source: BridgeWindowSource,
+        previous: SnapshotTree,
+        attempt: Int,
+        ownPackage: String,
+    ): SnapshotTree? {
         if (attempt == 1) {
             return previous.copy(nodes = previous.nodes.map { it.copy(label = null, text = null) })
         }
@@ -943,7 +964,7 @@ class BridgeRuntime(
                 windows,
                 screen,
                 SnapshotOptions(
-                    ownPackage = OWN_PACKAGE,
+                    ownPackage = ownPackage,
                     nodeCap = cap,
                     lockedSecure = source.isKeyguardLockedSecure(),
                 ),
@@ -995,8 +1016,9 @@ class BridgeRuntime(
         val outcome = try {
             val engine = BridgeActionEngine(
                 currentSensor.windowSource,
-                ownPackage = OWN_PACKAGE,
+                ownPackage = currentSensor.ownPackage,
                 sensitivePackages = BridgeActionEngine.SENSITIVE_PACKAGES,
+                appLauncher = currentSensor.appLauncher,
             )
             engine.execute(pending.action, session)
         } catch (error: Exception) {
@@ -1268,7 +1290,6 @@ class BridgeRuntime(
     }
 
     companion object {
-        const val OWN_PACKAGE = "org.clopsie.app"
         private const val WORKER_TICK_MS = 20L
         private const val SNAPSHOT_READ_BUDGET_MS = 1_000L
         private const val MAX_OVERSIZE_ATTEMPTS = 5

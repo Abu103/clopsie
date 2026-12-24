@@ -52,6 +52,18 @@ object BridgeProtocol {
     const val MAX_FLAGS = 32
     const val MAX_FLAG_CHARS = 64
     const val MAX_PACKAGE_CHARS = 256
+
+    /** v1.2 launchApp package field bound (contract: 1-255 chars). */
+    const val MAX_LAUNCH_PACKAGE_CHARS = 255
+
+    /** v1.2 openUrl field bound (contract: 1-2048 chars). */
+    const val MAX_URL_CHARS = 2048
+
+    /** v1.2 imeAction is advertised only on API 30 and later. */
+    const val MIN_API_IME_ACTION = 30
+
+    /** v1.2 notificationShade dismiss is supported only on API 31 and later. */
+    const val MIN_API_DISMISS_SHADE = 31
     const val MAX_EVENT_NAME_CHARS = 128
     const val MAX_EVENT_DETAIL_BYTES = 8 * 1024
     const val MAX_ACTION_TEXT_BYTES = 16 * 1024
@@ -86,15 +98,44 @@ object BridgeProtocol {
     val V1_1_CAPABILITIES: List<String> =
         listOf("scroll", "focus", "capture-id", "node-package", "snapshot-truncated", "action-error-code")
 
+    /** v1.2 capability strings; the phone advertises the v1.2 actions it accepts. */
+    val V1_2_CAPABILITIES: List<String> =
+        listOf("launch-app", "open-url", "notification-shade", "ime-action")
+
     /** v1.1 capabilities that gate fields the PC can receive (advertised in the PC hello). */
     val V1_1_RECEIVE_CAPABILITIES: List<String> =
         listOf("capture-id", "node-package", "snapshot-truncated", "action-error-code")
 
     val ACTION_ERROR_CODES: List<String> =
-        listOf("stale_ref", "password_refused", "secure_window", "own_app_refused", "locked", "busy", "failed")
+        listOf(
+            "stale_ref", "password_refused", "secure_window", "own_app_refused", "locked", "busy", "failed",
+            // v1.2 action codes.
+            "app_not_found", "not_launchable", "invalid_url", "no_handler", "no_ime_target", "unsupported",
+        )
 
     /** Unknown codes degrade to `failed`, matching the PC contract. */
     fun normalizeActionErrorCode(value: String): String = if (value in ACTION_ERROR_CODES) value else "failed"
+
+    /** Phone capability a capability-gated action requires, or null for base v1 actions. */
+    fun requiredCapability(action: String): String? = when (action) {
+        "scroll" -> "scroll"
+        "focus" -> "focus"
+        "launchApp" -> "launch-app"
+        "openUrl" -> "open-url"
+        "notificationShade" -> "notification-shade"
+        "imeAction" -> "ime-action"
+        else -> null
+    }
+
+    /**
+     * Platform-gated v1.2 capabilities for a device at [apiLevel]: launch-app,
+     * open-url and notification-shade always; ime-action only on API 30+.
+     */
+    fun v12CapabilitiesForApi(apiLevel: Int): Set<String> {
+        val capabilities = linkedSetOf("launch-app", "open-url", "notification-shade")
+        if (apiLevel >= MIN_API_IME_ACTION) capabilities += "ime-action"
+        return capabilities
+    }
 }
 
 data class BridgeDevice(
@@ -218,7 +259,9 @@ data class CaptureMessage(val id: String) : BridgeMessage {
 /**
  * Wire action. For tap/longPress [x]/[y] are pixels; for swipe [x]/[x2] and
  * [y]/[y2] are the from/to pairs the wire encodes as `[from, to]`; scroll
- * requires [direction] and targets [ref] xor the ([x], [y]) anchor.
+ * requires [direction] and targets [ref] xor the ([x], [y]) anchor. v1.2:
+ * launchApp requires [packageName], openUrl requires [url], notificationShade
+ * requires [mode], and imeAction has no fields.
  */
 data class ActionMessage(
     val id: String,
@@ -231,6 +274,12 @@ data class ActionMessage(
     val text: String? = null,
     val durationMs: Int? = null,
     val direction: String? = null,
+    /** v1.2 launchApp target package. */
+    val packageName: String? = null,
+    /** v1.2 openUrl target with a lower-case scheme. */
+    val url: String? = null,
+    /** v1.2 notificationShade mode: open or dismiss. */
+    val mode: String? = null,
 ) : BridgeMessage {
     override val type: String get() = "action"
 }
@@ -404,6 +453,19 @@ object BridgeMessageEncoder {
                 }
                 if (message.action == "longPress") message.durationMs?.let { put("durationMs", it) }
             }
+            "launchApp" -> put(
+                "package",
+                message.packageName ?: throw BridgeProtocolException("launchApp action is missing package"),
+            )
+            "openUrl" -> put(
+                "url",
+                message.url ?: throw BridgeProtocolException("openUrl action is missing url"),
+            )
+            "notificationShade" -> put(
+                "mode",
+                message.mode ?: throw BridgeProtocolException("notificationShade action is missing mode"),
+            )
+            "imeAction" -> Unit
             else -> Unit
         }
     }
