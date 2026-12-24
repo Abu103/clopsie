@@ -339,6 +339,7 @@ describe("Eye MCP tools over the loopback mock bridge", () => {
     "eye_status",
     "eye_start",
     "eye_stop",
+    "phone_run",
   ];
 
   function textOf(result: McpToolResult): string {
