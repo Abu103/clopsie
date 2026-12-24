@@ -1,7 +1,7 @@
 /**
- * Issue #73 weak/full MCP profile: the 8-tool phone_* surface, the unchanged
- * 23-tool full surface, lifecycle composition, capability gating, and status
- * merging.
+ * Issue #73/#75 weak/full MCP profile: the 9-tool phone_* surface, the 24-tool
+ * full surface, lifecycle composition, capability gating, phone_run schema,
+ * and status merging.
  */
 import { afterEach, describe, expect, it } from "vitest";
 import { BridgeError } from "../src/errors.js";
@@ -28,9 +28,10 @@ const WEAK_TOOLS = [
   "phone_clip",
   "phone_status",
   "phone_disconnect",
+  "phone_run",
 ];
 
-const FULL_TOOL_COUNT = 23;
+const FULL_TOOL_COUNT = 24;
 
 const HIDDEN_FULL_TOOL_NAMES = [
   "bridge_devices",
@@ -142,13 +143,15 @@ function errorOf(result: McpToolResult): { code: string; hint?: string; reason?:
 }
 
 describe("Agent Bridge MCP profiles", () => {
-  it("defaults to the weak profile with exactly the 8 phone_* tools", async () => {
+  it("defaults to the weak profile with exactly the 9 phone_* tools", async () => {
     const fixture = await makeFixture();
     const server = new McpServer({ bridge: fixture.bridge, version: "0.1.0" });
     expect(server.profile).toBe("weak");
 
     const init = await initialize(server);
-    expect((init.result as { instructions: string }).instructions).toContain("phone_connect");
+    const instructions = (init.result as { instructions: string }).instructions;
+    expect(instructions).toContain("phone_connect");
+    expect(instructions).toContain("phone_run");
 
     const tools = await toolsOf(server);
     expect(tools.map((tool) => tool.name)).toEqual(WEAK_TOOLS);
@@ -173,14 +176,16 @@ describe("Agent Bridge MCP profiles", () => {
     }
   });
 
-  it("keeps the 23-tool full surface and extends eye_act with the v1.2 inputs", async () => {
+  it("keeps the 24-tool full surface and extends eye_act with the v1.2 inputs", async () => {
     const fixture = await makeFixture();
     const server = new McpServer({ bridge: fixture.bridge, version: "0.1.0", profile: "full" });
-    await initialize(server);
+    const init = await initialize(server);
+    expect((init.result as { instructions: string }).instructions).toContain("phone_run");
     const tools = await toolsOf(server);
     expect(tools).toHaveLength(FULL_TOOL_COUNT);
     expect(tools.map((tool) => tool.name)).toContain("eye_ask");
     expect(tools.map((tool) => tool.name)).toContain("eye_video");
+    expect(tools.map((tool) => tool.name)).toContain("phone_run");
 
     const eyeAct = tools.find((tool) => tool.name === "eye_act");
     expect(eyeAct).toBeDefined();
@@ -191,6 +196,37 @@ describe("Agent Bridge MCP profiles", () => {
     expect(properties.action.enum).toEqual(
       expect.arrayContaining(["launchApp", "openUrl", "notificationShade", "imeAction"]),
     );
+  });
+
+  it("exposes phone_run with the script schema in both weak and full profiles", async () => {
+    const fixture = await makeFixture();
+    for (const profile of ["weak", "full"] as const) {
+      const server = new McpServer({ bridge: fixture.bridge, version: "0.1.0", profile });
+      await initialize(server);
+      const tools = await toolsOf(server);
+      const phoneRun = tools.find((tool) => tool.name === "phone_run");
+      expect(phoneRun, `${profile} profile phone_run`).toBeDefined();
+      const tool = phoneRun as McpTool;
+      expect(tool.description).toMatch(/Maestro/i);
+      expect(tool.description).toMatch(/open/);
+      expect(tool.description).toMatch(/tap/);
+      expect(tool.description).toMatch(/type/);
+      expect(tool.description).toMatch(/wait/);
+      expect(tool.description).toMatch(/expect/);
+      expect(tool.inputSchema.type).toBe("object");
+      expect(tool.inputSchema.additionalProperties).toBe(false);
+      expect(tool.inputSchema.required).toEqual(["script"]);
+      const properties = tool.inputSchema.properties as Record<string, Record<string, unknown>>;
+      expect(properties.script).toMatchObject({ type: "string" });
+      expect(properties.device).toMatchObject({ type: "string" });
+      expect(properties.dryRun).toMatchObject({ type: "boolean" });
+      expect(properties.stopOnFailure).toMatchObject({ type: "boolean" });
+      expect(properties.maxSteps).toMatchObject({ type: "integer", minimum: 1, maximum: 50 });
+      if (profile === "weak") {
+        expectNoWeakLeaks(tool.description, "phone_run description");
+        expectNoWeakLeaks(JSON.stringify(tool.inputSchema), "phone_run schema");
+      }
+    }
   });
 
   it("parses the profile from the environment and fails startup on an invalid value", async () => {
