@@ -387,7 +387,11 @@ param(
         Write-Host "Open Clopsie from the app drawer. This is a debug-signed developer preview; re-run this script to update."
     } finally {
         if ($downloadDir -and (Test-Path -LiteralPath $downloadDir)) {
-            Remove-Item -LiteralPath $downloadDir -Recurse -Force -ErrorAction SilentlyContinue
+            try {
+                Remove-Item -LiteralPath $downloadDir -Recurse -Force -ErrorAction Stop
+            } catch {
+                # Temp cleanup is best effort; a locked temp file must not fail a successful install.
+            }
         }
     }
 } -Version $Version -ApkPath $ApkPath -Serial $Serial -DryRun:$DryRun
