@@ -25,7 +25,12 @@ class BridgeSessionLoopbackTest {
         }
     }
 
-    private class ActionPump(val host: RecordingHost, val windows: FakeWindowSource) {
+    private class ActionPump(
+        val host: RecordingHost,
+        val windows: FakeWindowSource,
+        val launcher: BridgeAppLauncher? = null,
+        val ownPackage: String = BridgeActionEngine.DEFAULT_OWN_PACKAGE,
+    ) {
         @Volatile
         var stopped = false
         val thread = Thread(
@@ -33,7 +38,7 @@ class BridgeSessionLoopbackTest {
                 while (!stopped) {
                     val item = host.actions.poll(50, TimeUnit.MILLISECONDS) ?: continue
                     val (session, action) = item
-                    val engine = BridgeActionEngine(windows)
+                    val engine = BridgeActionEngine(windows, ownPackage = ownPackage, appLauncher = launcher)
                     val outcome = engine.execute(action, session)
                     session.deliverActionResult(action.id, outcome.ok, outcome.error, outcome.code, 7L)
                 }
@@ -100,6 +105,7 @@ class BridgeSessionLoopbackTest {
                         "snapshot", "diff", "events", "screenshot", "actions",
                         "scroll", "focus", "capture-id", "node-package",
                         "snapshot-truncated", "action-error-code",
+                        "launch-app", "open-url", "notification-shade", "ime-action",
                     ),
                 ),
             )
@@ -787,6 +793,88 @@ class BridgeSessionLoopbackTest {
             val seqs = listOf(seqOf(fixture.pc.next()), seqOf(fixture.pc.next()))
             assertEquals(listOf(1L, 2L), seqs)
             assertTrue(fixture.pc.validationErrors.isEmpty())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun v12ActionsCrossTheLoopbackSessionAndReturnCodes() {
+        val clock = ClockBox()
+        val windows = FakeWindowSource()
+        val launcher = FakeAppLauncher()
+        val (fixture, host) = subscribedFixture(clock)
+        val pump = ActionPump(host, windows, launcher)
+        try {
+            fun sendAndAwait(action: ActionMessage): ActionResultMessage {
+                clock.advance(150)
+                fixture.pc.send(action)
+                return fixture.pc.nextMatching { it is ActionResultMessage && it.id == action.id } as? ActionResultMessage
+                    ?: fail("missing action result ${action.id}")
+            }
+
+            val launched = sendAndAwait(ActionMessage("a4", "launchApp", packageName = "com.android.settings"))
+            assertTrue("launchApp failed: ${launched.error}", launched.ok)
+            assertEquals(listOf("com.android.settings"), launcher.launchedPackages)
+
+            val opened = sendAndAwait(ActionMessage("a5", "openUrl", url = "https://example.com/path?q=1"))
+            assertTrue("openUrl failed: ${opened.error}", opened.ok)
+            assertEquals(listOf("https://example.com/path?q=1"), launcher.openedUrls)
+
+            val shade = sendAndAwait(ActionMessage("a6", "notificationShade", mode = "open"))
+            assertTrue("notificationShade failed: ${shade.error}", shade.ok)
+            assertEquals(listOf("open"), launcher.shadeModes)
+
+            val ime = sendAndAwait(ActionMessage("a7", "imeAction"))
+            assertTrue("imeAction failed: ${ime.error}", ime.ok)
+            assertEquals(1, windows.imeCalls)
+
+            launcher.launchResult = BridgeAppResult.APP_NOT_FOUND
+            val missing = sendAndAwait(ActionMessage("a8", "launchApp", packageName = "com.missing.app"))
+            assertFalse(missing.ok)
+            assertEquals(BridgeActionCodes.APP_NOT_FOUND, missing.code)
+
+            launcher.openUrlResult = BridgeAppResult.NO_HANDLER
+            val noHandler = sendAndAwait(ActionMessage("a9", "openUrl", url = "https://example.com/x"))
+            assertFalse(noHandler.ok)
+            assertEquals(BridgeActionCodes.NO_HANDLER, noHandler.code)
+
+            launcher.shadeResult = BridgeAppResult.UNSUPPORTED
+            val unsupported = sendAndAwait(ActionMessage("a10", "notificationShade", mode = "dismiss"))
+            assertFalse(unsupported.ok)
+            assertEquals(BridgeActionCodes.UNSUPPORTED, unsupported.code)
+
+            windows.imeResult = BridgeImeResult.NO_TARGET
+            val noTarget = sendAndAwait(ActionMessage("a11", "imeAction"))
+            assertFalse(noTarget.ok)
+            assertEquals(BridgeActionCodes.NO_IME_TARGET, noTarget.code)
+
+            assertTrue("PC rejected frames: ${fixture.pc.validationErrors}", fixture.pc.validationErrors.isEmpty())
+        } finally {
+            pump.stop()
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun v12ActionNotAdvertisedByThePhoneIsAProtocolError() {
+        val advertised = PHONE_CAPABILITIES.filterNot { it == "ime-action" }
+        val fixture = SessionFixture(advertised = advertised)
+        try {
+            fixture.start()
+            fixture.exchangeHello()
+            fixture.pc.send(SubscribeMessage(includeScreenshots = false, maxFps = 5, maxEvents = 500))
+            assertTrue("subscribe was not accepted", waitUntil { fixture.host.subscribed.isNotEmpty() })
+
+            fixture.pc.send(ActionMessage("a1", "imeAction"))
+            val error = fixture.pc.nextMatching { it is ErrorMessage } as? ErrorMessage
+            assertEquals(BridgeErrorCodes.PROTOCOL_ERROR, error?.code)
+            assertTrue(
+                "the protocol error must name the capability: ${error?.message}",
+                error?.message?.contains("ime-action") == true,
+            )
+            assertTrue("session did not close", waitUntil { fixture.host.closed.contains(fixture.session) })
+            assertTrue("an unadvertised action must never reach the host", fixture.host.actions.isEmpty())
         } finally {
             fixture.close()
         }

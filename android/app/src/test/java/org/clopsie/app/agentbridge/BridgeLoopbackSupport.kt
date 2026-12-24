@@ -319,7 +319,10 @@ fun testPhoneDevice(id: String = "phone-device-id"): BridgeDevice = BridgeDevice
 )
 
 val PHONE_CAPABILITIES: List<String> = BridgeProtocol.BASE_CAPABILITIES +
-    listOf("scroll", "focus", "capture-id", "node-package", "snapshot-truncated", "action-error-code")
+    listOf(
+        "scroll", "focus", "capture-id", "node-package", "snapshot-truncated", "action-error-code",
+        "launch-app", "open-url", "notification-shade", "ime-action",
+    )
 
 /**
  * Fake window source with real tree semantics for path navigation, the scroll
@@ -372,6 +375,8 @@ class FakeWindowSource(
 
     var focusedTarget = BridgeFocusedTarget.NONE
     var focusedSetTextResult = BridgeNodeOpResult.DONE
+    var imeResult: BridgeImeResult = BridgeImeResult.DONE
+    var imeCalls = 0
     var scrollFromPointResult: BridgeNodeOpResult? = null
     var scrollFromFocusedResult: BridgeNodeOpResult? = null
 
@@ -428,6 +433,11 @@ class FakeWindowSource(
         BridgeFocusedTarget.NONE -> BridgeNodeOpResult.NOT_OFFERED
         BridgeFocusedTarget.PASSWORD -> BridgeNodeOpResult.PASSWORD
         BridgeFocusedTarget.EDITABLE -> focusedSetTextResult
+    }
+
+    override fun performImeEnter(): BridgeImeResult {
+        imeCalls++
+        return imeResult
     }
 
     override fun performScrollFromPoint(x: Int, y: Int, op: BridgeNodeOp): BridgeNodeOpResult {
@@ -629,11 +639,44 @@ fun pairedPeerFor(identity: LocalLinkIdentity, id: String = identity.deviceId, n
         fingerprint = identity.identity.fingerprint,
     )
 
-/** Sensor bundling the fake window and frame sources. */
+/** Fake v1.2 launcher seam recording every call and returning a scripted outcome. */
+class FakeAppLauncher : BridgeAppLauncher {
+    var launchResult: BridgeAppResult = BridgeAppResult.OK
+    var openUrlResult: BridgeAppResult = BridgeAppResult.OK
+    var shadeResult: BridgeAppResult = BridgeAppResult.OK
+    val launchedPackages = mutableListOf<String>()
+    val openedUrls = mutableListOf<String>()
+    val shadeModes = mutableListOf<String>()
+
+    override fun launchApp(packageName: String): BridgeAppResult {
+        launchedPackages += packageName
+        return launchResult
+    }
+
+    override fun openUrl(url: String): BridgeAppResult {
+        openedUrls += url
+        return openUrlResult
+    }
+
+    override fun notificationShade(mode: String): BridgeAppResult {
+        shadeModes += mode
+        return shadeResult
+    }
+}
+
+/** Sensor bundling the fake window, frame, and v1.2 app launcher seams. */
 class FakeSensor(
     override val windowSource: FakeWindowSource = FakeWindowSource(),
     override val frameSource: FakeFrameSource = FakeFrameSource(),
-) : BridgeSensor
+    override val appLauncher: FakeAppLauncher = FakeAppLauncher(),
+    override val ownPackage: String = BridgeActionEngine.DEFAULT_OWN_PACKAGE,
+    override val capabilities: Set<String> = DEFAULT_CAPABILITIES,
+) : BridgeSensor {
+    companion object {
+        val DEFAULT_CAPABILITIES: Set<String> =
+            BridgeProtocol.v12CapabilitiesForApi(BridgeProtocol.MIN_API_IME_ACTION)
+    }
+}
 
 /** An SSL context that presents no client certificate (the server must refuse the handshake). */
 object NoClientCertTls {

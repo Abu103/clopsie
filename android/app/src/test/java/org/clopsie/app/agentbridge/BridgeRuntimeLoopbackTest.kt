@@ -55,13 +55,18 @@ class BridgeRuntimeLoopbackTest {
         /** Existing tests model a peer the user already allowed; #60 tests pass false for default deny. */
         autoAllowControl: Boolean = true,
         auditMaxEntries: Int = InMemoryBridgeAudit.DEFAULT_MAX_ENTRIES,
+        /** Sensor-advertised v1.2 capabilities; omit ime-action to model Android below API 30. */
+        sensorCapabilities: Set<String> = FakeSensor.DEFAULT_CAPABILITIES,
+        sensorOwnPackage: String = BridgeActionEngine.DEFAULT_OWN_PACKAGE,
+        sensorLauncher: FakeAppLauncher = FakeAppLauncher(),
     ) {
         val phoneIdentity = testIdentity("phone")
         val pcIdentity = testIdentity("pc")
         val trust = FakeTrust(phoneIdentity)
         val windows = FakeWindowSource()
         val frames = frameSource
-        val sensor = FakeSensor(windows, frames)
+        val appLauncher = sensorLauncher
+        val sensor = FakeSensor(windows, frames, appLauncher, sensorOwnPackage, sensorCapabilities)
         val peer = pairedPeerFor(pcIdentity)
         val consent = InMemoryBridgeControlConsent()
         val audit = InMemoryBridgeAudit(auditMaxEntries)
@@ -1729,6 +1734,139 @@ class BridgeRuntimeLoopbackTest {
                 "cleared consent must be audited",
                 harness.runtime.actionAudit.value.any { it.action == "consent_revoked" },
             )
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun helloAdvertisesV12CapabilitiesFromTheSensor() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            val hello = harness.readMatching(client) { it is HelloMessage } as? HelloMessage
+            assertNotNull("phone hello", hello)
+            assertTrue(
+                "hello must include the sensor's v1.2 capabilities: ${hello!!.capabilities}",
+                hello.capabilities.containsAll(
+                    listOf("launch-app", "open-url", "notification-shade", "ime-action"),
+                ),
+            )
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun helloOmitsImeActionWhenTheSensorDoesNotAdvertiseIt() {
+        val harness = Harness(
+            sensorCapabilities = setOf("launch-app", "open-url", "notification-shade"),
+        )
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            val hello = harness.readMatching(client) { it is HelloMessage } as? HelloMessage
+            assertNotNull("phone hello", hello)
+            assertTrue(
+                "the always-on v1.2 capabilities remain: ${hello!!.capabilities}",
+                hello.capabilities.containsAll(listOf("launch-app", "open-url", "notification-shade")),
+            )
+            assertFalse("ime-action must be omitted below API 30: ${hello.capabilities}", "ime-action" in hello.capabilities)
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun v12ActionsRunThroughTheRuntimeWithTheSensorLauncherAndCodes() {
+        val harness = Harness(sensorOwnPackage = "org.clopsie.app.proof")
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            val connection = harness.connect()
+            client = connection
+            assertNotNull(harness.subscribe(connection))
+
+            fun sendAndAwait(action: ActionMessage): ActionResultMessage {
+                harness.now += 150
+                connection.send(action)
+                return harness.readMatching(connection) { it is ActionResultMessage && it.id == action.id }
+                    as? ActionResultMessage
+                    ?: throw AssertionError("missing action result ${action.id}")
+            }
+
+            val own = sendAndAwait(ActionMessage("own", "launchApp", packageName = "org.clopsie.app.proof"))
+            assertFalse(own.ok)
+            assertEquals(BridgeActionCodes.OWN_APP_REFUSED, own.code)
+            assertTrue("the launcher must not be called for the sensor's own package", harness.appLauncher.launchedPackages.isEmpty())
+
+            val launched = sendAndAwait(ActionMessage("launch", "launchApp", packageName = "com.android.settings"))
+            assertTrue("launchApp failed: ${launched.error}", launched.ok)
+            assertEquals(listOf("com.android.settings"), harness.appLauncher.launchedPackages)
+
+            harness.appLauncher.launchResult = BridgeAppResult.APP_NOT_FOUND
+            val missing = sendAndAwait(ActionMessage("missing", "launchApp", packageName = "com.missing.app"))
+            assertFalse(missing.ok)
+            assertEquals(BridgeActionCodes.APP_NOT_FOUND, missing.code)
+
+            harness.appLauncher.openUrlResult = BridgeAppResult.NO_HANDLER
+            val secretUrl = "https://example.com/secret?token=abc"
+            val noHandler = sendAndAwait(ActionMessage("url", "openUrl", url = secretUrl))
+            assertFalse(noHandler.ok)
+            assertEquals(BridgeActionCodes.NO_HANDLER, noHandler.code)
+            assertEquals(listOf(secretUrl), harness.appLauncher.openedUrls)
+
+            harness.appLauncher.shadeResult = BridgeAppResult.UNSUPPORTED
+            val shade = sendAndAwait(ActionMessage("shade", "notificationShade", mode = "dismiss"))
+            assertFalse(shade.ok)
+            assertEquals(BridgeActionCodes.UNSUPPORTED, shade.code)
+
+            harness.windows.imeResult = BridgeImeResult.NO_TARGET
+            val ime = sendAndAwait(ActionMessage("ime", "imeAction"))
+            assertFalse(ime.ok)
+            assertEquals(BridgeActionCodes.NO_IME_TARGET, ime.code)
+
+            val auditDump = harness.runtime.actionAudit.value.joinToString("\n") {
+                "${it.action}|${it.peer}|${it.result}|${it.code}"
+            }
+            assertTrue("openUrl must be audited by action name: $auditDump", auditDump.contains("openUrl|"))
+            assertFalse("the URL must never reach the audit: $auditDump", auditDump.contains("example.com"))
+            assertFalse("the URL path must never reach the audit: $auditDump", auditDump.contains("secret"))
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun imeActionIsRefusedWhenTheSensorDoesNotAdvertiseIt() {
+        val harness = Harness(
+            sensorCapabilities = setOf("launch-app", "open-url", "notification-shade"),
+        )
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.subscribe(client))
+            client.send(ActionMessage("ime", "imeAction"))
+            val error = harness.readMatching(client, 3_000) {
+                it is ErrorMessage && it.code == BridgeErrorCodes.PROTOCOL_ERROR
+            } as? ErrorMessage
+            assertNotNull("an unadvertised imeAction must be a protocol error", error)
+            assertTrue(
+                "the protocol error must name the capability: ${error!!.message}",
+                error.message.contains("ime-action"),
+            )
+            harness.assertClosed(client)
+            assertTrue(harness.appLauncher.launchedPackages.isEmpty())
+            assertTrue(harness.appLauncher.openedUrls.isEmpty())
+            assertTrue(harness.appLauncher.shadeModes.isEmpty())
         } finally {
             client?.close()
             harness.stop()
