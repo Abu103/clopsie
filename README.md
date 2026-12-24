@@ -4,6 +4,65 @@ Clopsie is a local-first, account-free screen recorder for Android and Windows 1
 
 Clopsie is a fork of [Clipy Local](https://github.com/clipy-recorder/clipy), licensed under Apache-2.0. Fork-specific work is also Apache-2.0. See `NOTICE` and `THIRD_PARTY_NOTICES.md`.
 
+## Developer preview (sideload)
+
+Clopsie has no Play Store release and no production release yet. A developer preview APK is published from `clopsie-v*` tags to [GitHub Releases](https://github.com/Abu103/clopsie/releases) together with its `.sha256` checksum, licenses, and the `setup-dev.ps1` installer.
+
+> **Disclaimer:** this is a debug-signed developer build, not production software. It is not on the Play Store, it has no auto-update, and reinstalling can lose data. Use a test device only. Clopsie has no telemetry, ads, or accounts; the app uses the network only for actions you start (AI requests, Link pairing/transfer, catalog refresh).
+
+### What works
+
+- Install and launch on Android 8.0+ (API 26) with the Material 3 Expressive UI and Material You dynamic color on Android 12+.
+- Record with MediaProjection consent, optional microphone, quality profiles, a stop notification, and an MP4 saved to `Movies/Clopsie`.
+- Library with duration, size, resolution, audio flag, SHA-256, share, AREC preview, and delete.
+- AI providers: bundled models.dev catalog (332 providers) searchable offline, editable provider/model/endpoint settings, Android Keystore API key storage, explicit connection test, and text/AREC analysis. Video is never uploaded.
+- Link screen with pairing, optional foreground Link service, and file/text offers over the Link v1 protocol.
+- Settings for appearance, dynamic color, reduced motion, default quality, interaction capture, About and notices, plus opt-in power-user tools (Shizuku/root recording backend, Agent Bridge) for advanced testing.
+
+### Known limits
+
+- **Debug signing changes between builds.** CI signs each debug APK with a fresh debug key, so updating an older install with `adb install -r` can fail with a signature mismatch. Uninstall `org.clopsie.app` first, which deletes app data (settings, stored API keys, Link pairings, library index).
+- **No updates, no store.** Re-run the install command to move to a newer preview. Crashes, resets, and feature changes are expected while `0.1.0` is in development.
+- **Link v1 is sender-initiated only** (see the limitation below). Android-to-PC Link pairing and transfer still need end-to-end verification on target hosts.
+- **Privileged recording** (Shizuku, Sui, or root) is silent, has no microphone track, and needs Shizuku/Sui running or root on the device. Interaction capture needs the accessibility service enabled and stores text changes as `[redacted]`.
+- **AI features** need your own provider API key and network access; nothing is sent until you tap test or analyze.
+- **Agent Bridge and power tools** are experimental and opt-in.
+
+### Install on Windows (one command)
+
+Requirements: Windows 10/11 with PowerShell 5.1 or newer, [Android SDK platform-tools](https://developer.android.com/tools/releases/platform-tools) (`adb`) on `PATH`, and an Android 8.0+ phone with USB debugging and "Install via USB" enabled. Connect the phone, unlock it, and accept the USB debugging prompt.
+
+No clone needed (downloads the installer from `main` and runs it):
+
+```powershell
+irm https://raw.githubusercontent.com/Abu103/clopsie/main/scripts/setup-dev.ps1 | iex
+```
+
+From a clone of this repository:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/setup-dev.ps1
+```
+
+The installer resolves the latest published `clopsie-v*` GitHub Release, downloads the APK and its `.sha256`, verifies the SHA-256 and stops on any mismatch, checks that `adb` exists and one device is ready, then runs `adb install -r`. It uses built-in PowerShell only, needs no GitHub token or secrets, and sends no telemetry.
+
+Available options when run with `-File`:
+
+| Option | Effect |
+| --- | --- |
+| `-Version <tag>` | Install a specific release tag, for example `clopsie-v0.1.0-dev.1`, `v0.1.0-dev.1`, or `0.1.0-dev.1`. Defaults to the latest `clopsie-v*` release. |
+| `-Serial <serial>` | Target one device from `adb devices` when several are connected. |
+| `-ApkPath <path>` | Install a local APK instead of downloading a release. The matching `<path>.sha256` must sit next to the APK. |
+| `-DryRun` | Print the release, checksum source, device, and adb command that would be used without downloading or installing. |
+
+If an update fails because the signing key changed, uninstall first (this deletes app data) and rerun:
+
+```powershell
+adb -s <serial> uninstall org.clopsie.app
+```
+
+The same GitHub Release also carries `clopsie-android-<version>-debug.apk`, its `.sha256`, `SHA256SUMS`, licenses, and the Windows CLI zip. See [docs/release-checklist.md](docs/release-checklist.md) for the release process.
+
 ## What is implemented
 
 ### Android app (`android/`)
