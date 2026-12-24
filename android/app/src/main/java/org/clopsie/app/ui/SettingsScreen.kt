@@ -30,18 +30,24 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.clopsie.app.AppGraph
 import org.clopsie.app.agentbridge.AgentBridgeService
 import org.clopsie.app.agentbridge.BridgeProtocol
 import org.clopsie.app.bridge.BridgeState
+import org.clopsie.app.core.Formats
 import org.clopsie.app.interactions.InteractionAccessibilityService
+import org.clopsie.app.link.sanitizeDisplayText
 import org.clopsie.app.ui.power.PowerPanelScreen
 import org.clopsie.app.privilege.BackendResolver
 import org.clopsie.app.privilege.RecordingBackendPreference
@@ -63,6 +69,10 @@ fun SettingsScreen(graph: AppGraph) {
     var showPowerPanel by rememberSaveable { mutableStateOf(false) }
     val bridgeState by graph.bridge.state.collectAsStateWithLifecycle()
     val agentBridgeState by graph.agentBridge.state.collectAsStateWithLifecycle()
+    val linkState by graph.link.state.collectAsStateWithLifecycle()
+    val pairedPeers = linkState.pairedPeers
+    val allowedControlFingerprints by graph.agentBridge.controlConsentAllowed.collectAsStateWithLifecycle()
+    val auditEntries by graph.agentBridge.actionAudit.collectAsStateWithLifecycle()
     if (showPowerPanel) {
         PowerPanelScreen(graph = graph, onBack = { showPowerPanel = false })
         return
@@ -377,7 +387,8 @@ fun SettingsScreen(graph: AppGraph) {
             SectionCard(
                 title = "Agent Bridge",
                 subtitle = "Remote control for AI agents over a pinned TLS connection that reuses Link pairing. " +
-                    "Independent of interaction capture; off by default.",
+                    "Independent of interaction capture; off by default. Each PC needs its own on-phone " +
+                    "remote-control consent; Link file and text transfer never need it.",
             ) {
                 SettingSwitchRow(
                     title = "Agent Bridge",
@@ -405,10 +416,11 @@ fun SettingsScreen(graph: AppGraph) {
                         }
                     },
                 )
+                val activePeer = agentBridgeState.controllingPeerName ?: agentBridgeState.connectedPeerName
                 val status = when {
                     !settings.agentBridgeEnabled -> "OFF" to PillTone.NEUTRAL
                     !accessibilityEnabled -> "NEEDS SYSTEM ACCESS" to PillTone.ERROR
-                    agentBridgeState.connectedPeerName != null -> "CONNECTED" to PillTone.PRIMARY
+                    activePeer != null -> "CONNECTED" to PillTone.PRIMARY
                     agentBridgeState.listening -> "LISTENING" to PillTone.PRIMARY
                     else -> "STOPPED" to PillTone.TERTIARY
                 }
@@ -430,11 +442,12 @@ fun SettingsScreen(graph: AppGraph) {
                             "No listener is running. Nothing leaves this phone."
                         !accessibilityEnabled ->
                             "Open Accessibility settings and turn on \"Clopsie interaction capture\"."
-                        agentBridgeState.connectedPeerName != null ->
-                            "Listening for a paired PC. Connected: ${agentBridgeState.connectedPeerName}."
+                        activePeer != null ->
+                            "Listening for a paired PC. Connected: $activePeer."
                         agentBridgeState.listening ->
-                            "Only paired PCs can connect on port ${BridgeProtocol.DEFAULT_PORT}. Passwords are " +
-                                "never typed by the bridge, and Clopsie excludes its own screen."
+                            "Only paired PCs allowed for remote control can connect on port " +
+                                "${BridgeProtocol.DEFAULT_PORT}. Passwords are never typed by the bridge, and " +
+                                "Clopsie excludes its own screen."
                         else ->
                             "The listener is starting or stopped. Toggle the switch off and on to retry."
                     },
@@ -483,6 +496,93 @@ fun SettingsScreen(graph: AppGraph) {
                         }
                     }
                 }
+                Text(
+                    text = "Remote control consent",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "Off by default. A Link pairing made for file or text transfer does not grant " +
+                        "remote control. Turning a peer on asks for confirmation in a dialog naming it; " +
+                        "turning it off closes its live bridge session immediately.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (pairedPeers.isEmpty()) {
+                    Text(
+                        text = "No paired PCs yet. Pair a PC in Link first; file and text transfer need no consent.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    pairedPeers.forEach { peer ->
+                        val allowed = peer.fingerprint in allowedControlFingerprints
+                        val safeName = sanitizeDisplayText(peer.name, maxCodePoints = 80).ifBlank { "Paired PC" }
+                        SettingSwitchRow(
+                            title = safeName,
+                            subtitle = "Pinned fp ${peer.fingerprint.take(16)}… · " +
+                                (if (allowed) "Allowed to control this phone" else "Not allowed (default off)"),
+                            checked = allowed,
+                            onCheckedChange = { checked ->
+                                bridgeMessage = null
+                                scope.launch {
+                                    withContext(Dispatchers.IO) {
+                                        if (checked) {
+                                            graph.agentBridge.requestControlConsent(peer.fingerprint)
+                                        } else {
+                                            graph.agentBridge.revokeControlConsent(peer.fingerprint)
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
+
+                Text(
+                    text = "Action audit",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "Bounded append-only record of timestamps, action, peer, and result/code. " +
+                        "Typed text, passwords, and node labels are never recorded.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (auditEntries.isEmpty()) {
+                    Text(
+                        text = "No audit entries yet.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        auditEntries.takeLast(20).reversed().forEach { entry ->
+                            val result = if (entry.code != null) "${entry.result} · ${entry.code}" else entry.result
+                            Text(
+                                text = "${Formats.localDateTime(entry.timestampMs)} · ${entry.action} · " +
+                                    "${entry.peer} · $result",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+                OutlinedButton(
+                    onClick = {
+                        bridgeMessage = null
+                        scope.launch {
+                            withContext(Dispatchers.IO) { graph.agentBridge.clearActionAudit() }
+                        }
+                    },
+                    enabled = auditEntries.isNotEmpty(),
+                    modifier = Modifier.testTag("bridge_audit_clear"),
+                ) {
+                    Text("Clear audit")
+                }
+
                 agentBridgeState.lastError?.let { error ->
                     Text(
                         text = error,

@@ -49,6 +49,10 @@ interface BridgeSessionFactory {
 class BridgeServer(
     private val trust: BridgeTrust,
     private val sessionFactory: BridgeSessionFactory,
+    /** Per-peer remote-control consent (issue #60): default deny, checked before any session exists. */
+    private val controlConsent: (String) -> Boolean,
+    /** Called when a paired peer is refused for missing consent so the phone can ask. */
+    private val onControlDenied: (PairedPeer) -> Unit,
     private val onListening: (Int) -> Unit,
     private val onLog: (String) -> Unit = {},
 ) {
@@ -224,6 +228,26 @@ class BridgeServer(
                             ErrorMessage(
                                 BridgeErrorCodes.UNPAIRED,
                                 "This PC is not paired with Clopsie Link; pair it before connecting the Agent Bridge.",
+                            ),
+                        ),
+                    )
+                } catch (_: IOException) {
+                    // The peer may already be gone; the close below still applies.
+                }
+                return
+            }
+            if (!controlConsent(remoteFingerprint)) {
+                // A Link pairing made for file/text transfer never grants remote
+                // control by itself (issue #60). Refuse before any hello/snapshot
+                // or action flows, tell the PC why, and let the phone ask the user.
+                onControlDenied(peer)
+                try {
+                    BridgeFrames.writeJsonFrame(
+                        socket.outputStream,
+                        BridgeMessageEncoder.encode(
+                            ErrorMessage(
+                                BridgeErrorCodes.CONTROL_NOT_ALLOWED,
+                                "Remote control is not allowed for this PC on this phone. Allow it on the phone first.",
                             ),
                         ),
                     )

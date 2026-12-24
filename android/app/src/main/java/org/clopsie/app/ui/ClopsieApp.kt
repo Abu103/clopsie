@@ -182,6 +182,12 @@ fun ClopsieApp(
         // Pairing can start from any tab (QR, manual, or a PC-initiated host
         // pairing), so the blocking SAS confirmation lives at the app root.
         LinkSasPrompt(graph.link)
+        // Remote-control consent (issue #60) also lives at the root so a PC
+        // refused for missing consent reaches the human on any tab. It yields
+        // while a pairing SAS confirmation is pending so the modals never stack.
+        if (linkState.pendingSasConfirmation == null) {
+            BridgeControlConsentPrompt(graph)
+        }
     }
 }
 

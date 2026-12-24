@@ -17,6 +17,7 @@ import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -44,9 +45,15 @@ class AgentBridgeService : Service() {
     @Volatile
     private var stopRequested = false
 
+    @Volatile
+    private var foregroundActive = false
+
+    private var stateCollector: Job? = null
+
     override fun onCreate() {
         super.onCreate()
         createChannel()
+        startStateCollector()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -54,8 +61,12 @@ class AgentBridgeService : Service() {
             stopRequested = true
             scope.launch {
                 try {
+                    // Stop ends live sessions and turns per-peer control consent
+                    // off, then stops the listener (issue #60).
+                    runtime.stopControl()
                     runtime.stopListening()
                 } finally {
+                    foregroundActive = false
                     // Always leave the foreground, even if stopping throws.
                     mainHandler.post {
                         try {
@@ -77,6 +88,7 @@ class AgentBridgeService : Service() {
         startForegroundCompat(
             buildNotification("Starting the Agent Bridge listener on port ${BridgeProtocol.DEFAULT_PORT}…"),
         )
+        foregroundActive = true
         // Start conditions, all required (design section 3.1).
         val graph = AppGraph.get(this)
         val settingEnabled = graph.settings.settings.value.agentBridgeEnabled
@@ -97,6 +109,7 @@ class AgentBridgeService : Service() {
             if (stopRequested) {
                 if (started) runtime.stopListening()
                 mainHandler.post {
+                    foregroundActive = false
                     try {
                         stopForeground(STOP_FOREGROUND_REMOVE)
                     } catch (_: Exception) {
@@ -110,6 +123,7 @@ class AgentBridgeService : Service() {
                 if (started && !stopRequested) {
                     notifyListening(runtime.notificationText())
                 } else {
+                    foregroundActive = false
                     try {
                         stopForeground(STOP_FOREGROUND_REMOVE)
                     } catch (_: Exception) {
@@ -131,6 +145,7 @@ class AgentBridgeService : Service() {
             }
         }
         mainHandler.post {
+            foregroundActive = false
             try {
                 stopForeground(STOP_FOREGROUND_REMOVE)
             } catch (_: Exception) {
@@ -144,6 +159,7 @@ class AgentBridgeService : Service() {
     @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
     override fun onTimeout(startId: Int, fgsType: Int) {
         stopRequested = true
+        foregroundActive = false
         thread(name = "clopsie-bridge-timeout-stop", isDaemon = true) {
             try {
                 runtime.stopListening()
@@ -163,6 +179,9 @@ class AgentBridgeService : Service() {
 
     override fun onDestroy() {
         stopRequested = true
+        foregroundActive = false
+        stateCollector?.cancel()
+        stateCollector = null
         // The service scope must not outlive the service: a pending start/stop
         // launch would keep running after onDestroy (issue #53, finding 7).
         scope.cancel()
@@ -178,6 +197,26 @@ class AgentBridgeService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    /**
+     * Keeps the persistent notification in sync with the controlling peer
+     * (issue #60): when a consented peer connects or subscribes, the title and
+     * text switch to the visible controlling indicator; when the session ends
+     * they return to the listening copy.
+     */
+    private fun startStateCollector() {
+        stateCollector = scope.launch {
+            runtime.state.collect { state ->
+                if (stopRequested || !foregroundActive) return@collect
+                if (state.listening || state.controllingPeerName != null) {
+                    val text = runtime.notificationText()
+                    mainHandler.post {
+                        if (!stopRequested && foregroundActive) notifyListening(text)
+                    }
+                }
+            }
+        }
+    }
+
     @SuppressLint("NotificationPermission")
     private fun notifyListening(text: String) {
         val manager = getSystemService(NotificationManager::class.java) ?: return
@@ -189,6 +228,7 @@ class AgentBridgeService : Service() {
     }
 
     private fun buildNotification(text: String): Notification {
+        val controllingPeer = runtime.state.value.controllingPeerName
         val contentIntent = PendingIntent.getActivity(
             this,
             0,
@@ -204,14 +244,14 @@ class AgentBridgeService : Service() {
         val detail = runtime.notificationDetail()
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_clopsie)
-            .setContentTitle("Clopsie Agent Bridge is listening")
+            .setContentTitle(BridgeNotificationPolicy.title(controllingPeer))
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(detail))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setContentIntent(contentIntent)
-            .addAction(0, "Stop", stopIntent)
+            .addAction(0, BridgeNotificationPolicy.actionLabel(controllingPeer), stopIntent)
             .build()
     }
 

@@ -52,6 +52,9 @@ class BridgeRuntimeLoopbackTest {
         separateMonotonicClock: Boolean = false,
         /** Frame source seam: `FakeFrameSource(supported = false)` models Android below 11. */
         frameSource: FakeFrameSource = FakeFrameSource(),
+        /** Existing tests model a peer the user already allowed; #60 tests pass false for default deny. */
+        autoAllowControl: Boolean = true,
+        auditMaxEntries: Int = InMemoryBridgeAudit.DEFAULT_MAX_ENTRIES,
     ) {
         val phoneIdentity = testIdentity("phone")
         val pcIdentity = testIdentity("pc")
@@ -60,6 +63,8 @@ class BridgeRuntimeLoopbackTest {
         val frames = frameSource
         val sensor = FakeSensor(windows, frames)
         val peer = pairedPeerFor(pcIdentity)
+        val consent = InMemoryBridgeControlConsent()
+        val audit = InMemoryBridgeAudit(auditMaxEntries)
 
         @Volatile
         var now = 1_000_000L
@@ -76,12 +81,15 @@ class BridgeRuntimeLoopbackTest {
             { now },
             teardownExecutor = teardown,
             monotonicClock = { if (separateMonotonicClock) monotonicNow else now },
+            consent = consent,
+            audit = audit,
         )
         var port = 0
             private set
 
         init {
             trust.pair(peer)
+            if (autoAllowControl) consent.setAllowed(peer.fingerprint, true)
         }
 
         fun start(): Int {
@@ -1416,6 +1424,313 @@ class BridgeRuntimeLoopbackTest {
                     // ignore
                 }
             }
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun pairedPeerWithoutControlConsentIsRefusedWithControlNotAllowed() {
+        // Issue #60: a Link pairing made for file/text transfer must not grant
+        // remote control by itself. Default is deny; the phone must answer
+        // `error control_not_allowed` before any hello/snapshot/action flows.
+        val harness = Harness(autoAllowControl = false)
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            val first = harness.readFrame(client)
+            val message = (first as? ClientRead.Message)?.message
+            assertTrue("expected error control_not_allowed, got $message", message is ErrorMessage)
+            assertEquals("control_not_allowed", (message as ErrorMessage).code)
+            harness.assertClosed(client)
+            assertNull("no session may be created without consent", harness.runtime.state.value.controllingPeerName)
+            assertNotNull(
+                "Link pairing must remain intact for file and text transfer",
+                harness.trust.pairedPeer(harness.peer.fingerprint),
+            )
+            // The on-phone dialog gets the peer name and fingerprint to ask about.
+            val pending = harness.runtime.state.value.pendingControlRequest
+            assertNotNull("a denied connection must raise the on-phone consent prompt", pending)
+            assertEquals(harness.peer.name, pending!!.peerName)
+            assertEquals(LinkCrypto.normalizeFingerprint(harness.peer.fingerprint), pending.fingerprint)
+            // The refusal is in the audit with no typed text or error payload.
+            val audit = harness.runtime.actionAudit.value
+            assertTrue(
+                "denied connection must be audited: $audit",
+                audit.any {
+                    it.action == "control_denied" &&
+                        it.peer == harness.peer.name &&
+                        it.result == "denied" &&
+                        it.code == "control_not_allowed"
+                },
+            )
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun grantingControlConsentAllowsControlWithoutRepairing() {
+        val harness = Harness(autoAllowControl = false)
+        var client: LinkConnection? = null
+        var second: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            val first = harness.readFrame(client)
+            assertEquals("control_not_allowed", ((first as? ClientRead.Message)?.message as? ErrorMessage)?.code)
+            harness.assertClosed(client)
+
+            harness.runtime.grantControlConsent(harness.peer.fingerprint)
+            assertTrue(harness.runtime.isControlAllowed(harness.peer.fingerprint))
+            assertNull("granting clears the prompt", harness.runtime.state.value.pendingControlRequest)
+
+            // Same Link pairing, no re-pair: control now works.
+            second = harness.connect()
+            val snapshot = harness.subscribe(second)
+            assertNotNull("granted peer gets a snapshot", snapshot)
+            assertEquals(harness.peer.name, harness.runtime.state.value.controllingPeerName)
+            val notification = harness.runtime.notificationText()
+            assertTrue("controlling notification names the peer: $notification", notification.contains(harness.peer.name))
+            assertTrue("controlling notification says controlling: $notification", notification.contains("controlling"))
+
+            harness.now += 150
+            second.send(ActionMessage("a1", "tap", x = 10, y = 10))
+            val result = harness.readMatching(second, 3_000) {
+                it is ActionResultMessage && it.id == "a1"
+            } as? ActionResultMessage
+            assertNotNull("granted peer action result", result)
+            assertTrue("granted peer action must run", result!!.ok)
+
+            val audit = harness.runtime.actionAudit.value
+            assertTrue("grant must be audited", audit.any { it.action == "consent_granted" && it.peer == harness.peer.name })
+            assertTrue(
+                "action must be audited with peer and result: $audit",
+                audit.any { it.action == "tap" && it.peer == harness.peer.name && it.result == "ok" },
+            )
+        } finally {
+            second?.close()
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun revokingControlConsentClosesLiveSessionImmediately() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        var second: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.subscribe(client))
+            assertTrue(harness.runtime.isControlAllowed(harness.peer.fingerprint))
+
+            harness.runtime.revokeControlConsent(harness.peer.fingerprint)
+            val error = harness.readMatching(client, 3_000) {
+                it is ErrorMessage && it.code == "control_not_allowed"
+            } as? ErrorMessage
+            assertNotNull("revocation must tell the peer control_not_allowed", error)
+            harness.assertClosed(client)
+            assertFalse(harness.runtime.isControlAllowed(harness.peer.fingerprint))
+            assertNull(harness.runtime.state.value.controllingPeerName)
+            assertTrue(
+                "revocation must be audited",
+                harness.runtime.actionAudit.value.any {
+                    it.action == "consent_revoked" && it.code == "control_not_allowed"
+                },
+            )
+
+            // Revoked means default deny again: a reconnect is refused.
+            second = harness.connect()
+            val first = harness.readFrame(second)
+            assertEquals("control_not_allowed", ((first as? ClientRead.Message)?.message as? ErrorMessage)?.code)
+            harness.assertClosed(second)
+        } finally {
+            second?.close()
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun stopControlEndsSessionAndTurnsConsentOff() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        var second: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.subscribe(client))
+            assertEquals(harness.peer.name, harness.runtime.state.value.controllingPeerName)
+
+            // The notification Stop action calls stopControl() then stops the listener.
+            harness.runtime.stopControl()
+            val error = harness.readMatching(client, 3_000) {
+                it is ErrorMessage && it.code == "control_not_allowed"
+            } as? ErrorMessage
+            assertNotNull("Stop must end the live session", error)
+            harness.assertClosed(client)
+            assertTrue("Stop turns control consent off", harness.runtime.controlConsentAllowed.value.isEmpty())
+            assertNull(harness.runtime.state.value.controllingPeerName)
+            val notification = harness.runtime.notificationText()
+            assertTrue("notification returns to listening: $notification", notification.contains("Listening"))
+            assertFalse("notification no longer says controlling: $notification", notification.contains("controlling"))
+            assertTrue(
+                "Stop must be audited",
+                harness.runtime.actionAudit.value.any {
+                    it.action == "control_stopped" && it.peer == harness.peer.name
+                },
+            )
+
+            second = harness.connect()
+            val first = harness.readFrame(second)
+            assertEquals("control_not_allowed", ((first as? ClientRead.Message)?.message as? ErrorMessage)?.code)
+            harness.assertClosed(second)
+        } finally {
+            second?.close()
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun typedActionTextAndPasswordValuesNeverReachTheAudit() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.subscribe(client))
+            val secret = "hunter2-super-secret"
+            harness.windows.focusedTarget = BridgeFocusedTarget.EDITABLE
+            harness.now += 150
+            client.send(ActionMessage("a1", "type", text = secret))
+            val typed = harness.readMatching(client, 3_000) {
+                it is ActionResultMessage && it.id == "a1"
+            } as? ActionResultMessage
+            assertNotNull("type result", typed)
+            assertTrue("type into editable succeeds: ${typed!!.error}", typed.ok)
+
+            harness.windows.focusedTarget = BridgeFocusedTarget.PASSWORD
+            harness.now += 150
+            client.send(ActionMessage("a2", "type", text = "pw-$secret"))
+            val refused = harness.readMatching(client, 3_000) {
+                it is ActionResultMessage && it.id == "a2"
+            } as? ActionResultMessage
+            assertNotNull("password type result", refused)
+            assertFalse("password type is refused", refused!!.ok)
+            assertEquals(BridgeActionCodes.PASSWORD_REFUSED, refused.code)
+
+            val entries = harness.runtime.actionAudit.value
+            assertTrue("type action audited", entries.any { it.action == "type" && it.result == "ok" })
+            assertTrue(
+                "password refusal audited by code",
+                entries.any { it.action == "type" && it.code == BridgeActionCodes.PASSWORD_REFUSED },
+            )
+            val dumped = entries.joinToString("\n") { "${it.action}|${it.peer}|${it.result}|${it.code}" }
+            assertFalse("typed text must never be audited", dumped.contains(secret))
+            assertFalse("password text must never be audited", dumped.contains("pw-$secret"))
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun actionRefusedBeforeSubscribeIsAuditedWithoutText() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.readMatching(client) { it is HelloMessage })
+            client.send(
+                HelloMessage(
+                    protocol = BridgeProtocol.VERSION,
+                    device = BridgeDevice(harness.pcIdentity.deviceId, "Test PC", "windows", "0.1.0"),
+                    capabilities = FakePc.PC_CAPABILITIES.toList(),
+                ),
+            )
+            val secret = "pre-subscribe-secret"
+            client.send(ActionMessage("a1", "type", text = secret))
+            val result = harness.readMatching(client, 3_000) {
+                it is ActionResultMessage && it.id == "a1"
+            } as? ActionResultMessage
+            assertNotNull(result)
+            assertFalse(result!!.ok)
+            assertEquals(BridgeActionCodes.BUSY, result.code)
+            val entries = harness.runtime.actionAudit.value
+            assertTrue(
+                "refused action must be audited: $entries",
+                entries.any {
+                    it.action == "type" &&
+                        it.peer == harness.peer.name &&
+                        it.result == "denied" &&
+                        it.code == BridgeActionCodes.BUSY
+                },
+            )
+            assertFalse(
+                "refused action text must never be audited",
+                entries.joinToString("\n") { "${it.action}|${it.peer}|${it.result}|${it.code}" }.contains(secret),
+            )
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun runtimeAuditIsBounded() {
+        val harness = Harness(auditMaxEntries = 3)
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.subscribe(client))
+            val stamps = mutableListOf<Long>()
+            repeat(5) { index ->
+                harness.now += 150
+                stamps.add(harness.now)
+                client.send(ActionMessage("a$index", "tap", x = 10, y = 10))
+                val result = harness.readMatching(client, 3_000) {
+                    it is ActionResultMessage && it.id == "a$index"
+                } as? ActionResultMessage
+                assertNotNull("action $index result", result)
+            }
+            val entries = harness.runtime.actionAudit.value
+            assertEquals(3, entries.size)
+            assertEquals(stamps.takeLast(3), entries.map { it.timestampMs })
+            assertTrue(entries.all { it.action == "tap" && it.peer == harness.peer.name && it.result == "ok" })
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun forgettingPeerAlsoClearsStoredConsent() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.subscribe(client))
+            assertTrue(harness.runtime.isControlAllowed(harness.peer.fingerprint))
+            harness.trust.forget(harness.peer.fingerprint)
+            harness.runtime.closePeerConnections(harness.peer.fingerprint)
+            harness.assertClosed(client)
+            assertFalse(
+                "forgetting a peer must clear its stored consent",
+                harness.runtime.isControlAllowed(harness.peer.fingerprint),
+            )
+            assertTrue(
+                "cleared consent must be audited",
+                harness.runtime.actionAudit.value.any { it.action == "consent_revoked" },
+            )
+        } finally {
+            client?.close()
             harness.stop()
         }
     }
