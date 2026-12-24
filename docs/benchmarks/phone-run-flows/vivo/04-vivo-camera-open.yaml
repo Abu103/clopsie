@@ -1,0 +1,7 @@
+appId: com.android.camera
+---
+- launchApp
+- extendedWaitUntil:
+    visible: "PhotoMode"
+    timeout: 8000
+- assertVisible: "PhotoMode"

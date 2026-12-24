@@ -1,0 +1,8 @@
+appId: com.vivo.calculator
+---
+- launchApp
+- extendedWaitUntil:
+    visible: "AC"
+    timeout: 8000
+- tapOn: "Scientific calculator"
+- assertVisible: "Exchange rate"
