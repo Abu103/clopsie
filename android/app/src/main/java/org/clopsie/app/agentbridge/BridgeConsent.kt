@@ -52,9 +52,20 @@ class InMemoryBridgeControlConsent(initial: Set<String> = emptySet()) : BridgeCo
 
 /**
  * Persisted per-fingerprint consent in app-private storage. Fails closed: a
- * missing, unreadable or corrupt file means no peer is allowed.
+ * missing, unreadable or corrupt file means no peer is allowed. Consent reads
+ * only the primary file and never keeps a backup, so a stale copy cannot
+ * restore a revoked grant. A revoke whose write fails clears the on-disk grant
+ * so a restart stays denied.
  */
-class BridgeConsentStore(private val file: File) : BridgeControlConsent {
+class BridgeConsentStore internal constructor(
+    private val file: File,
+    private val writeFile: (File, String) -> Unit,
+) : BridgeControlConsent {
+    constructor(file: File) : this(
+        file = file,
+        writeFile = { target, content -> AtomicFiles.writeAtomic(target, content, keepBackup = false) },
+    )
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val loadLock = Any()
 
@@ -89,22 +100,41 @@ class BridgeConsentStore(private val file: File) : BridgeControlConsent {
         val next = if (allowed) _allowed.value + normalized else _allowed.value - normalized
         if (next == _allowed.value) return
         _allowed.value = next
-        persist(next)
-    }
-
-    private fun persist(fingerprints: Set<String>) {
         try {
-            val array = jsonArr(fingerprints.sorted().map { jsonString(it) })
-            AtomicFiles.writeAtomic(file, Json.stringify(array, pretty = true))
+            persist(next)
         } catch (_: Exception) {
-            // Keep the in-memory decision usable for this session.
+            // Keep the in-memory decision. A failed revoke must also clear the
+            // on-disk grant so a restart cannot allow the revoked peer again.
+            if (!allowed) {
+                deleteQuietly(file)
+                deleteQuietly(AtomicFiles.backupFileFor(file))
+            }
         }
     }
 
-    private fun read(): Set<String> = try {
-        AtomicFiles.readWithBackup(file) { text -> parse(text) } ?: emptySet()
-    } catch (_: Exception) {
-        emptySet()
+    private fun persist(fingerprints: Set<String>) {
+        // Never keep a backup of consent: it could contain a revoked grant.
+        deleteQuietly(AtomicFiles.backupFileFor(file))
+        val array = jsonArr(fingerprints.sorted().map { jsonString(it) })
+        writeFile(file, Json.stringify(array, pretty = true))
+    }
+
+    private fun read(): Set<String> {
+        // Consent is primary-only; discard any stale backup instead of restoring it.
+        deleteQuietly(AtomicFiles.backupFileFor(file))
+        return try {
+            if (!file.isFile) emptySet() else parse(file.readText(Charsets.UTF_8))
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    private fun deleteQuietly(target: File) {
+        try {
+            target.delete()
+        } catch (_: Exception) {
+            // Best effort cleanup.
+        }
     }
 
     private fun parse(text: String): Set<String> {
