@@ -6,9 +6,9 @@ Clopsie is a fork of [Clipy Local](https://github.com/clipy-recorder/clipy), lic
 
 ## Developer preview (sideload)
 
-Clopsie has no Play Store release and no production release yet. A developer preview APK is published from `clopsie-v*` tags to [GitHub Releases](https://github.com/Abu103/clopsie/releases) together with its `.sha256` checksum, licenses, and the `setup-dev.ps1` installer.
+Clopsie has no Play Store release and no production release yet. A developer preview APK is published from `clopsie-v*` tags to [GitHub Releases](https://github.com/Abu103/clopsie/releases) together with its `.sha256` checksum, licenses, and the `setup-dev.ps1` installer. New releases are signed with the Clopsie release key.
 
-> **Disclaimer:** this is a debug-signed developer build, not production software. It is not on the Play Store, it has no auto-update, and reinstalling can lose data. Use a test device only. Clopsie has no telemetry, ads, or accounts; the app uses the network only for actions you start (AI requests, Link pairing/transfer, catalog refresh).
+> **Disclaimer:** this is a developer preview, not production software. It is not on the Play Store, it has no auto-update, and reinstalling can lose data. Use a test device only. Clopsie has no telemetry, ads, or accounts; the app uses the network only for actions you start (AI requests, Link pairing/transfer, catalog refresh).
 
 ### What works
 
@@ -21,7 +21,7 @@ Clopsie has no Play Store release and no production release yet. A developer pre
 
 ### Known limits
 
-- **Debug signing changes between builds.** CI signs each debug APK with a fresh debug key, so updating an older install with `adb install -r` can fail with a signature mismatch. Uninstall `org.clopsie.app` first, which deletes app data (settings, stored API keys, Link pairings, library index).
+- **One-time uninstall from `dev.2`.** `clopsie-v0.1.0-dev.2` and earlier previews were debug-signed, and debug signing changes between CI runs. Newer releases are signed with the Clopsie release key, so the first signed release cannot install over dev.2 with `adb install -r`. Uninstall `org.clopsie.app` once first, which deletes app data (settings, stored API keys, Link pairings, library index), then install the signed release. Later release-signed updates install over each other. The CI debug APK used for development is still debug-signed and may need its own uninstall first.
 - **No updates, no store.** Re-run the install command to move to a newer preview. Crashes, resets, and feature changes are expected while `0.1.0` is in development.
 - **Link v1 is sender-initiated only** (see the limitation below). Android-to-PC Link pairing and transfer still need end-to-end verification on target hosts.
 - **Privileged recording** (Shizuku, Sui, or root) is silent, has no microphone track, and needs Shizuku/Sui running or root on the device. Interaction capture needs the accessibility service enabled and stores text changes as `[redacted]`.
@@ -55,13 +55,15 @@ Available options when run with `-File`:
 | `-ApkPath <path>` | Install a local APK instead of downloading a release. The matching `<path>.sha256` must sit next to the APK. |
 | `-DryRun` | Print the release, checksum source, device, and adb command that would be used without downloading or installing. |
 
-If an update fails because the signing key changed, uninstall first (this deletes app data) and rerun:
+If you have `clopsie-v0.1.0-dev.2` or an older debug-signed preview installed, the first release-signed install fails with a signing key mismatch. Uninstall once (this deletes app data) and rerun the installer:
 
 ```powershell
 adb -s <serial> uninstall org.clopsie.app
 ```
 
-The same GitHub Release also carries `clopsie-android-<version>-debug.apk`, its `.sha256`, `SHA256SUMS`, licenses, and the Windows CLI zip. See [docs/release-checklist.md](docs/release-checklist.md) for the release process.
+After that, release-signed previews share one key and update in place with `adb install -r`.
+
+The same GitHub Release also carries `clopsie-android-<version>-release.apk`, its `.sha256`, `SHA256SUMS`, licenses, and the Windows CLI zip. See [docs/release-checklist.md](docs/release-checklist.md) for the release process.
 
 ## What is implemented
 
@@ -102,7 +104,7 @@ Protocol version 1 uses sender-initiated offers only. Android can push recording
 All compilation, tests, Android APK assembly, and Windows executable builds run in GitHub Actions. Do not run heavy Gradle or Bun builds on the development laptop.
 
 - **CI** (`ci.yml`): TypeScript build/typecheck/tests, license gate, workflow SHA-pin check, Android unit tests + lint + debug APK, Windows CLI compile + smoke test.
-- **Build apps** (`build-apps.yml`): manual workflow and `clopsie-v*` tags; uploads Android APK and Windows CLI zip with licenses and SHA-256; tag runs publish a GitHub Release.
+- **Build apps** (`build-apps.yml`): manual dispatch from `main` or `clopsie-v*` tags; signs the Android release APK with the `release` environment keystore, checks the APK is not debuggable and matches the pinned signer certificate, derives the versionCode from the tag, uploads Android and Windows CLI artifacts with licenses and SHA-256; manual runs publish nothing and tag runs publish a GitHub Release.
 - **Refresh models.dev catalog** (`refresh-catalog.yml`): weekly or manual validated refresh with rollback, regenerates the compact index for package + Android asset, and opens a PR only when data changes.
 
 See `BUILD.md` for details.

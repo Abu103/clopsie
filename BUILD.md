@@ -14,7 +14,7 @@ Runs on pushes to `main`, pull requests, and manual dispatch:
 
 ### Build apps (`build-apps.yml`)
 
-Manual dispatch or `clopsie-v*` tag. Runs the same Android and Windows CLI builds, uploads `clopsie-android-0.1.0-debug.apk` and `clopsie-windows-x64.zip` with licenses and SHA-256 checksums, and on a tag creates a GitHub Release with checksums and source.
+Manual dispatch from `main` or a `clopsie-v*` tag. The Android job builds the release variant (`assembleRelease`) in the `release` environment, signed with the release keystore from GitHub Actions secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`). It decodes the keystore to a temporary path, removes it in an `if: always()` step, verifies the APK is not debuggable and its signer matches `android/release-signing/certificate-sha256.txt`, then uploads `clopsie-android-0.1.0-release.apk` with its checksum, licenses, and `setup-dev.ps1`. The Windows CLI job uploads `clopsie-windows-x64.zip` with licenses and SHA-256. A manual dispatch builds and verifies artifacts but publishes no GitHub Release; a `clopsie-v*` tag creates a GitHub Release with checksums and source. Branch and pull request CI in `ci.yml` stays debug/benchmark only and needs no signing secrets.
 
 ### Refresh models.dev catalog (`refresh-catalog.yml`)
 
@@ -30,7 +30,17 @@ CI installs:
 - Android build-tools `36.0.0`
 - platform-tools
 
-The APK built by CI is debug-signed for testing. Release signing requires a keystore stored in GitHub Actions secrets; no keystore belongs in this repository. Android permissions declared: `INTERNET`, `ACCESS_NETWORK_STATE`, `RECORD_AUDIO`, `POST_NOTIFICATIONS`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MEDIA_PROJECTION`, `FOREGROUND_SERVICE_DATA_SYNC`.
+The debug APK built by `ci.yml` is debug-signed for testing and needs no secrets. Release builds from `build-apps.yml` use the release keystore stored only in the `release` GitHub Actions environment; no keystore belongs in this repository. Android permissions declared: `INTERNET`, `ACCESS_NETWORK_STATE`, `RECORD_AUDIO`, `POST_NOTIFICATIONS`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MEDIA_PROJECTION`, `FOREGROUND_SERVICE_DATA_SYNC`.
+
+`Build apps` derives the release versionCode from the tag with `scripts/release-version.mjs`:
+
+```text
+versionCode = MAJOR * 1_000_000 + MINOR * 10_000 + PATCH * 100 + stage
+```
+
+A final release uses `stage = 99`; `-dev.N` uses `stage = N` (1 to 98). For example `clopsie-v0.1.0-dev.3` maps to `10003`, `clopsie-v0.1.0` to `10099`, and `clopsie-v0.1.1-dev.1` to `10101`. Untagged manual builds default to versionCode `2`, above the published `dev.2` preview at versionCode `1`. Each release tag maps to a larger value than the previous preview.
+
+The pinned signer certificate SHA-256 lives at `android/release-signing/certificate-sha256.txt`. The workflow fails if the APK is debuggable, its versionCode differs from the tag-derived value, or its signer certificate does not match the pin.
 
 ## Windows CLI
 
@@ -77,9 +87,9 @@ pnpm run catalog:test
 ## Release checklist
 
 1. CI is green on `main`.
-2. Dispatch `Build apps` and download the Android and Windows CLI artifacts.
+2. Dispatch `Build apps` from `main` and download the signed Android release APK and Windows CLI artifacts. A dispatch publishes nothing.
 3. Verify SHA-256 sums against `SHA256SUMS` in the GitHub Release (and the per-artifact `.sha256` files in the workflow artifacts).
-4. Test the Windows executable on Windows 11 (`--version`, `--help`, `doctor`, `sources`, short recording, `ai` catalog commands, `link` commands) and install the APK on a physical Android device.
+4. Test the Windows executable on Windows 11 (`--version`, `--help`, `doctor`, `sources`, short recording, `ai` catalog commands, `link` commands) and install the release APK on a physical Android device. `clopsie-v0.1.0-dev.2` and earlier previews were debug-signed; uninstall `org.clopsie.app` once before the first release-signed install (this deletes app data).
 5. Tag `clopsie-vX.Y.Z` and let `Build apps` publish the release with licenses and source.
 
 ## Verification status
