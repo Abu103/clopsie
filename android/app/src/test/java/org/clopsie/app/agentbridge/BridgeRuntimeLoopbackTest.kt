@@ -54,6 +54,8 @@ class BridgeRuntimeLoopbackTest {
         frameSource: FakeFrameSource = FakeFrameSource(),
         /** Existing tests model a peer the user already allowed; #60 tests pass false for default deny. */
         autoAllowControl: Boolean = true,
+        /** Existing tests model an acknowledged misuse disclaimer; task 3 tests pass false for the default. */
+        autoAcknowledgeDisclaimer: Boolean = true,
         auditMaxEntries: Int = InMemoryBridgeAudit.DEFAULT_MAX_ENTRIES,
         /** Sensor-advertised v1.2 capabilities; omit ime-action to model Android below API 30. */
         sensorCapabilities: Set<String> = FakeSensor.DEFAULT_CAPABILITIES,
@@ -69,6 +71,7 @@ class BridgeRuntimeLoopbackTest {
         val sensor = FakeSensor(windows, frames, appLauncher, sensorOwnPackage, sensorCapabilities)
         val peer = pairedPeerFor(pcIdentity)
         val consent = InMemoryBridgeControlConsent()
+        val disclaimer = InMemoryBridgeDisclaimerAcknowledgement(autoAcknowledgeDisclaimer)
         val audit = InMemoryBridgeAudit(auditMaxEntries)
 
         @Volatile
@@ -88,6 +91,7 @@ class BridgeRuntimeLoopbackTest {
             monotonicClock = { if (separateMonotonicClock) monotonicNow else now },
             consent = consent,
             audit = audit,
+            disclaimer = disclaimer,
         )
         var port = 0
             private set
@@ -1592,6 +1596,103 @@ class BridgeRuntimeLoopbackTest {
             second = harness.connect()
             val first = harness.readFrame(second)
             assertEquals("control_not_allowed", ((first as? ClientRead.Message)?.message as? ErrorMessage)?.code)
+            harness.assertClosed(second)
+        } finally {
+            second?.close()
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun consentedPeerWithoutDisclaimerAcknowledgementIsRefused() {
+        val harness = Harness(autoAllowControl = true, autoAcknowledgeDisclaimer = false)
+        var client: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            val first = harness.readFrame(client)
+            val message = (first as? ClientRead.Message)?.message
+            assertTrue("expected error control_not_allowed, got $message", message is ErrorMessage)
+            assertEquals(BridgeErrorCodes.CONTROL_NOT_ALLOWED, (message as ErrorMessage).code)
+            harness.assertClosed(client)
+            assertNull("no control session may exist without the disclaimer", harness.runtime.state.value.controllingPeerName)
+            assertFalse(
+                "per-peer consent alone must not allow control without the disclaimer",
+                harness.runtime.isControlAllowed(harness.peer.fingerprint),
+            )
+            assertTrue(
+                "the stored per-peer consent remains, but is gated by the disclaimer",
+                harness.runtime.controlConsentAllowed.value.contains(LinkCrypto.normalizeFingerprint(harness.peer.fingerprint)),
+            )
+            assertNull(
+                "a missing disclaimer must not raise the per-peer consent prompt",
+                harness.runtime.state.value.pendingControlRequest,
+            )
+        } finally {
+            client?.close()
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun grantingControlConsentRequiresAcknowledgedDisclaimer() {
+        val harness = Harness(autoAllowControl = false, autoAcknowledgeDisclaimer = false)
+        try {
+            harness.start()
+            assertFalse(
+                "consent must not be granted before acknowledgement",
+                harness.runtime.grantControlConsent(harness.peer.fingerprint),
+            )
+            assertFalse(harness.runtime.isControlAllowed(harness.peer.fingerprint))
+            assertTrue(harness.runtime.controlConsentAllowed.value.isEmpty())
+            assertFalse(
+                "the consent prompt must not open before acknowledgement",
+                harness.runtime.requestControlConsent(harness.peer.fingerprint),
+            )
+            assertNull(harness.runtime.state.value.pendingControlRequest)
+
+            assertTrue("acknowledging the disclaimer succeeds", harness.runtime.acknowledgeDisclaimer())
+            assertTrue(harness.runtime.disclaimerAcknowledged.value)
+            assertTrue(
+                "consent can be granted after acknowledgement",
+                harness.runtime.grantControlConsent(harness.peer.fingerprint),
+            )
+            assertTrue(harness.runtime.isControlAllowed(harness.peer.fingerprint))
+        } finally {
+            harness.stop()
+        }
+    }
+
+    @Test
+    fun withdrawingDisclaimerClosesLiveSessionsImmediately() {
+        val harness = Harness()
+        var client: LinkConnection? = null
+        var second: LinkConnection? = null
+        try {
+            harness.start()
+            client = harness.connect()
+            assertNotNull(harness.subscribe(client))
+            assertEquals(harness.peer.name, harness.runtime.state.value.controllingPeerName)
+            assertTrue(harness.runtime.disclaimerAcknowledged.value)
+
+            harness.runtime.withdrawDisclaimer()
+            val error = harness.readMatching(client, 3_000) {
+                it is ErrorMessage && it.code == BridgeErrorCodes.CONTROL_NOT_ALLOWED
+            } as? ErrorMessage
+            assertNotNull("withdrawal must tell the peer control_not_allowed", error)
+            harness.assertClosed(client)
+            assertFalse(harness.runtime.disclaimerAcknowledged.value)
+            assertFalse(harness.runtime.isControlAllowed(harness.peer.fingerprint))
+            assertNull("the live session must be gone", harness.runtime.state.value.controllingPeerName)
+
+            // Reconnecting stays refused even though per-peer consent is still stored.
+            second = harness.connect()
+            val first = harness.readFrame(second)
+            assertEquals(
+                BridgeErrorCodes.CONTROL_NOT_ALLOWED,
+                ((first as? ClientRead.Message)?.message as? ErrorMessage)?.code,
+            )
             harness.assertClosed(second)
         } finally {
             second?.close()
