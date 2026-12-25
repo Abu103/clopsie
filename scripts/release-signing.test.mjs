@@ -192,6 +192,30 @@ test("Build apps signing job is release-only, uses the release environment, and 
   assert.doesNotMatch(workflow, /assembleDebug/);
 });
 
+test("Build apps runs Android unit tests and lint before the signed release build without signing secrets", () => {
+  const workflow = read(".github/workflows/build-apps.yml");
+  const steps = workflow.split(/\n(?=      - (?:name:|uses:))/);
+  const checkStep = steps.find(
+    (step) => /:app:testDebugUnitTest/.test(step) && /:app:lintDebug/.test(step),
+  );
+  assert.ok(checkStep, "expected one step running :app:testDebugUnitTest and :app:lintDebug");
+  const buildIndex = workflow.indexOf(":app:assembleRelease");
+  assert.ok(buildIndex !== -1, "expected an :app:assembleRelease step");
+  assert.ok(
+    workflow.indexOf(checkStep) < buildIndex,
+    "the Android test and lint step must run before :app:assembleRelease",
+  );
+  for (const secret of [
+    "secrets.ANDROID_KEYSTORE_BASE64",
+    "secrets.ANDROID_KEYSTORE_PASSWORD",
+    "secrets.ANDROID_KEY_ALIAS",
+    "secrets.ANDROID_KEY_PASSWORD",
+  ]) {
+    assert.ok(!checkStep.includes(secret), `test and lint step must not reference ${secret}`);
+  }
+  assert.doesNotMatch(checkStep, /secrets\./, "test and lint step must not reference any secrets");
+});
+
 test("Gradle derives versionCode from clopsieVersionCode with a bumped default and optional release signing", () => {
   const gradle = read("android/app/build.gradle.kts");
   const defaultMatch = gradle.match(/defaultVersionCode\s*=\s*(\d+)/);
