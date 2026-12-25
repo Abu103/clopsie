@@ -1372,7 +1372,11 @@ class BridgeRuntimeLoopbackTest {
     @Test
     fun consumerGateIsInertWhileTheSettingIsOff() {
         val trust = FakeTrust(testIdentity("phone"))
-        val runtime = BridgeRuntime(trust, FakeJpegEncoder { _, _ -> 100_000 })
+        val runtime = BridgeRuntime(
+            trust,
+            FakeJpegEncoder { _, _ -> 100_000 },
+            disclaimer = InMemoryBridgeDisclaimerAcknowledgement(true),
+        )
         val windows = FakeWindowSource()
         try {
             runtime.onSensorConnected(FakeSensor(windows, FakeFrameSource()))
