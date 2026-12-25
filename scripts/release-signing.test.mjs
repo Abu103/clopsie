@@ -15,7 +15,7 @@ import {
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const read = (rel) => readFileSync(join(root, rel), "utf8");
-const sha = (ch) => ch.repeat(64);
+const sha = (pair) => String(pair).repeat(64 / String(pair).length);
 const badging = ({ debuggable = false, versionCode = 10003 } = {}) =>
   [
     `package: name='org.clopsie.app' versionCode='${versionCode}' versionName='0.1.0' compileSdkVersion='37'`,

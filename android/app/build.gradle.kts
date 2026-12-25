@@ -4,6 +4,24 @@ plugins {
     alias(libs.plugins.baselineprofile)
 }
 
+val releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+val releaseKeystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+val releaseKeyAlias = System.getenv("ANDROID_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+val releaseKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+val hasReleaseSigning = releaseKeystorePath != null &&
+    releaseKeystorePassword != null &&
+    releaseKeyAlias != null &&
+    releaseKeyPassword != null
+
+// Release tags pass -PclopsieVersionCode=<tag-derived value> from Build apps.
+// Untagged/manual builds use 2, above the published dev.2 versionCode 1.
+val defaultVersionCode = 2
+val configuredVersionCode =
+    providers.gradleProperty("clopsieVersionCode").orNull?.toIntOrNull() ?: defaultVersionCode
+require(configuredVersionCode in 1..2_100_000_000) {
+    "clopsieVersionCode must be between 1 and 2100000000"
+}
+
 android {
     namespace = "org.clopsie.app"
 
@@ -17,14 +35,28 @@ android {
         applicationId = "org.clopsie.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
+        versionCode = configuredVersionCode
         versionName = "0.1.0"
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",

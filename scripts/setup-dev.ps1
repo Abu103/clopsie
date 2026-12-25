@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Installs the latest Clopsie developer preview APK on a connected Android device.
+Installs the latest Clopsie signed developer preview APK on a connected Android device.
 
 .DESCRIPTION
 Developer preview installer for Clopsie (https://github.com/Abu103/clopsie).
@@ -9,7 +9,13 @@ Downloads the latest clopsie-v* GitHub Release APK and its .sha256 checksum,
 verifies the SHA-256 of the APK (fail closed), checks that adb is available
 and an Android device is connected, then runs "adb install -r".
 
-This is a debug-signed developer build, not a production app: it is not on the
+New releases are signed with the Clopsie release key. clopsie-v0.1.0-dev.2 and
+earlier previews were debug-signed, so the first release-signed install over
+dev.2 fails with a signature mismatch. Uninstall org.clopsie.app once before
+that first install (this deletes app data: settings, stored API keys, Link
+pairings, library index), then rerun this script.
+
+This is a developer preview, not a production app: it is not on the
 Play Store, it does not auto-update, and reinstalling can lose app data. Use a
 test device. The script sends no telemetry and needs no secrets or GitHub
 token. It uses only built-in PowerShell so it works from a clone and as a
@@ -262,7 +268,8 @@ param(
 
     Write-Host ""
     Write-Host "Clopsie developer preview installer"
-    Write-Host "Debug-signed test build: not production, not on the Play Store, no auto-update, may lose data. Use a test device."
+    Write-Host "Release-signed test build: not production, not on the Play Store, no auto-update, may lose data. Use a test device."
+    Write-Host "Coming from dev.2 or an older debug-signed preview? Uninstall org.clopsie.app once first (deletes app data)."
     if ($DryRun) { Write-Host "Dry run: nothing will be downloaded or installed." }
     Write-Host ""
 
@@ -375,7 +382,7 @@ param(
         $installText = ($installOutput | Where-Object { $_ }) -join "`n"
         if ($installExit -ne 0 -or $installText -notmatch '(?i)\bSuccess\b') {
             if ($installText -match '(?i)INSTALL_FAILED_UPDATE_INCOMPATIBLE|signatures do not match|signature.*mismatch') {
-                throw "Install failed because the installed Clopsie build has a different signing key, which is common when replacing an older preview. Uninstall it first (this deletes app data): `"$adbPath`" -s $targetSerial uninstall org.clopsie.app then rerun this script. adb said: $($installText.Trim())"
+                throw "Install failed because the installed Clopsie build has a different signing key. clopsie-v0.1.0-dev.2 and older previews were debug-signed; the first release-signed install needs a one-time uninstall (this deletes app data): `"$adbPath`" -s $targetSerial uninstall org.clopsie.app then rerun this script. adb said: $($installText.Trim())"
             }
             if ($installText -match '(?i)INSTALL_FAILED_USER_RESTRICTED|user restricted') {
                 throw "Install failed because the phone blocked USB installs. Enable 'Install via USB' in Developer options and try again. adb said: $($installText.Trim())"
@@ -384,7 +391,7 @@ param(
         }
         Write-Host ""
         Write-Host "Installed $sourceLabel on $targetSerial."
-        Write-Host "Open Clopsie from the app drawer. This is a debug-signed developer preview; re-run this script to update."
+        Write-Host "Open Clopsie from the app drawer. This is a release-signed developer preview; re-run this script to update."
     } finally {
         if ($downloadDir -and (Test-Path -LiteralPath $downloadDir)) {
             try {

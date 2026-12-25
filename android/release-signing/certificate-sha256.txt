@@ -1,0 +1,5 @@
+# Pinned SHA-256 of the Clopsie release signing certificate (lowercase hex).
+# Verify with: apksigner verify --print-certs <apk>
+# The Build apps signing job fails if this value is missing, a placeholder, or
+# does not match the built APK.
+a99f1181810925cbb6f158f40b9fd94e96e1e7bd5b6b252f513bc9820716face
