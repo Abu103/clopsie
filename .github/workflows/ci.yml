@@ -48,6 +48,9 @@ jobs:
       - name: Test release signing helpers
         run: node --test scripts/release-signing.test.mjs
 
+      - name: Test release provenance helpers
+        run: node --test scripts/release-provenance.test.mjs
+
       - name: Check licenses
         run: pnpm run licenses
 
