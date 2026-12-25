@@ -45,6 +45,9 @@ jobs:
       - name: Check workflow action pins
         run: pnpm run test:workflows
 
+      - name: Test release signing helpers
+        run: node --test scripts/release-signing.test.mjs
+
       - name: Check licenses
         run: pnpm run licenses
 
