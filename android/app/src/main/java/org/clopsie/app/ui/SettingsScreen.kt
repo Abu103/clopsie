@@ -43,6 +43,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.clopsie.app.AppGraph
 import org.clopsie.app.agentbridge.AgentBridgeService
+import org.clopsie.app.agentbridge.BridgeDisclaimer
 import org.clopsie.app.agentbridge.BridgeProtocol
 import org.clopsie.app.bridge.BridgeState
 import org.clopsie.app.core.Formats
@@ -72,6 +73,7 @@ fun SettingsScreen(graph: AppGraph) {
     val linkState by graph.link.state.collectAsStateWithLifecycle()
     val pairedPeers = linkState.pairedPeers
     val allowedControlFingerprints by graph.agentBridge.controlConsentAllowed.collectAsStateWithLifecycle()
+    val disclaimerAcknowledged by graph.agentBridge.disclaimerAcknowledged.collectAsStateWithLifecycle()
     val auditEntries by graph.agentBridge.actionAudit.collectAsStateWithLifecycle()
     if (showPowerPanel) {
         PowerPanelScreen(graph = graph, onBack = { showPowerPanel = false })
@@ -497,6 +499,57 @@ fun SettingsScreen(graph: AppGraph) {
                     }
                 }
                 Text(
+                    text = "Misuse disclaimer",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = BridgeDisclaimer.TEXT,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "Disclaimer",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    StatusPill(
+                        label = if (disclaimerAcknowledged) "ACKNOWLEDGED" else "NOT ACKNOWLEDGED",
+                        tone = if (disclaimerAcknowledged) PillTone.PRIMARY else PillTone.ERROR,
+                    )
+                }
+                SettingSwitchRow(
+                    title = "Acknowledge misuse disclaimer",
+                    subtitle = if (disclaimerAcknowledged) {
+                        "Acknowledged. You can grant remote control to paired PCs below."
+                    } else {
+                        "Required before any PC can be granted remote control. Turning it off closes live sessions."
+                    },
+                    checked = disclaimerAcknowledged,
+                    onCheckedChange = { checked ->
+                        bridgeMessage = null
+                        scope.launch {
+                            val ok = withContext(Dispatchers.IO) {
+                                if (checked) {
+                                    graph.agentBridge.acknowledgeDisclaimer()
+                                } else {
+                                    graph.agentBridge.withdrawDisclaimer()
+                                    true
+                                }
+                            }
+                            if (checked && !ok) {
+                                bridgeMessage = "Could not save the disclaimer acknowledgement. It is still " +
+                                    "not acknowledged."
+                            }
+                        }
+                    },
+                )
+                Text(
                     text = "Remote control consent",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
@@ -523,6 +576,7 @@ fun SettingsScreen(graph: AppGraph) {
                             subtitle = "Pinned fp ${peer.fingerprint.take(16)}… · " +
                                 (if (allowed) "Allowed to control this phone" else "Not allowed (default off)"),
                             checked = allowed,
+                            enabled = disclaimerAcknowledged,
                             onCheckedChange = { checked ->
                                 bridgeMessage = null
                                 scope.launch {

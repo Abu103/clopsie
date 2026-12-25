@@ -100,6 +100,8 @@ class BridgeRuntime(
     private val minGrabIntervalMs: Long = MIN_GRAB_INTERVAL_MS,
     /** Per-peer remote-control consent; defaults to deny-all for pure JVM tests. */
     private val consent: BridgeControlConsent = InMemoryBridgeControlConsent(),
+    /** In-app misuse disclaimer acknowledgement; defaults to not acknowledged. */
+    private val disclaimer: BridgeDisclaimerAcknowledgement = InMemoryBridgeDisclaimerAcknowledgement(),
     /** Bounded action audit; defaults to in-memory for pure JVM tests. */
     private val audit: BridgeAudit = InMemoryBridgeAudit(),
 ) : BridgeSessionHost {
@@ -109,6 +111,9 @@ class BridgeRuntime(
 
     /** Normalized fingerprints currently allowed to control this phone (default empty). */
     val controlConsentAllowed: StateFlow<Set<String>> get() = consent.allowedFingerprints
+
+    /** Whether the current misuse disclaimer is acknowledged (default false). */
+    val disclaimerAcknowledged: StateFlow<Boolean> get() = disclaimer.acknowledged
 
     /** Bounded append-only action audit (timestamps, action, peer, result/code). */
     val actionAudit: StateFlow<List<BridgeAuditEntry>> get() = audit.entries
@@ -319,7 +324,7 @@ class BridgeRuntime(
                     control: BridgeSessionControl,
                 ): BridgeSession = newSession(input, output, peer, control)
             },
-            controlConsent = { fingerprint -> consent.isAllowed(fingerprint) },
+            controlConsent = { fingerprint -> controlAllowed(fingerprint) },
             onControlDenied = { peer -> handleControlDenied(peer) },
             onListening = { boundPort ->
                 updateState { it.copy(listening = true, port = boundPort, lastError = null) }
@@ -438,13 +443,48 @@ class BridgeRuntime(
     // Per-peer remote-control consent and action audit (issue #60)
     // ------------------------------------------------------------------
 
-    fun isControlAllowed(fingerprint: String): Boolean = consent.isAllowed(fingerprint)
+    fun isControlAllowed(fingerprint: String): Boolean = controlAllowed(fingerprint)
+
+    /** A session, subscription, action, or capture requires both the disclaimer and per-peer consent. */
+    private fun controlAllowed(fingerprint: String): Boolean =
+        disclaimer.isAcknowledged() && consent.isAllowed(fingerprint)
+
+    /**
+     * Settings entry for the misuse disclaimer. Default is not acknowledged;
+     * a failed save leaves it not acknowledged.
+     */
+    fun acknowledgeDisclaimer(): Boolean {
+        val ok = disclaimer.acknowledge()
+        if (ok) {
+            refreshGateFlag()
+            markDirty(immediate = true)
+        }
+        return ok
+    }
+
+    /**
+     * Withdrawing the misuse disclaimer closes live control sessions
+     * immediately, matching consent revocation. Stored per-peer consent is
+     * still gated by the disclaimer, so no session can start until it is
+     * acknowledged again.
+     */
+    fun withdrawDisclaimer() {
+        disclaimer.withdraw()
+        refreshGateFlag()
+        updateState { it.copy(pendingControlRequest = null) }
+        closeAllSessions(
+            BridgeErrorCodes.CONTROL_NOT_ALLOWED,
+            "The Agent Bridge misuse disclaimer was withdrawn. Acknowledge it on the phone first.",
+        )
+    }
 
     /**
      * Settings / prompt entry: raise the on-phone dialog naming the paired peer
-     * that owns [fingerprint]. Returns false when the fingerprint is not paired.
+     * that owns [fingerprint]. Returns false when the fingerprint is not paired
+     * or the misuse disclaimer is not acknowledged.
      */
     fun requestControlConsent(fingerprint: String): Boolean {
+        if (!disclaimer.isAcknowledged()) return false
         val normalized = LinkCrypto.normalizeFingerprint(fingerprint)
         val peer = trust.pairedPeer(normalized) ?: return false
         updateState { it.copy(pendingControlRequest = BridgeControlRequest(peer.name, normalized)) }
@@ -453,6 +493,7 @@ class BridgeRuntime(
 
     /** Grant from the on-phone dialog: persists per fingerprint and clears the prompt. */
     fun grantControlConsent(fingerprint: String): Boolean {
+        if (!disclaimer.isAcknowledged()) return false
         val normalized = LinkCrypto.normalizeFingerprint(fingerprint)
         val peer = trust.pairedPeer(normalized) ?: return false
         consent.setAllowed(normalized, true)
@@ -540,6 +581,10 @@ class BridgeRuntime(
     private fun handleControlDenied(peer: PairedPeer) {
         val normalized = LinkCrypto.normalizeFingerprint(peer.fingerprint)
         appendAudit("control_denied", peer.name, "denied", BridgeErrorCodes.CONTROL_NOT_ALLOWED)
+        // A peer that already has consent was refused for the missing
+        // disclaimer, not for consent: do not ask the user to grant consent
+        // before the disclaimer is acknowledged.
+        if (consent.isAllowed(normalized)) return
         updateState { state ->
             if (state.pendingControlRequest != null) {
                 state
@@ -591,10 +636,11 @@ class BridgeRuntime(
         peer: PairedPeer,
         control: BridgeSessionControl,
     ): BridgeSession {
-        // Defense in depth: consent could have been revoked between the server's
-        // check and session creation; the server closes the socket on this throw.
-        if (!consent.isAllowed(peer.fingerprint)) {
-            throw BridgeServerException("remote control consent is not granted")
+        // Defense in depth: consent could have been revoked (or the disclaimer
+        // withdrawn) between the server's check and session creation; the
+        // server closes the socket on this throw.
+        if (!controlAllowed(peer.fingerprint)) {
+            throw BridgeServerException("remote control is not allowed")
         }
         val identity = trust.localIdentity()
         val device = BridgeDevice(
@@ -676,7 +722,7 @@ class BridgeRuntime(
     }
 
     private fun refreshGateFlag() {
-        isBridgeConsumerActive = enabled && sensor != null && !sensorDegraded
+        isBridgeConsumerActive = enabled && sensor != null && !sensorDegraded && disclaimer.isAcknowledged()
     }
 
     /**
@@ -702,7 +748,7 @@ class BridgeRuntime(
     // ------------------------------------------------------------------
 
     override fun onSessionSubscribeRequest(session: BridgeSession, subscribe: SubscribeMessage): Boolean {
-        if (!consent.isAllowed(session.peer.fingerprint)) return false
+        if (!controlAllowed(session.peer.fingerprint)) return false
         synchronized(this) {
             val current = subscribedSession
             if (current != null && current !== session) return false
@@ -742,7 +788,7 @@ class BridgeRuntime(
     }
 
     override fun onSessionAction(session: BridgeSession, action: ActionMessage): Boolean {
-        if (!session.isActive) return false
+        if (!session.isActive || !controlAllowed(session.peer.fingerprint)) return false
         return actionQueue.offer(PendingAction(session, action))
     }
 
@@ -752,7 +798,7 @@ class BridgeRuntime(
     }
 
     override fun onSessionCapture(session: BridgeSession, captureId: String?) {
-        if (!session.isActive) return
+        if (!session.isActive || !controlAllowed(session.peer.fingerprint)) return
         // Captures queue in arrival order: a second request never overwrites an
         // earlier one, so every id gets its own answer (screenshot or error).
         val pending = PendingCapture(session, captureId, monotonicClock())
@@ -859,7 +905,7 @@ class BridgeRuntime(
      * events. Tests drive this directly.
      */
     fun pumpSnapshot() {
-        if (!enabled || sensorDegraded) return
+        if (!enabled || sensorDegraded || !disclaimer.isAcknowledged()) return
         val currentSensor = sensor ?: return
         val session = subscribedSession ?: return
         val now = clock()
@@ -1046,7 +1092,7 @@ class BridgeRuntime(
 
     /** One screenshot pass: queued captures first, then fps-clamped change streaming. */
     fun pumpScreenshots() {
-        if (!enabled || sensorDegraded) {
+        if (!enabled || sensorDegraded || !disclaimer.isAcknowledged()) {
             drainCaptures(BridgeErrorCodes.UNAVAILABLE, "the accessibility service is interrupted or disconnected")
             return
         }

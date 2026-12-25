@@ -11,6 +11,7 @@ import java.io.File
 import org.clopsie.app.agentbridge.AndroidJpegEncoder
 import org.clopsie.app.agentbridge.BridgeAuditLog
 import org.clopsie.app.agentbridge.BridgeConsentStore
+import org.clopsie.app.agentbridge.BridgeDisclaimerStore
 import org.clopsie.app.agentbridge.BridgeRuntime
 import org.clopsie.app.agentbridge.BridgeTrust
 import org.clopsie.app.bridge.BridgeManager
@@ -59,9 +60,11 @@ class AppGraph private constructor(context: Context) {
                 override fun pairedPeer(fingerprint: String): PairedPeer? = link.bridgePairedPeer(fingerprint)
             },
             jpegEncoder = AndroidJpegEncoder(),
-            // Per-peer remote-control consent (default off) and the bounded
-            // action audit live in app-private storage (issue #60).
+            // Per-peer remote-control consent (default off), the misuse
+            // disclaimer acknowledgement (default not acknowledged), and the
+            // bounded action audit live in app-private storage (issue #60).
             consent = BridgeConsentStore(File(appContext.filesDir, "agentbridge/control-consent.json")),
+            disclaimer = BridgeDisclaimerStore(File(appContext.filesDir, "agentbridge/misuse-disclaimer.json")),
             audit = BridgeAuditLog(File(appContext.filesDir, "agentbridge/audit.jsonl")),
             onLog = { message -> Log.i(AGENT_BRIDGE_LOG_TAG, message) },
         ).also { runtime ->
