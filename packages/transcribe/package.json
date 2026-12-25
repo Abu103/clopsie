@@ -18,7 +18,7 @@
     "zod": "^4.4.3"
   },
   "peerDependencies": {
-    "sherpa-onnx-node": "2.0.1"
+    "sherpa-onnx-node": "2.0.4"
   },
   "peerDependenciesMeta": {
     "sherpa-onnx-node": {
@@ -27,7 +27,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
-    "sherpa-onnx-node": "2.0.1",
+    "sherpa-onnx-node": "2.0.4",
     "typescript": "^5.6.0",
     "vitest": "^4.1.4"
   },
