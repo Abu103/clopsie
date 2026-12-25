@@ -201,7 +201,7 @@ git push origin clopsie-v0.1.0
 The `Build apps` workflow runs on the tag and its `release` job publishes the GitHub Release. The release job only runs for a tag push, checks out the tagged ref, and verifies the downloaded artifacts, versions, `setup-dev.ps1`, and `SHA256SUMS` against that commit before publishing; if the release already exists it fails instead of overwriting assets. Then verify:
 
 - [ ] Release assets include `clopsie-android-0.1.0-release.apk`, `clopsie-windows-x64.zip`, both `.sha256` files, `setup-dev.ps1`, `SHA256SUMS`, `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.md`, plus GitHub source archives.
-- [ ] `release/sbom.cdx.json` is attached to the release (or uploaded as a workflow artifact) and its SHA-256 matches the readiness output. If the workflow does not attach it yet, upload it manually: `gh release upload clopsie-v0.1.0 release/sbom.cdx.json`.
+- [ ] `release/sbom.cdx.json` is attached to the release (or uploaded as a workflow artifact) and its SHA-256 matches the readiness output; the release job downloads it from the Windows CLI artifact and verifies its version against the tag. The release job never overwrites an existing release, so a missing SBOM means fixing the workflow and cutting a new tag.
 - [ ] Download the release assets again and re-run the checksum check from step 4 against the release copies.
 - [ ] Release notes use the generated notes, contain no AI-assistance disclosure line, and state the signing decision from step 7.
 - [ ] Announce the version with the release URL and checksum note.
