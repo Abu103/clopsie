@@ -25,7 +25,7 @@ object AtomicFiles {
         return File(parent, absolute.name + BACKUP_SUFFIX)
     }
 
-    fun writeAtomic(file: File, content: String) {
+    fun writeAtomic(file: File, content: String, keepBackup: Boolean = true) {
         val target = file.absoluteFile
         val parent = target.parentFile ?: throw IOException("No parent directory for ${target.path}")
         if (!parent.exists() && !parent.mkdirs() && !parent.isDirectory) {
@@ -35,7 +35,7 @@ object AtomicFiles {
         val backupTemp = File(parent, ".${target.name}.${UUID.randomUUID()}.bak.tmp")
         try {
             writeSynced(temp, content)
-            if (target.isFile) {
+            if (keepBackup && target.isFile) {
                 Files.copy(target.toPath(), backupTemp.toPath(), StandardCopyOption.REPLACE_EXISTING)
                 moveReplacing(backupTemp, backupFileFor(target))
             }
