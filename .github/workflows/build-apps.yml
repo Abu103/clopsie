@@ -222,7 +222,7 @@ jobs:
 
   release:
     name: Publish GitHub release
-    if: startsWith(github.ref, 'refs/tags/clopsie-v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/clopsie-v')
     needs: [android, windows-cli]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -232,20 +232,32 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ github.ref }}
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
 
-      - name: Collect release assets and checksums
+      - name: Verify artifacts against the tagged commit
         shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          EXPECTED_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
-          mkdir -p release-assets
-          find artifacts -type f \( -name "*.apk" -o -name "*.zip" -o -name "*.sha256" -o -name "sbom.cdx.json" -o -name "LICENSE" -o -name "NOTICE" -o -name "THIRD_PARTY_NOTICES.md" -o -name "setup-dev.ps1" \) -exec cp {} release-assets/ \;
-          cd release-assets
-          sha256sum *.apk *.zip setup-dev.ps1 > SHA256SUMS
-          ls -la
+          node scripts/release-provenance.mjs verify \
+            --tag "$TAG" \
+            --checkout . \
+            --artifacts artifacts \
+            --out release-assets \
+            --expected-commit "$EXPECTED_COMMIT"
+          (cd release-assets && sha256sum --check --strict SHA256SUMS)
+
+      - name: Generate release notes
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: node scripts/release-provenance.mjs notes --tag "$TAG" --out release-notes.md
 
       - name: Create release
         env:
@@ -254,7 +266,16 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
-          else
-            gh release create "$TAG" release-assets/* --title "Clopsie ${TAG#clopsie-v}" --generate-notes --verify-tag
+            echo "Release $TAG already exists; refusing to overwrite published assets." >&2
+            exit 1
           fi
+          prerelease_args=()
+          case "$TAG" in
+            clopsie-v*-dev.*) prerelease_args+=(--prerelease) ;;
+          esac
+          gh release create "$TAG" release-assets/* \
+            --title "Clopsie ${TAG#clopsie-v}" \
+            --notes-file release-notes.md \
+            --generate-notes \
+            --verify-tag \
+            "${prerelease_args[@]}"

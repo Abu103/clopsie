@@ -413,8 +413,20 @@ const requiredWorkflows = {
     why: "CI must run on main and pull requests, with the license and pin gates",
   },
   "build-apps.yml": {
-    patterns: [/clopsie-v\*/, /upload-artifact/, /sha256sum/i, /gh release (?:create|upload)/],
-    why: "release builds must upload artifacts and publish checksummed releases on clopsie-v* tags",
+    patterns: [
+      /clopsie-v\*/,
+      /upload-artifact/,
+      /sha256sum/i,
+      /gh release create/,
+      /--prerelease/,
+      /--notes-file release-notes\.md/,
+      /release-provenance\.mjs verify/,
+    ],
+    forbidden: [
+      [/--clobber/, "must never overwrite published release assets"],
+      [/gh release upload/, "must never overwrite published release assets"],
+    ],
+    why: "release builds must verify artifacts against the tagged commit and publish checksummed releases on clopsie-v* tags as prereleases for dev tags",
   },
 };
 for (const [file, rule] of Object.entries(requiredWorkflows)) {
@@ -425,8 +437,14 @@ for (const [file, rule] of Object.entries(requiredWorkflows)) {
   }
   const text = read(rel);
   const missing = rule.patterns.filter((pattern) => !pattern.test(text));
-  if (missing.length > 0) bad(`${rel} is missing expected release behaviour (${rule.why})`);
-  else ok(`${rel} covers ${rule.why}`);
+  const forbidden = (rule.forbidden ?? []).filter(([pattern]) => pattern.test(text));
+  if (missing.length > 0) {
+    bad(`${rel} is missing expected release behaviour (${rule.why})`);
+  } else if (forbidden.length > 0) {
+    bad(`${rel} has forbidden release behaviour: ${forbidden.map(([, reason]) => reason).join("; ")}`);
+  } else {
+    ok(`${rel} covers ${rule.why}`);
+  }
 }
 
 // ---------------------------------------------------------------------------

@@ -198,7 +198,7 @@ git tag -a clopsie-v0.1.0 -m "Clopsie 0.1.0"
 git push origin clopsie-v0.1.0
 ```
 
-The `Build apps` workflow runs on the tag and its `release` job publishes the GitHub Release. Then verify:
+The `Build apps` workflow runs on the tag and its `release` job publishes the GitHub Release. The release job only runs for a tag push, checks out the tagged ref, and verifies the downloaded artifacts, versions, `setup-dev.ps1`, and `SHA256SUMS` against that commit before publishing; if the release already exists it fails instead of overwriting assets. Then verify:
 
 - [ ] Release assets include `clopsie-android-0.1.0-release.apk`, `clopsie-windows-x64.zip`, both `.sha256` files, `setup-dev.ps1`, `SHA256SUMS`, `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.md`, plus GitHub source archives.
 - [ ] `release/sbom.cdx.json` is attached to the release (or uploaded as a workflow artifact) and its SHA-256 matches the readiness output. If the workflow does not attach it yet, upload it manually: `gh release upload clopsie-v0.1.0 release/sbom.cdx.json`.
@@ -215,13 +215,13 @@ git tag -a clopsie-v0.1.0-dev.1 -m "Clopsie 0.1.0 dev preview 1"
 git push origin clopsie-v0.1.0-dev.1
 ```
 
-The `Build apps` workflow matches `clopsie-v*`, so the dev tag builds both apps and publishes a GitHub Release with `clopsie-android-0.1.0-release.apk`, its `.sha256`, `setup-dev.ps1`, `clopsie-windows-x64.zip`, `SHA256SUMS`, and the license files. Before announcing the preview:
+The `Build apps` workflow matches `clopsie-v*`, so the dev tag builds both apps and publishes a GitHub Release marked as a prerelease with `clopsie-android-0.1.0-release.apk`, its `.sha256`, `setup-dev.ps1`, `clopsie-windows-x64.zip`, `SHA256SUMS`, and the license files. The release job only runs on the tag push, verifies every asset and `SHA256SUMS` against the tagged commit from that same run, and fails if the release already exists so published assets are never overwritten. Before announcing the preview:
 
 - [ ] `powershell -ExecutionPolicy Bypass -File scripts/setup-dev.ps1 -Version clopsie-v0.1.0-dev.1 -DryRun` resolves the tag and lists the APK, checksum asset, and target device without installing; the one-liner `irm https://raw.githubusercontent.com/Abu103/clopsie/main/scripts/setup-dev.ps1 | iex` works once the tagged commit is on `main`.
-- [ ] Release notes state that this is a release-signed developer preview, not production, not on the Play Store, with no auto-update and possible data loss, and point to the README "Developer preview (sideload)" section. Note the one-time uninstall from `dev.2` and earlier debug-signed previews.
-- [ ] The release carries no keystore or secret, and `SHA256SUMS` covers the APK, CLI zip, and `setup-dev.ps1`.
+- [ ] Release notes state that this is a release-signed developer preview, not production, not on the Play Store, with no auto-update and possible data loss, and point to the README "Developer preview (sideload)" section. The generated notes include the Agent Bridge misuse disclaimer, state that dev.2 users must uninstall `org.clopsie.app` first, and state that dev.2 assets were replaced after its build.
+- [ ] The release carries no keystore or secret, and `SHA256SUMS` covers the APK, CLI zip, and `setup-dev.ps1` with LF line endings.
 - [ ] A test device installs, launches, and records with the published APK. If a previous preview is installed and the signer changed, uninstall `org.clopsie.app` first.
-- [ ] Dev tags are never reused or moved; cut `clopsie-v0.1.0-dev.2` (or higher) for the next preview.
+- [ ] Dev tags are never reused or moved; cut `clopsie-v0.1.0-dev.2` (or higher) for the next preview. The release job refuses to overwrite an existing release.
 
 ## 9. Rollback
 
@@ -230,7 +230,7 @@ Use this when a published release is broken, unsigned unexpectedly, fails instal
 1. **Stop the rollout.** If the release is a draft or pre-release, mark it as such; otherwise delete the release and keep the tag for the audit trail until a fix ships.
 2. **Record the incident.** Note the tag, commit SHA, symptoms, affected artifacts, and the device or host that showed the problem.
 3. **Choose the fix path.**
-   - Workflow or packaging mistake (wrong asset, missing notice, bad checksum file): fix on `main` via PR, let CI pass, then re-run `Build apps` on the existing tag only if the commit is unchanged; otherwise cut a new patch tag.
+   - Workflow or packaging mistake (wrong asset, missing notice, bad checksum file): fix on `main` via PR, let CI pass, then cut a new tag (next dev or patch) and let its run publish. The release job refuses to overwrite an existing release; deleting a published release first needs owner approval. Never move or force-push a tag that has been published.
    - App bug or regression: revert or fix on `main` via PR, confirm the readiness gate and CI are green, then tag the next patch version (`clopsie-v0.1.1`). Never move or force-push a tag that has been published.
 4. **Remove or replace published artifacts.** Deleting a release is destructive and needs owner approval:
    ```sh
