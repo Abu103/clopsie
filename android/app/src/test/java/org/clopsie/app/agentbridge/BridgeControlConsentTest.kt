@@ -1,7 +1,9 @@
 package org.clopsie.app.agentbridge
 
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
+import org.clopsie.app.core.AtomicFiles
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -82,6 +84,65 @@ class BridgeControlConsentTest {
         val consent = store(file)
         assertFalse(consent.isAllowed(fpA))
         assertTrue(consent.allowedFingerprints.value.isEmpty())
+    }
+
+    @Test
+    fun backupWithRevokedGrantIsNotRestoredWhenPrimaryIsMissing() {
+        val file = File(dir, "consent.json")
+        val first = store(file)
+        first.setAllowed(fpA, true)
+        first.setAllowed(fpA, false)
+        val backup = AtomicFiles.backupFileFor(file)
+        backup.writeText("""["$fpA"]""")
+        assertTrue(file.delete())
+
+        val reloaded = store(file)
+        assertFalse("stale backup must not restore a revoked grant", reloaded.isAllowed(fpA))
+        assertTrue(reloaded.allowedFingerprints.value.isEmpty())
+        assertFalse("stale backup with grants must be discarded", backup.exists())
+    }
+
+    @Test
+    fun backupWithRevokedGrantIsNotRestoredWhenPrimaryIsCorrupt() {
+        val file = File(dir, "consent.json")
+        file.writeText("not json at all")
+        val backup = AtomicFiles.backupFileFor(file)
+        backup.writeText("""["$fpA"]""")
+
+        val reloaded = store(file)
+        assertFalse("corrupt primary must fail closed, not restore the backup grant", reloaded.isAllowed(fpA))
+        assertTrue(reloaded.allowedFingerprints.value.isEmpty())
+        assertFalse("stale backup with grants must be discarded", backup.exists())
+    }
+
+    @Test
+    fun revokeDoesNotLeaveBackupWithGrant() {
+        val file = File(dir, "consent.json")
+        val consent = store(file)
+        consent.setAllowed(fpA, true)
+        consent.setAllowed(fpA, false)
+        assertFalse(
+            "consent must not keep a backup that lists a revoked grant",
+            AtomicFiles.backupFileFor(file).exists(),
+        )
+        val reloaded = store(file)
+        assertFalse(reloaded.isAllowed(fpA))
+        assertTrue(reloaded.allowedFingerprints.value.isEmpty())
+    }
+
+    @Test
+    fun failedRevokePersistFailsClosedAcrossRestart() {
+        val file = File(dir, "consent.json")
+        store(file).setAllowed(fpA, true)
+        assertTrue(store(file).isAllowed(fpA))
+
+        val failing = BridgeConsentStore(file) { _, _ -> throw IOException("simulated write failure") }
+        failing.setAllowed(fpA, false)
+        assertFalse("revoke must still apply in memory", failing.isAllowed(fpA))
+
+        val reloaded = store(file)
+        assertFalse("failed revoke must not allow the peer after a restart", reloaded.isAllowed(fpA))
+        assertTrue(reloaded.allowedFingerprints.value.isEmpty())
     }
 
     @Test
