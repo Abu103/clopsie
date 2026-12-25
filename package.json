@@ -20,6 +20,6 @@
     "test": "pnpm run build:core && pnpm run test:core && pnpm run test:workflows && pnpm run licenses"
   },
   "devDependencies": {
-    "typescript": "^5.9.3"
+    "typescript": "^7.1.2"
   }
 }
