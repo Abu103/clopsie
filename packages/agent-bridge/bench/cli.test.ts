@@ -50,6 +50,38 @@ describe("benchmark CLI parsing", () => {
     expect(() => parseBenchmarkArgs(["--max-task-ms", "1"])).toThrow(CliUsageError);
   });
 
+  it("parses LLM arm options with bounded repeats and turns", () => {
+    const options = parseBenchmarkArgs([
+      "--llm",
+      "--arm",
+      "phone_run",
+      "--runs",
+      "3",
+      "--max-turns",
+      "12",
+      "--capability",
+      "typing,multi-screen",
+    ]);
+    expect(options).toMatchObject({
+      llm: true,
+      arm: "phone_run",
+      runs: 3,
+      maxTurns: 12,
+      capabilities: ["typing", "multi-screen"],
+    });
+  });
+
+  it("defaults LLM options to both arms, 3 runs, and 30 turns", () => {
+    expect(parseBenchmarkArgs([])).toMatchObject({ llm: false, arm: "both", runs: 3, maxTurns: 30, capabilities: null });
+  });
+
+  it("rejects invalid LLM arm, run counts, turns, and capabilities", () => {
+    expect(() => parseBenchmarkArgs(["--arm", "bogus"])).toThrow(CliUsageError);
+    expect(() => parseBenchmarkArgs(["--runs", "0"])).toThrow(CliUsageError);
+    expect(() => parseBenchmarkArgs(["--max-turns", "0"])).toThrow(CliUsageError);
+    expect(() => parseBenchmarkArgs(["--capability", "bogus"])).toThrow(CliUsageError);
+  });
+
   it("returns help without touching a bridge", () => {
     expect(parseBenchmarkArgs(["--help"]).mode).toBe("help");
   });
