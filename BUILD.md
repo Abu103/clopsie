@@ -38,7 +38,7 @@ The debug APK built by `ci.yml` is debug-signed for testing and needs no secrets
 versionCode = MAJOR * 1_000_000 + MINOR * 10_000 + PATCH * 100 + stage
 ```
 
-A final release uses `stage = 99`; `-dev.N` uses `stage = N` (1 to 98). For example `clopsie-v0.1.0-dev.3` maps to `10003`, `clopsie-v0.1.0` to `10099`, and `clopsie-v0.1.1-dev.1` to `10101`. Untagged manual builds default to versionCode `2`, above the published `dev.2` preview at versionCode `1`. Each release tag maps to a larger value than the previous preview.
+A final release uses `stage = 99`; `-dev.N` uses `stage = N` (1 to 98). For example `clopsie-v0.1.0-dev.3` maps to `10003`, `clopsie-v0.1.0` to `10099`, and `clopsie-v0.1.1-dev.1` to `10101`. An untagged manual dispatch uses the versionCode of the highest `clopsie-v*` tag in the repository (currently `clopsie-v0.1.0-dev.3` maps to `10003`), so the manual APK installs over the latest published preview with `adb install -r`. When the repository has no `clopsie-v*` tag, manual builds fall back to versionCode `2`, above the published `dev.2` preview at versionCode `1`. Each release tag maps to a larger value than the previous preview.
 
 The pinned signer certificate SHA-256 lives at `android/release-signing/certificate-sha256.txt`. The workflow fails if the APK is debuggable, its versionCode differs from the tag-derived value, or its signer certificate does not match the pin.
 
