@@ -973,4 +973,195 @@ class BridgeActionEngineTest {
         assertEquals(BridgeActionCodes.FAILED, failed.code)
         assertEquals(4, windows.imeCalls)
     }
+
+    private class FakeClock {
+        var nowMs = 0L
+        val sleeps = mutableListOf<Long>()
+
+        fun sleep(delayMs: Long) {
+            sleeps.add(delayMs)
+            nowMs += delayMs
+        }
+    }
+
+    private fun engineWithClock(
+        windows: BridgeWindowSource,
+        appLauncher: BridgeAppLauncher? = null,
+        clock: FakeClock,
+        ownPackage: String = BridgeActionEngine.DEFAULT_OWN_PACKAGE,
+    ): BridgeActionEngine = BridgeActionEngine(
+        windows,
+        ownPackage = ownPackage,
+        appLauncher = appLauncher,
+        foregroundWaitMs = 2_000L,
+        foregroundPollMs = 50L,
+        nowMs = { clock.nowMs },
+        sleepMs = { delayMs -> clock.sleep(delayMs) },
+    )
+
+    @Test
+    fun launchAppWithUnknownForegroundResolvingToAnotherAppWithin2sProceeds() {
+        val windows = FakeWindowSource(defaultWindows())
+        windows.foregroundSequence.add(BridgeForegroundState.UNKNOWN)
+        windows.foregroundSequence.add(BridgeForegroundState.UNKNOWN)
+        windows.foregroundSequence.add(BridgeForegroundState.OTHER_APP)
+        val launcher = FakeAppLauncher()
+        val fixture = ResolverFixture().also { it.commit(windows.windows) }
+        val clock = FakeClock()
+        val engine = engineWithClock(windows, launcher, clock)
+
+        val outcome = engine.execute(
+            ActionMessage("a1", "launchApp", packageName = "com.android.settings"),
+            fixture.resolver,
+        )
+
+        assertTrue("launchApp must proceed once another app gains the foreground: ${outcome.error}", outcome.ok)
+        assertEquals(listOf("com.android.settings"), launcher.launchedPackages)
+        assertEquals(listOf(50L, 50L), clock.sleeps)
+        assertEquals(100L, clock.nowMs)
+    }
+
+    @Test
+    fun launchAppWithUnknownForegroundResolvingToOwnAppIsRefusedAsOwnApp() {
+        val windows = FakeWindowSource(defaultWindows())
+        windows.foregroundSequence.add(BridgeForegroundState.UNKNOWN)
+        windows.foregroundSequence.add(BridgeForegroundState.OWN_APP)
+        val launcher = FakeAppLauncher()
+        val fixture = ResolverFixture().also { it.commit(windows.windows) }
+        val clock = FakeClock()
+        val engine = engineWithClock(windows, launcher, clock)
+
+        val outcome = engine.execute(
+            ActionMessage("a1", "launchApp", packageName = "com.android.settings"),
+            fixture.resolver,
+        )
+
+        assertFalse(outcome.ok)
+        assertEquals(BridgeActionCodes.OWN_APP_REFUSED, outcome.code)
+        assertTrue(launcher.launchedPackages.isEmpty())
+        assertEquals(listOf(50L), clock.sleeps)
+        assertEquals(50L, clock.nowMs)
+    }
+
+    @Test
+    fun launchAppWithOwnAppForegroundRefusesImmediatelyWithoutWaiting() {
+        val windows = FakeWindowSource(defaultWindows())
+        windows.foreground = BridgeForegroundState.OWN_APP
+        val launcher = FakeAppLauncher()
+        val fixture = ResolverFixture().also { it.commit(windows.windows) }
+        val clock = FakeClock()
+        val engine = engineWithClock(windows, launcher, clock)
+
+        val outcome = engine.execute(
+            ActionMessage("a1", "launchApp", packageName = "com.android.settings"),
+            fixture.resolver,
+        )
+
+        assertFalse(outcome.ok)
+        assertEquals(BridgeActionCodes.OWN_APP_REFUSED, outcome.code)
+        assertEquals("Clopsie is in the foreground; the bridge does not drive its own UI", outcome.error)
+        assertTrue(launcher.launchedPackages.isEmpty())
+        assertTrue("own-app foreground must not wait or poll: ${clock.sleeps}", clock.sleeps.isEmpty())
+        assertEquals(0L, clock.nowMs)
+    }
+
+    @Test
+    fun launchAppWithUnknownForegroundForFullTwoSecondsRefusesForegroundUnknown() {
+        val windows = FakeWindowSource(defaultWindows())
+        windows.foreground = BridgeForegroundState.UNKNOWN
+        val launcher = FakeAppLauncher()
+        val fixture = ResolverFixture().also { it.commit(windows.windows) }
+        val clock = FakeClock()
+        val engine = engineWithClock(windows, launcher, clock)
+
+        val outcome = engine.execute(
+            ActionMessage("a1", "launchApp", packageName = "com.android.settings"),
+            fixture.resolver,
+        )
+
+        assertFalse(outcome.ok)
+        assertEquals(BridgeActionCodes.FOREGROUND_UNKNOWN, outcome.code)
+        assertTrue(launcher.launchedPackages.isEmpty())
+        assertEquals(2_000L, clock.nowMs)
+        assertEquals(2_000L, clock.sleeps.sum())
+        assertTrue("poll interval must stay bounded: ${clock.sleeps}", clock.sleeps.all { it == 50L })
+        assertTrue(
+            "message must state the foreground could not be determined: ${outcome.error}",
+            outcome.error?.contains("foreground window could not be determined") == true,
+        )
+        assertFalse(
+            "message must not claim Clopsie is in the foreground: ${outcome.error}",
+            outcome.error?.contains("Clopsie is in the foreground") == true,
+        )
+    }
+
+    @Test
+    fun launchAppWithUnreadableForegroundWaitsThenRefusesForegroundUnknown() {
+        val windows = FakeWindowSource(defaultWindows())
+        windows.ownAppForegroundThrows = true
+        val launcher = FakeAppLauncher()
+        val fixture = ResolverFixture().also { it.commit(windows.windows) }
+        val clock = FakeClock()
+        val engine = engineWithClock(windows, launcher, clock)
+
+        val outcome = engine.execute(
+            ActionMessage("a1", "launchApp", packageName = "com.android.settings"),
+            fixture.resolver,
+        )
+
+        assertFalse(outcome.ok)
+        assertEquals(BridgeActionCodes.FOREGROUND_UNKNOWN, outcome.code)
+        assertTrue(launcher.launchedPackages.isEmpty())
+        assertEquals(2_000L, clock.nowMs)
+    }
+
+    @Test
+    fun launchAppWithOtherAppForegroundProceedsWithoutWaiting() {
+        val windows = FakeWindowSource(defaultWindows())
+        windows.foreground = BridgeForegroundState.OTHER_APP
+        val launcher = FakeAppLauncher()
+        val fixture = ResolverFixture().also { it.commit(windows.windows) }
+        val clock = FakeClock()
+        val engine = engineWithClock(windows, launcher, clock)
+
+        val outcome = engine.execute(
+            ActionMessage("a1", "launchApp", packageName = "com.android.settings"),
+            fixture.resolver,
+        )
+
+        assertTrue("launchApp failed: ${outcome.error}", outcome.ok)
+        assertEquals(listOf("com.android.settings"), launcher.launchedPackages)
+        assertTrue("known foreground must not wait: ${clock.sleeps}", clock.sleeps.isEmpty())
+        assertEquals(0L, clock.nowMs)
+    }
+
+    @Test
+    fun otherActionsStayFailClosedImmediatelyWhenForegroundIsUnknown() {
+        val windows = FakeWindowSource(defaultWindows())
+        windows.foreground = BridgeForegroundState.UNKNOWN
+        val launcher = FakeAppLauncher()
+        val fixture = ResolverFixture().also { it.commit(windows.windows) }
+        val clock = FakeClock()
+        val engine = engineWithClock(windows, launcher, clock)
+
+        for (action in listOf(
+            ActionMessage("a1", "tap", x = 10, y = 10),
+            ActionMessage("a2", "back"),
+            ActionMessage("a3", "openUrl", url = "https://example.com/"),
+            ActionMessage("a4", "notificationShade", mode = "open"),
+            ActionMessage("a5", "imeAction"),
+        )) {
+            val outcome = engine.execute(action, fixture.resolver)
+            assertFalse("${action.action} must stay refused while foreground is unknown", outcome.ok)
+            assertEquals(BridgeActionCodes.OWN_APP_REFUSED, outcome.code)
+        }
+
+        assertTrue("only launchApp may poll the foreground: ${clock.sleeps}", clock.sleeps.isEmpty())
+        assertEquals(0L, clock.nowMs)
+        assertEquals(0, windows.pressCalls.size)
+        assertEquals(0, windows.globalCalls.size)
+        assertEquals(0, windows.imeCalls)
+        assertTrue(launcher.openedUrls.isEmpty())
+        assertTrue(launcher.shadeModes.isEmpty())
+    }
 }
