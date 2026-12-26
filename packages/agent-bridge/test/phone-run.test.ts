@@ -1404,31 +1404,29 @@ describe("phone_run execution over the loopback mock bridge", () => {
     expect(resultOf(notVisibleContains).error).toMatchObject({ code: "timeout", reason: "wait_timeout" });
   });
 
-  it("fails wait and expect when contains matches several texts and lists candidates", async () => {
+  it("passes wait visible and expect visible when several texts match and lists candidates on not-visible failure", async () => {
     const fixture = await makeFixtureWithNodes([
       uiNode("n10", "Message sent", "Message sent", false),
       uiNode("n11", "Payment sent", "Payment sent", false),
     ]);
     const server = await connectWeak(fixture);
 
-    const waitAmbiguous = await callTool(server, "phone_run", {
+    const waitMulti = await callTool(server, "phone_run", {
       script: ["- extendedWaitUntil:", '    contains: "sent"', "    timeout: 500"].join("\n"),
     });
-    expect(waitAmbiguous.isError).toBe(true);
-    const waitResult = resultOf(waitAmbiguous);
-    expect(waitResult.error).toMatchObject({ code: "action_failed", reason: "ambiguous_target", stepIndex: 1 });
-    expect(waitResult.error?.message).toContain("Message sent");
-    expect(waitResult.error?.message).toContain("Payment sent");
-    expect(waitResult.error?.hint).toMatch(/phone_observe|exact|contains/i);
+    expect(waitMulti.isError, JSON.stringify(waitMulti.structuredContent)).toBe(false);
+    const waitResult = resultOf(waitMulti);
+    expect(waitResult.ok).toBe(true);
+    expect(waitResult.stepsRun).toBe(1);
+    expect(waitResult.steps[0].detail).toMatch(/visible.*\(contains\)/i);
 
-    const expectAmbiguous = await callTool(server, "phone_run", {
+    const expectMulti = await callTool(server, "phone_run", {
       script: ["- assertVisible:", '    contains: "sent"'].join("\n"),
     });
-    expect(expectAmbiguous.isError).toBe(true);
-    const expectResult = resultOf(expectAmbiguous);
-    expect(expectResult.error).toMatchObject({ code: "action_failed", reason: "ambiguous_target" });
-    expect(expectResult.error?.message).toContain("Message sent");
-    expect(expectResult.error?.message).toContain("Payment sent");
+    expect(expectMulti.isError, JSON.stringify(expectMulti.structuredContent)).toBe(false);
+    const expectResult = resultOf(expectMulti);
+    expect(expectResult.ok).toBe(true);
+    expect(expectResult.steps[0].detail).toMatch(/expect visible.*\(contains\)/i);
 
     const notVisibleContains = await callTool(server, "phone_run", {
       script: ["- assertNotVisible:", '    contains: "sent"'].join("\n"),
@@ -1436,8 +1434,50 @@ describe("phone_run execution over the loopback mock bridge", () => {
     expect(notVisibleContains.isError).toBe(true);
     const notVisibleResult = resultOf(notVisibleContains);
     expect(notVisibleResult.error).toMatchObject({ code: "action_failed", reason: "expect_failed" });
+    expect(notVisibleResult.error?.reason).not.toBe("ambiguous_target");
     expect(notVisibleResult.error?.message).toContain("Message sent");
     expect(notVisibleResult.error?.message).toContain("Payment sent");
+  });
+
+  it("passes exact wait and expect visible when duplicate matching texts are visible", async () => {
+    const fixture = await makeFixtureWithNodes([
+      uiNode("n10", "Done", "Done"),
+      uiNode("n11", "Done", "Done"),
+    ]);
+    const server = await connectWeak(fixture);
+
+    const waitExact = await callTool(server, "phone_run", { script: '- wait: "Done"' });
+    expect(waitExact.isError, JSON.stringify(waitExact.structuredContent)).toBe(false);
+    expect(resultOf(waitExact).ok).toBe(true);
+
+    const assertExact = await callTool(server, "phone_run", { script: '- assertVisible: "Done"' });
+    expect(assertExact.isError, JSON.stringify(assertExact.structuredContent)).toBe(false);
+    expect(resultOf(assertExact).ok).toBe(true);
+
+    const tapExact = await callTool(server, "phone_run", { script: '- tapOn: "Done"' });
+    expect(tapExact.isError).toBe(true);
+    expect(resultOf(tapExact).error).toMatchObject({
+      code: "action_failed",
+      reason: "ambiguous_target",
+      stepIndex: 1,
+    });
+    expect(fixture.mock.receivedActions).toHaveLength(0);
+  });
+
+  it("times out wait notVisible instead of failing ambiguous when several texts match", async () => {
+    const fixture = await makeFixtureWithNodes([
+      uiNode("n10", "Message sent", "Message sent", false),
+      uiNode("n11", "Payment sent", "Payment sent", false),
+    ]);
+    const server = await connectWeak(fixture);
+
+    const notVisibleContains = await callTool(server, "phone_run", {
+      script: ["- extendedWaitUntil:", '    notVisible: "sent"', "    contains: true", "    timeout: 60"].join("\n"),
+    });
+    expect(notVisibleContains.isError).toBe(true);
+    const result = resultOf(notVisibleContains);
+    expect(result.error).toMatchObject({ code: "timeout", reason: "wait_timeout", stepIndex: 1 });
+    expect(result.error?.reason).not.toBe("ambiguous_target");
   });
 
   it("retries a refused stale_ref tap once after re-reading state and resolving the target again", async () => {
