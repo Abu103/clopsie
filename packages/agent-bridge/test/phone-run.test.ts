@@ -957,6 +957,126 @@ describe("phone_run execution over the loopback mock bridge", () => {
     expect(visibleResult.state?.visibleText).toEqual(expect.arrayContaining(["Finished"]));
   });
 
+  it("keeps waiting on a busy screen past 200 advancing revisions until the target appears", async () => {
+    const fixture = await makeFixture(makeV12Options());
+    const server = await connectWeak(fixture);
+    const base = fixture.bridge.eyeState();
+    let watchCalls = 0;
+    fixture.bridge.eyeWatch = async (_device, options) => {
+      watchCalls += 1;
+      const revision = base.state.revision + watchCalls;
+      const visibleText =
+        watchCalls >= 250 ? [...base.state.visibleText, "Finished"] : [...base.state.visibleText];
+      const state = { ...base.state, revision, visibleText };
+      return {
+        device: base.device,
+        changed: true,
+        timedOut: false,
+        sinceSeq: null,
+        sinceRevision: options?.sinceRevision ?? null,
+        seq: state.seq,
+        revision,
+        timestamp: state.timestamp,
+        state,
+        diff: null,
+      };
+    };
+
+    const response = await callTool(server, "phone_run", {
+      script: ["- extendedWaitUntil:", '    visible: "Finished"', "    timeout: 2000"].join("\n"),
+    });
+    expect(response.isError, JSON.stringify(response.structuredContent)).toBe(false);
+    const result = resultOf(response);
+    expect(result.ok).toBe(true);
+    expect(result.stepsRun).toBe(1);
+    expect(watchCalls).toBe(250);
+    expect(result.steps[0].detail).toContain("observed at rev");
+    expect(result.state?.visibleText).toEqual(expect.arrayContaining(["Finished"]));
+  });
+
+  it("bounds a busy screen that never reaches the target by the timeout deadline", async () => {
+    const fixture = await makeFixture(makeV12Options());
+    const server = await connectWeak(fixture);
+    const base = fixture.bridge.eyeState();
+    const realNow = Date.now;
+    let fakeNow = realNow();
+    let watchCalls = 0;
+    Date.now = () => fakeNow;
+    try {
+      fixture.bridge.eyeWatch = async (_device, options) => {
+        watchCalls += 1;
+        fakeNow += 1;
+        const revision = base.state.revision + watchCalls;
+        const state = { ...base.state, revision };
+        return {
+          device: base.device,
+          changed: true,
+          timedOut: false,
+          sinceSeq: null,
+          sinceRevision: options?.sinceRevision ?? null,
+          seq: state.seq,
+          revision,
+          timestamp: state.timestamp,
+          state,
+          diff: null,
+        };
+      };
+
+      const response = await callTool(server, "phone_run", {
+        script: ["- extendedWaitUntil:", '    visible: "Never"', "    timeout: 1000"].join("\n"),
+      });
+      expect(response.isError).toBe(true);
+      const result = resultOf(response);
+      expect(result.ok).toBe(false);
+      expect(result.failedStep).toBe(1);
+      expect(result.error).toMatchObject({ code: "timeout", reason: "wait_timeout", stepIndex: 1 });
+      expect(result.error?.hint).toMatch(/phone_observe/);
+      expect(result.error?.hint).not.toMatch(/eye_state/);
+      expect(result.steps[0].detail).toMatch(/timed out|timeout/i);
+      expect(watchCalls).toBe(1000);
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
+  it("ends the wait when a watch result does not advance the revision", async () => {
+    const fixture = await makeFixture(makeV12Options());
+    const server = await connectWeak(fixture);
+    const base = fixture.bridge.eyeState();
+    let watchCalls = 0;
+    fixture.bridge.eyeWatch = async (_device, options) => {
+      watchCalls += 1;
+      return {
+        device: base.device,
+        changed: true,
+        timedOut: false,
+        sinceSeq: null,
+        sinceRevision: options?.sinceRevision ?? null,
+        seq: base.state.seq,
+        revision: base.state.revision,
+        timestamp: base.state.timestamp,
+        state: base.state,
+        diff: null,
+      };
+    };
+
+    const startedAt = Date.now();
+    const response = await callTool(server, "phone_run", {
+      script: ["- extendedWaitUntil:", '    visible: "Never"', "    timeout: 5000"].join("\n"),
+    });
+    const elapsedMs = Date.now() - startedAt;
+    expect(response.isError).toBe(true);
+    const result = resultOf(response);
+    expect(result.ok).toBe(false);
+    expect(result.failedStep).toBe(1);
+    expect(result.error).toMatchObject({ code: "timeout", reason: "wait_timeout", stepIndex: 1 });
+    expect(result.error?.hint).toMatch(/phone_observe/);
+    expect(result.error?.hint).not.toMatch(/eye_state/);
+    expect(result.steps[0].detail).toMatch(/timed out|timeout/i);
+    expect(watchCalls).toBeLessThanOrEqual(2);
+    expect(elapsedMs).toBeLessThan(2000);
+  });
+
   it("returns an actionable timeout when wait or extendedWaitUntil times out", async () => {
     const fixture = await makeFixture(makeV12Options());
     const server = await connectWeak(fixture);

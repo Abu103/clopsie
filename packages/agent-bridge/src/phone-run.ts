@@ -31,8 +31,6 @@ export const PHONE_RUN_MAX_STEPS = 50;
 export const PHONE_RUN_DEFAULT_WAIT_TIMEOUT_MS = 5_000;
 export const PHONE_RUN_MAX_WAIT_TIMEOUT_MS = 60_000;
 
-const PHONE_RUN_MAX_WAIT_ITERATIONS = 200;
-
 const SCRIPT_COMMAND_HINT =
   "Supported command families: open (open, launchApp, openLink), tap (tapOn, tap), type (inputText, type), wait (wait, extendedWaitUntil), expect (expect, assertVisible, assertNotVisible). See the README for examples.";
 
@@ -1195,10 +1193,11 @@ async function executeWait(
     };
   }
   const deadline = Date.now() + timeoutMs;
-  for (let iteration = 0; iteration < PHONE_RUN_MAX_WAIT_ITERATIONS; iteration += 1) {
+  for (;;) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
-    const watch = await bridge.eyeWatch(device, { sinceRevision: current.revision, timeoutMs: remaining });
+    const previousRevision = current.revision;
+    const watch = await bridge.eyeWatch(device, { sinceRevision: previousRevision, timeoutMs: remaining });
     current = watch.state;
     const next = evaluateWaitTarget(current, target);
     if (next.status === "ambiguous") return ambiguousFailure(next.candidates);
@@ -1210,6 +1209,8 @@ async function executeWait(
       };
     }
     if (!watch.changed || watch.timedOut) break;
+    // The deadline bounds the wait; only a watch result that does not advance the revision ends it early.
+    if (current.revision <= previousRevision) break;
   }
   const error =
     target.type === "visible"
