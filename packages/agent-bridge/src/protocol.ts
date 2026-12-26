@@ -109,6 +109,7 @@ export const BRIDGE_ACTION_ERROR_CODES = [
   "no_handler",
   "no_ime_target",
   "unsupported",
+  "foreground_unknown",
 ] as const;
 
 export type BridgeActionErrorCode = (typeof BRIDGE_ACTION_ERROR_CODES)[number];

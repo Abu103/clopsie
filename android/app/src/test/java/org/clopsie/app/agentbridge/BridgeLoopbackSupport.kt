@@ -353,6 +353,10 @@ class FakeWindowSource(
     var screen = BridgeScreen(720, 1600)
     var ownAppForeground = false
     var ownAppForegroundThrows = false
+    /** Fixed tri-state foreground when set; null falls back to [ownAppForeground]. */
+    var foreground: BridgeForegroundState? = null
+    /** One-shot foreground states consumed before falling back to [foreground]. */
+    val foregroundSequence = java.util.ArrayDeque<BridgeForegroundState>()
     var lockedSecure = false
     var secureWindow = false
 
@@ -394,6 +398,13 @@ class FakeWindowSource(
     override fun isOwnAppForeground(): Boolean {
         if (ownAppForegroundThrows) throw IllegalStateException("window read failed")
         return ownAppForeground
+    }
+
+    override fun foregroundState(): BridgeForegroundState {
+        if (ownAppForegroundThrows) throw IllegalStateException("window read failed")
+        foregroundSequence.pollFirst()?.let { return it }
+        foreground?.let { return it }
+        return if (ownAppForeground) BridgeForegroundState.OWN_APP else BridgeForegroundState.OTHER_APP
     }
 
     override fun isKeyguardLockedSecure(): Boolean = lockedSecure
