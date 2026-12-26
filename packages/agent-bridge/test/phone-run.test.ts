@@ -3,11 +3,14 @@
  * loopback mock bridge, capability gating, failure handling, dry-run, and
  * safety reuse (sensitive packages, kill switch, audit redaction).
  */
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgentBridge } from "../src/bridge.js";
 import type { BridgeAuditEntry } from "../src/audit-log.js";
 import { BridgeError } from "../src/errors.js";
+import type { BridgeNode } from "../src/protocol.js";
 import {
   McpServer,
   type JsonRpcResponse,
@@ -63,6 +66,39 @@ function makeV12Options(extra: SetupBridgeOptions = {}, handler?: MockActionHand
       eye: { settleQuietMs: 20, settleTimeoutMs: 150, ...(extraBridge.eye ?? {}) },
     },
   };
+}
+
+function mockNodes(...nodes: BridgeNode[]): BridgeNode[] {
+  return [
+    { ref: "n1", role: "window", label: "Home", flags: ["enabled"], bounds: [0, 0, 1080, 2400] },
+    ...nodes,
+  ];
+}
+
+function uiNode(
+  ref: string,
+  label: string | undefined,
+  text: string | undefined,
+  interactive = true,
+): BridgeNode {
+  const node: BridgeNode = {
+    ref,
+    role: interactive ? "button" : "text",
+    flags: interactive ? ["clickable", "enabled"] : ["enabled"],
+    bounds: [48, 100, 672, 200],
+    parent: "n1",
+  };
+  if (label !== undefined) node.label = label;
+  if (text !== undefined) node.text = text;
+  return node;
+}
+
+async function makeFixtureWithNodes(nodes: BridgeNode[]): Promise<BridgeFixture> {
+  return makeFixture(
+    makeV12Options({
+      mock: { initialSnapshot: { nodes: mockNodes(...nodes) } },
+    }),
+  );
 }
 
 let nextId = 1;
@@ -478,6 +514,125 @@ describe("phone_run script parser", () => {
     expectInvalidScript(() => parsePhoneRunScript('- wait:\n    bogus: "x"'), /unknown field "bogus"/i);
   });
 
+  it("defaults tap, wait, and expect text matches to exact and accepts explicit contains fields", () => {
+    const plan = parsePhoneRunScript(
+      [
+        '- tapOn: "Save"',
+        "- tapOn:",
+        '    text: "Delete"',
+        "- tapOn:",
+        '    contains: "Delete"',
+        "- tapOn:",
+        '    text: "Delete"',
+        "    contains: true",
+        "- wait:",
+        '    visible: "Done"',
+        "- extendedWaitUntil:",
+        '    notVisible: "Loading"',
+        "    contains: true",
+        "- wait:",
+        '    contains: "Ready"',
+        '- assertVisible: "Done"',
+        "- expect:",
+        '    visible: "Done"',
+        "    contains: true",
+        "- assertNotVisible:",
+        '    contains: "Error"',
+        "- expect:",
+        '    notVisible: "Busy"',
+        "    contains: true",
+      ].join("\n"),
+    );
+    expect(plan.steps).toHaveLength(11);
+    expect(plan.steps[0]).toMatchObject({
+      command: "tap",
+      target: { type: "text", text: "Save", match: "exact" },
+    });
+    expect(plan.steps[1]).toMatchObject({
+      command: "tap",
+      target: { type: "text", text: "Delete", match: "exact" },
+    });
+    expect(plan.steps[2]).toMatchObject({
+      command: "tap",
+      target: { type: "text", text: "Delete", match: "contains" },
+    });
+    expect(plan.steps[3]).toMatchObject({
+      command: "tap",
+      target: { type: "text", text: "Delete", match: "contains" },
+    });
+    expect(plan.steps[4]).toMatchObject({
+      command: "wait",
+      target: { type: "visible", text: "Done", match: "exact" },
+    });
+    expect(plan.steps[5]).toMatchObject({
+      command: "wait",
+      target: { type: "notVisible", text: "Loading", match: "contains" },
+    });
+    expect(plan.steps[6]).toMatchObject({
+      command: "wait",
+      target: { type: "visible", text: "Ready", match: "contains" },
+    });
+    expect(plan.steps[7]).toMatchObject({
+      command: "expect",
+      visible: true,
+      text: "Done",
+      match: "exact",
+    });
+    expect(plan.steps[8]).toMatchObject({
+      command: "expect",
+      visible: true,
+      text: "Done",
+      match: "contains",
+    });
+    expect(plan.steps[9]).toMatchObject({
+      command: "expect",
+      visible: false,
+      text: "Error",
+      match: "contains",
+    });
+    expect(plan.steps[10]).toMatchObject({
+      command: "expect",
+      visible: false,
+      text: "Busy",
+      match: "contains",
+    });
+  });
+
+  it("rejects invalid contains fields before any phone call", () => {
+    expectInvalidScript(
+      () => parsePhoneRunScript('- tapOn:\n    contains: ""'),
+      /contains must not be empty/i,
+    );
+    expectInvalidScript(
+      () => parsePhoneRunScript("- tapOn:\n    contains: true"),
+      /contains: true requires text/i,
+    );
+    expectInvalidScript(
+      () => parsePhoneRunScript("- tapOn:\n    id: e2\n    contains: true"),
+      /contains applies only to a text target/i,
+    );
+    expectInvalidScript(
+      () => parsePhoneRunScript('- tapOn:\n    text: "Save"\n    contains: "Sav"'),
+      /only one target/i,
+    );
+    expectInvalidScript(
+      () => parsePhoneRunScript('- wait:\n    visible: "Done"\n    contains: "Done"'),
+      /only one of visible, notVisible, or contains/i,
+    );
+    expectInvalidScript(
+      () => parsePhoneRunScript("- wait:\n    contains: true"),
+      /contains: true requires visible/i,
+    );
+    expectInvalidScript(
+      () => parsePhoneRunScript('- expect:\n    visible: "Done"\n    contains: "Done"'),
+      /only one of visible, notVisible, or text, or contains/i,
+    );
+    expectInvalidScript(
+      () => parsePhoneRunScript("- expect:\n    contains: true"),
+      /contains: true requires visible/i,
+    );
+  });
+
   it("rejects malformed YAML and syntax errors with line context", () => {
     expectInvalidScript(() => parsePhoneRunScript(""), /contains no steps/i);
     expectInvalidScript(() => parsePhoneRunScript("# only a comment\n\n"), /contains no steps/i);
@@ -562,9 +717,9 @@ describe("phone_run execution over the loopback mock bridge", () => {
       '- tapOn: "Save"',
       `- inputText: "${secret}"`,
       "- extendedWaitUntil:",
-      '    visible: "Done"',
+      '    visible: "Done 1"',
       "    timeout: 2000",
-      '- assertVisible: "Done"',
+      '- assertVisible: "Done 1"',
       '- assertNotVisible: "Error"',
     ].join("\n");
     const response = await callTool(server, "phone_run", { script });
@@ -949,5 +1104,233 @@ describe("phone_run execution over the loopback mock bridge", () => {
     expect(result.failedStep).toBe(1);
     expect(["eye_not_started", "not_connected", "kill_switch"]).toContain(result.error?.code);
     expect(fixture.mock.receivedActions).toHaveLength(0);
+  });
+
+  it("taps exact interactive text and ignores longer labels that only contain it", async () => {
+    const fixture = await makeFixtureWithNodes([
+      uiNode("n10", "Delete", "Delete"),
+      uiNode("n11", "Delete all", "Delete all"),
+    ]);
+    const server = await connectWeak(fixture);
+    const response = await callTool(server, "phone_run", { script: '- tapOn: "Delete"' });
+    expect(response.isError, JSON.stringify(response.structuredContent)).toBe(false);
+    const result = resultOf(response);
+    expect(result.ok).toBe(true);
+    expect(result.steps[0].detail).toContain('tap text "Delete"');
+    expect(fixture.mock.receivedActions).toHaveLength(1);
+    expect(fixture.mock.receivedActions[0]).toMatchObject({ action: "tap", ref: "n10" });
+  });
+
+  it("fails an exact tap when only a substring target exists and taps it only with contains", async () => {
+    const fixture = await makeFixtureWithNodes([uiNode("n10", "Delete all", "Delete all")]);
+    const server = await connectWeak(fixture);
+
+    const exact = await callTool(server, "phone_run", { script: '- tapOn: "Delete"' });
+    expect(exact.isError).toBe(true);
+    const exactResult = resultOf(exact);
+    expect(exactResult.ok).toBe(false);
+    expect(exactResult.failedStep).toBe(1);
+    expect(exactResult.error).toMatchObject({ code: "action_failed", reason: "target_not_found", stepIndex: 1 });
+    expect(exactResult.error?.message).toMatch(/no interactive node matches text "Delete"/i);
+    expect(exactResult.error?.message).not.toContain("Delete all");
+    expect(fixture.mock.receivedActions).toHaveLength(0);
+
+    const contains = await callTool(server, "phone_run", {
+      script: ["- tapOn:", '    contains: "Delete"'].join("\n"),
+    });
+    expect(contains.isError, JSON.stringify(contains.structuredContent)).toBe(false);
+    const containsResult = resultOf(contains);
+    expect(containsResult.ok).toBe(true);
+    expect(containsResult.steps[0].detail).toContain("(contains)");
+    expect(fixture.mock.receivedActions).toHaveLength(1);
+    expect(fixture.mock.receivedActions[0]).toMatchObject({ action: "tap", ref: "n10" });
+  });
+
+  it("supports contains: true and contains: false as modifiers on tap text", async () => {
+    const fixture = await makeFixtureWithNodes([uiNode("n10", "Delete all", "Delete all")]);
+    const server = await connectWeak(fixture);
+
+    const exact = await callTool(server, "phone_run", {
+      script: ["- tapOn:", '    text: "Delete"', "    contains: false"].join("\n"),
+    });
+    expect(exact.isError).toBe(true);
+    expect(resultOf(exact).error).toMatchObject({ code: "action_failed", reason: "target_not_found" });
+    expect(fixture.mock.receivedActions).toHaveLength(0);
+
+    const contains = await callTool(server, "phone_run", {
+      script: ["- tapOn:", '    text: "Delete"', "    contains: true"].join("\n"),
+    });
+    expect(contains.isError, JSON.stringify(contains.structuredContent)).toBe(false);
+    expect(resultOf(contains).ok).toBe(true);
+    expect(fixture.mock.receivedActions[0]).toMatchObject({ action: "tap", ref: "n10" });
+  });
+
+  it("fails a tap when several interactive nodes match exact text and lists candidates", async () => {
+    const fixture = await makeFixtureWithNodes([
+      uiNode("n10", "Delete", "Delete"),
+      uiNode("n11", "Delete", "Delete"),
+    ]);
+    const server = await connectWeak(fixture);
+    const response = await callTool(server, "phone_run", { script: '- tapOn: "Delete"' });
+    expect(response.isError).toBe(true);
+    const result = resultOf(response);
+    expect(result.ok).toBe(false);
+    expect(result.failedStep).toBe(1);
+    expect(result.error).toMatchObject({ code: "action_failed", reason: "ambiguous_target", stepIndex: 1 });
+    expect(result.error?.message).toMatch(/multiple interactive nodes match text "Delete"/i);
+    expect((result.error?.message.match(/"Delete" \(e\d+\)/g) ?? []).length).toBe(2);
+    expect(result.error?.hint).toMatch(/phone_observe|ref|id/i);
+    expect(fixture.mock.receivedActions).toHaveLength(0);
+  });
+
+  it("fails a contains tap when several interactive nodes match and lists candidate texts", async () => {
+    const fixture = await makeFixtureWithNodes([
+      uiNode("n10", "Delete all", "Delete all"),
+      uiNode("n11", "Delete one", "Delete one"),
+      uiNode("n12", "Cancel", "Cancel"),
+    ]);
+    const server = await connectWeak(fixture);
+    const response = await callTool(server, "phone_run", {
+      script: ["- tapOn:", '    contains: "Delete"'].join("\n"),
+    });
+    expect(response.isError).toBe(true);
+    const result = resultOf(response);
+    expect(result.ok).toBe(false);
+    expect(result.failedStep).toBe(1);
+    expect(result.error).toMatchObject({ code: "action_failed", reason: "ambiguous_target", stepIndex: 1 });
+    expect(result.error?.message).toContain("Delete all");
+    expect(result.error?.message).toContain("Delete one");
+    expect(result.error?.message).not.toContain("Cancel");
+    expect(fixture.mock.receivedActions).toHaveLength(0);
+  });
+
+  it("matches assertVisible and assertNotVisible exactly unless contains is set", async () => {
+    const fixture = await makeFixtureWithNodes([
+      uiNode("n10", "Payment not sent", "Payment not sent", false),
+    ]);
+    const server = await connectWeak(fixture);
+
+    const substring = await callTool(server, "phone_run", { script: '- assertVisible: "sent"' });
+    expect(substring.isError).toBe(true);
+    const substringResult = resultOf(substring);
+    expect(substringResult.error).toMatchObject({ code: "action_failed", reason: "expect_failed", stepIndex: 1 });
+    expect(substringResult.error?.message).toMatch(/not visible/i);
+    expect(substringResult.error?.hint).toMatch(/exact|contains/i);
+
+    const exact = await callTool(server, "phone_run", { script: '- assertVisible: "Payment not sent"' });
+    expect(exact.isError, JSON.stringify(exact.structuredContent)).toBe(false);
+
+    const contains = await callTool(server, "phone_run", {
+      script: ["- assertVisible:", '    contains: "sent"'].join("\n"),
+    });
+    expect(contains.isError, JSON.stringify(contains.structuredContent)).toBe(false);
+
+    const notVisibleExact = await callTool(server, "phone_run", { script: '- assertNotVisible: "sent"' });
+    expect(notVisibleExact.isError, JSON.stringify(notVisibleExact.structuredContent)).toBe(false);
+
+    const notVisibleContains = await callTool(server, "phone_run", {
+      script: ["- assertNotVisible:", '    contains: "sent"'].join("\n"),
+    });
+    expect(notVisibleContains.isError).toBe(true);
+    const notVisibleContainsResult = resultOf(notVisibleContains);
+    expect(notVisibleContainsResult.error).toMatchObject({ code: "action_failed", reason: "expect_failed" });
+    expect(notVisibleContainsResult.error?.hint).toMatch(/still visible/i);
+
+    const expectNotVisibleContains = await callTool(server, "phone_run", {
+      script: ["- expect:", '    notVisible: "sent"', "    contains: true"].join("\n"),
+    });
+    expect(expectNotVisibleContains.isError).toBe(true);
+    expect(resultOf(expectNotVisibleContains).error).toMatchObject({
+      code: "action_failed",
+      reason: "expect_failed",
+    });
+  });
+
+  it("waits for exact visible text by default and matches substrings only with contains", async () => {
+    const fixture = await makeFixtureWithNodes([
+      uiNode("n10", "Payment sent", "Payment sent", false),
+    ]);
+    const server = await connectWeak(fixture);
+
+    const timeout = await callTool(server, "phone_run", {
+      script: ["- extendedWaitUntil:", '    visible: "sent"', "    timeout: 60"].join("\n"),
+    });
+    expect(timeout.isError).toBe(true);
+    expect(resultOf(timeout).error).toMatchObject({
+      code: "timeout",
+      reason: "wait_timeout",
+      stepIndex: 1,
+    });
+
+    const exact = await callTool(server, "phone_run", {
+      script: ["- extendedWaitUntil:", '    visible: "Payment sent"', "    timeout: 500"].join("\n"),
+    });
+    expect(exact.isError, JSON.stringify(exact.structuredContent)).toBe(false);
+
+    const contains = await callTool(server, "phone_run", {
+      script: ["- extendedWaitUntil:", '    contains: "sent"', "    timeout: 500"].join("\n"),
+    });
+    expect(contains.isError, JSON.stringify(contains.structuredContent)).toBe(false);
+
+    const notVisibleExact = await callTool(server, "phone_run", {
+      script: ["- extendedWaitUntil:", '    notVisible: "sent"', "    timeout: 500"].join("\n"),
+    });
+    expect(notVisibleExact.isError, JSON.stringify(notVisibleExact.structuredContent)).toBe(false);
+
+    const notVisibleContains = await callTool(server, "phone_run", {
+      script: ["- extendedWaitUntil:", '    notVisible: "sent"', "    contains: true", "    timeout: 60"].join("\n"),
+    });
+    expect(notVisibleContains.isError).toBe(true);
+    expect(resultOf(notVisibleContains).error).toMatchObject({ code: "timeout", reason: "wait_timeout" });
+  });
+
+  it("fails wait and expect when contains matches several texts and lists candidates", async () => {
+    const fixture = await makeFixtureWithNodes([
+      uiNode("n10", "Message sent", "Message sent", false),
+      uiNode("n11", "Payment sent", "Payment sent", false),
+    ]);
+    const server = await connectWeak(fixture);
+
+    const waitAmbiguous = await callTool(server, "phone_run", {
+      script: ["- extendedWaitUntil:", '    contains: "sent"', "    timeout: 500"].join("\n"),
+    });
+    expect(waitAmbiguous.isError).toBe(true);
+    const waitResult = resultOf(waitAmbiguous);
+    expect(waitResult.error).toMatchObject({ code: "action_failed", reason: "ambiguous_target", stepIndex: 1 });
+    expect(waitResult.error?.message).toContain("Message sent");
+    expect(waitResult.error?.message).toContain("Payment sent");
+    expect(waitResult.error?.hint).toMatch(/phone_observe|exact|contains/i);
+
+    const expectAmbiguous = await callTool(server, "phone_run", {
+      script: ["- assertVisible:", '    contains: "sent"'].join("\n"),
+    });
+    expect(expectAmbiguous.isError).toBe(true);
+    const expectResult = resultOf(expectAmbiguous);
+    expect(expectResult.error).toMatchObject({ code: "action_failed", reason: "ambiguous_target" });
+    expect(expectResult.error?.message).toContain("Message sent");
+    expect(expectResult.error?.message).toContain("Payment sent");
+
+    const notVisibleContains = await callTool(server, "phone_run", {
+      script: ["- assertNotVisible:", '    contains: "sent"'].join("\n"),
+    });
+    expect(notVisibleContains.isError).toBe(true);
+    const notVisibleResult = resultOf(notVisibleContains);
+    expect(notVisibleResult.error).toMatchObject({ code: "action_failed", reason: "expect_failed" });
+    expect(notVisibleResult.error?.message).toContain("Message sent");
+    expect(notVisibleResult.error?.message).toContain("Payment sent");
+  });
+});
+
+describe("phone_run benchmark flows", () => {
+  it("all committed benchmark flows parse with the exact/contains matcher", async () => {
+    const flowDir = fileURLToPath(new URL("../../../docs/benchmarks/phone-run-flows/", import.meta.url));
+    const entries = await readdir(flowDir, { recursive: true });
+    const flows = entries.filter((entry) => entry.endsWith(".yaml"));
+    expect(flows.length).toBeGreaterThanOrEqual(14);
+    for (const flow of flows) {
+      const script = await readFile(join(flowDir, flow), "utf8");
+      const plan = parsePhoneRunScript(script);
+      expect(plan.steps.length).toBeGreaterThan(0);
+    }
   });
 });

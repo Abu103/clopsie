@@ -46,8 +46,10 @@ export type PhoneRunOpenTarget =
   | { type: "launchApp"; package: string }
   | { type: "openUrl"; url: string };
 
+export type PhoneRunTextMatch = "exact" | "contains";
+
 export type PhoneRunTapTarget =
-  | { type: "text"; text: string }
+  | { type: "text"; text: string; match: PhoneRunTextMatch }
   | { type: "id"; id: string }
   | { type: "ref"; ref: string }
   | { type: "coords"; x: number; y: number }
@@ -55,8 +57,8 @@ export type PhoneRunTapTarget =
 
 export type PhoneRunWaitTarget =
   | { type: "change" }
-  | { type: "visible"; text: string }
-  | { type: "notVisible"; text: string };
+  | { type: "visible"; text: string; match: PhoneRunTextMatch }
+  | { type: "notVisible"; text: string; match: PhoneRunTextMatch };
 
 interface PhoneRunStepBase {
   /** 1-based step index in script order. */
@@ -94,6 +96,7 @@ export interface PhoneRunExpectStep extends PhoneRunStepBase {
   command: "expect";
   visible: boolean;
   text: string;
+  match: PhoneRunTextMatch;
 }
 
 export type PhoneRunStep =
@@ -244,6 +247,10 @@ function quoteText(value: string, maxChars = 120): string {
   return JSON.stringify(clipped);
 }
 
+function containsSuffix(match: PhoneRunTextMatch): string {
+  return match === "contains" ? " (contains)" : "";
+}
+
 /** Remove a YAML comment starting with "#" outside single or double quotes. */
 function stripComment(line: string): string {
   let inSingle = false;
@@ -336,6 +343,21 @@ function requireNonEmptyText(value: string, line: number, name: string): string 
     throw scriptError(line, `${name} must not be empty`);
   }
   return value;
+}
+
+/**
+ * A quoted value is always substring text (so `contains: "true"` searches for
+ * the literal text "true"). An unquoted true/false toggles substring matching
+ * for the step's text field instead.
+ */
+function parseContainsField(
+  scalar: ParsedScalar,
+  line: number,
+): { kind: "mode"; match: PhoneRunTextMatch } | { kind: "text"; text: string } {
+  if (!scalar.quoted && (scalar.value === "true" || scalar.value === "false")) {
+    return { kind: "mode", match: scalar.value === "true" ? "contains" : "exact" };
+  }
+  return { kind: "text", text: requireNonEmptyText(scalar.value, line, "contains") };
 }
 
 function parseRefLike(value: string, line: number, name: string): string {
@@ -489,7 +511,7 @@ function parseTapTarget(
   fieldMap: ReadonlyMap<string, ParsedScalar>,
 ): PhoneRunTapTarget {
   const { alias } = pending;
-  rejectUnknownFields(alias, line, fieldMap, ["text", "id", "ref", "x", "y", "point"]);
+  rejectUnknownFields(alias, line, fieldMap, ["text", "id", "ref", "x", "y", "point", "contains"]);
   let target: PhoneRunTapTarget | undefined;
   const setTarget = (next: PhoneRunTapTarget): void => {
     if (target !== undefined) {
@@ -498,11 +520,15 @@ function parseTapTarget(
     target = next;
   };
   if (pending.inline !== undefined) {
-    setTarget({ type: "text", text: requireNonEmptyText(pending.inline.value, line, `${alias} text`) });
+    setTarget({
+      type: "text",
+      text: requireNonEmptyText(pending.inline.value, line, `${alias} text`),
+      match: "exact",
+    });
   }
   const textField = fieldMap.get("text");
   if (textField !== undefined) {
-    setTarget({ type: "text", text: requireNonEmptyText(textField.value, line, "text") });
+    setTarget({ type: "text", text: requireNonEmptyText(textField.value, line, "text"), match: "exact" });
   }
   const idField = fieldMap.get("id");
   if (idField !== undefined) {
@@ -528,11 +554,28 @@ function parseTapTarget(
   if (pointField !== undefined) {
     setTarget(parsePoint(pointField.value, line));
   }
+  const containsField = fieldMap.get("contains");
+  if (containsField !== undefined) {
+    const parsed = parseContainsField(containsField, line);
+    if (parsed.kind === "text") {
+      setTarget({ type: "text", text: parsed.text, match: "contains" });
+    } else if (target === undefined) {
+      throw scriptError(
+        line,
+        `${alias} contains: ${parsed.match === "contains" ? "true" : "false"} requires text: or a contains text value`,
+        'Use "text: \\"Delete\\"" with "contains: true", or "contains: \\"Delete\\"".',
+      );
+    } else if (target.type !== "text") {
+      throw scriptError(line, `${alias} contains applies only to a text target`);
+    } else {
+      target = { ...target, match: parsed.match };
+    }
+  }
   if (target === undefined) {
     throw scriptError(
       line,
-      `${alias} requires one of text, id, ref, x and y, or point`,
-      'Use "- tapOn: \\"Save\\"" or fields text, id, ref, x and y, or point.',
+      `${alias} requires one of text, id, ref, x and y, or point (contains: adds substring text matching)`,
+      'Use "- tapOn: \\"Save\\"" for exact text, or fields text, contains, id, ref, x and y, or point.',
     );
   }
   return target;
@@ -563,7 +606,7 @@ function parseWaitStep(
   fieldMap: ReadonlyMap<string, ParsedScalar>,
 ): { target: PhoneRunWaitTarget; timeoutMs: number } {
   const { alias } = pending;
-  rejectUnknownFields(alias, line, fieldMap, ["visible", "notVisible", "timeout", "timeoutMs"]);
+  rejectUnknownFields(alias, line, fieldMap, ["visible", "notVisible", "timeout", "timeoutMs", "contains"]);
   let target: PhoneRunWaitTarget = { type: "change" };
   let timeoutMs = PHONE_RUN_DEFAULT_WAIT_TIMEOUT_MS;
   let inlineTimeout = false;
@@ -572,7 +615,11 @@ function parseWaitStep(
       timeoutMs = parseTimeout(pending.inline.value, line, "timeout");
       inlineTimeout = true;
     } else {
-      target = { type: "visible", text: requireNonEmptyText(pending.inline.value, line, "wait text") };
+      target = {
+        type: "visible",
+        text: requireNonEmptyText(pending.inline.value, line, "wait text"),
+        match: "exact",
+      };
     }
   }
   const visibleField = fieldMap.get("visible");
@@ -581,9 +628,31 @@ function parseWaitStep(
     throw scriptError(line, `${alias} accepts visible or notVisible, not both`);
   }
   if (visibleField !== undefined) {
-    target = { type: "visible", text: requireNonEmptyText(visibleField.value, line, "visible") };
+    target = { type: "visible", text: requireNonEmptyText(visibleField.value, line, "visible"), match: "exact" };
   } else if (notVisibleField !== undefined) {
-    target = { type: "notVisible", text: requireNonEmptyText(notVisibleField.value, line, "notVisible") };
+    target = {
+      type: "notVisible",
+      text: requireNonEmptyText(notVisibleField.value, line, "notVisible"),
+      match: "exact",
+    };
+  }
+  const containsField = fieldMap.get("contains");
+  if (containsField !== undefined) {
+    const parsed = parseContainsField(containsField, line);
+    if (parsed.kind === "text") {
+      if (visibleField !== undefined || notVisibleField !== undefined) {
+        throw scriptError(line, `${alias} accepts only one of visible, notVisible, or contains`);
+      }
+      target = { type: "visible", text: parsed.text, match: "contains" };
+    } else if (target.type === "change") {
+      throw scriptError(
+        line,
+        `${alias} contains: ${parsed.match === "contains" ? "true" : "false"} requires visible, notVisible, or a contains text value`,
+        'Use "visible: \\"Done\\"" with "contains: true", or "contains: \\"Done\\"".',
+      );
+    } else {
+      target = { ...target, match: parsed.match };
+    }
   }
   const timeoutField = fieldMap.get("timeout");
   const timeoutMsField = fieldMap.get("timeoutMs");
@@ -602,11 +671,12 @@ function parseExpectStep(
   pending: PendingStep,
   line: number,
   fieldMap: ReadonlyMap<string, ParsedScalar>,
-): { visible: boolean; text: string } {
+): { visible: boolean; text: string; match: PhoneRunTextMatch } {
   const { alias } = pending;
-  rejectUnknownFields(alias, line, fieldMap, ["visible", "notVisible", "text"]);
+  rejectUnknownFields(alias, line, fieldMap, ["visible", "notVisible", "text", "contains"]);
   let visible: boolean | undefined;
   let textValue: string | undefined;
+  let match: PhoneRunTextMatch = "exact";
   if (pending.inline !== undefined) {
     textValue = pending.inline.value;
     visible = alias !== "assertNotVisible";
@@ -634,6 +704,26 @@ function parseExpectStep(
     textValue = textField.value;
     visible = alias !== "assertNotVisible";
   }
+  const containsField = fieldMap.get("contains");
+  if (containsField !== undefined) {
+    const parsed = parseContainsField(containsField, line);
+    if (parsed.kind === "text") {
+      if (sources.length > 0) {
+        throw scriptError(line, `${alias} accepts only one of visible, notVisible, or text, or contains`);
+      }
+      textValue = parsed.text;
+      visible = alias !== "assertNotVisible";
+      match = "contains";
+    } else if (visible === undefined || textValue === undefined) {
+      throw scriptError(
+        line,
+        `${alias} contains: ${parsed.match === "contains" ? "true" : "false"} requires visible, notVisible, text, or a contains text value`,
+        'Use "- assertVisible: \\"Done\\"" with "contains: true", or "- assertVisible:" with "contains: \\"Done\\"".',
+      );
+    } else {
+      match = parsed.match;
+    }
+  }
   if (visible === undefined || textValue === undefined) {
     throw scriptError(
       line,
@@ -641,7 +731,7 @@ function parseExpectStep(
       'Use "- assertVisible: \\"Done\\"", "- assertNotVisible: \\"Error\\"", or "- expect:" with visible/notVisible.',
     );
   }
-  return { visible, text: requireNonEmptyText(textValue, line, alias) };
+  return { visible, text: requireNonEmptyText(textValue, line, alias), match };
 }
 
 function finalizeStep(pending: PendingStep, appId: string | undefined, stepIndex: number): PhoneRunStep {
@@ -671,7 +761,7 @@ function finalizeStep(pending: PendingStep, appId: string | undefined, stepIndex
     return { ...base, command: "wait", target: wait.target, timeoutMs: wait.timeoutMs };
   }
   const expect = parseExpectStep(pending, line, fieldMap);
-  return { ...base, command: "expect", visible: expect.visible, text: expect.text };
+  return { ...base, command: "expect", visible: expect.visible, text: expect.text, match: expect.match };
 }
 
 export function parsePhoneRunScript(script: string, options: { maxSteps?: number } = {}): PhoneRunPlan {
@@ -842,7 +932,7 @@ function describeStep(step: PhoneRunStep): string {
   }
   if (step.command === "tap") {
     const target = step.target;
-    if (target.type === "text") return `tap text ${quoteText(target.text)}`;
+    if (target.type === "text") return `tap text ${quoteText(target.text)}${containsSuffix(target.match)}`;
     if (target.type === "id") return `tap id ${target.id}`;
     if (target.type === "ref") return `tap ref ${target.ref}`;
     if (target.type === "coords") return `tap at ${target.x},${target.y}`;
@@ -853,27 +943,56 @@ function describeStep(step: PhoneRunStep): string {
   }
   if (step.command === "wait") {
     if (step.target.type === "change") return `wait for change (timeout ${step.timeoutMs} ms)`;
-    return `wait ${step.target.type} ${quoteText(step.target.text)} (timeout ${step.timeoutMs} ms)`;
+    return `wait ${step.target.type} ${quoteText(step.target.text)}${containsSuffix(step.target.match)} (timeout ${step.timeoutMs} ms)`;
   }
-  return `expect ${step.visible ? "visible" : "notVisible"} ${quoteText(step.text)}`;
+  return `expect ${step.visible ? "visible" : "notVisible"} ${quoteText(step.text)}${containsSuffix(step.match)}`;
 }
 
 function settleSummary(result: EyeActResult): string {
   return `settled=${result.settled ? "yes" : "no"} changed=${result.changed ? "yes" : "no"} rev=${result.revision}`;
 }
 
-function textVisible(state: EyeState, text: string): boolean {
-  return state.visibleText.some((entry) => entry.includes(text));
+function textMatches(entry: string, text: string, match: PhoneRunTextMatch): boolean {
+  return match === "exact" ? entry === text : entry.includes(text);
 }
 
-function findInteractiveNode(state: EyeState, text: string): EyeNodeSummary | null {
-  const exact = state.interactive.find((node) => node.label === text || node.text === text);
-  if (exact !== undefined) return exact;
-  return (
-    state.interactive.find(
-      (node) => (node.label ?? "").includes(text) || (node.text ?? "").includes(text),
-    ) ?? null
+/** Distinct visible texts that match; duplicate identical entries count once. */
+function matchVisibleTexts(state: EyeState, text: string, match: PhoneRunTextMatch): string[] {
+  const candidates = new Set<string>();
+  for (const entry of state.visibleText) {
+    if (textMatches(entry, text, match)) candidates.add(entry);
+  }
+  return [...candidates];
+}
+
+function interactiveNodeMatches(node: EyeNodeSummary, text: string, match: PhoneRunTextMatch): boolean {
+  return [node.label, node.text].some(
+    (candidate) => candidate !== undefined && textMatches(candidate, text, match),
   );
+}
+
+function matchInteractiveNodes(state: EyeState, text: string, match: PhoneRunTextMatch): EyeNodeSummary[] {
+  const seen = new Set<string>();
+  const matches: EyeNodeSummary[] = [];
+  for (const node of state.interactive) {
+    if (!interactiveNodeMatches(node, text, match) || seen.has(node.ref)) continue;
+    seen.add(node.ref);
+    matches.push(node);
+  }
+  return matches;
+}
+
+function candidateTexts(candidates: readonly string[]): string {
+  return candidates.map((entry) => quoteText(entry)).join(", ");
+}
+
+function candidateNodes(nodes: readonly EyeNodeSummary[]): string {
+  return nodes
+    .map((node) => {
+      const label = node.label ?? node.text ?? "(unlabeled)";
+      return `${quoteText(label)} (${node.ref})`;
+    })
+    .join(", ");
 }
 
 function summarizeState(state: EyeState): PhoneRunStateSummary {
@@ -941,22 +1060,38 @@ async function executeTap(
   let input: EyeActInput;
   let detailPrefix: string;
   if (target.type === "text") {
-    const node = findInteractiveNode(state, target.text);
-    if (node === null) {
-      const visible = textVisible(state, target.text);
+    const matchLabel = target.match;
+    const nodes = matchInteractiveNodes(state, target.text, matchLabel);
+    if (nodes.length === 0) {
+      const visible = matchVisibleTexts(state, target.text, matchLabel).length > 0;
+      const containsHint = matchLabel === "exact" ? " Use contains: if a substring match is intended." : "";
       return stepFailure(
         "action_failed",
-        `no interactive node matches text ${quoteText(target.text)}`,
+        `no interactive node matches text ${quoteText(target.text)} (${matchLabel} match)`,
         visible
-          ? `Text ${quoteText(target.text)} is visible but not on an interactive node. Call eye_state to inspect refs, or tap by coordinates or ref.`
-          : `No interactive node matches text ${quoteText(target.text)}. Call eye_state to inspect the current screen, or wait for the text with extendedWaitUntil first.`,
+          ? `Text ${quoteText(target.text)} is visible but not on an interactive node. Call eye_state to inspect refs, or tap by coordinates or ref.${containsHint}`
+          : `No interactive node matches text ${quoteText(target.text)}. Call eye_state to inspect the current screen, or wait for the text with extendedWaitUntil first.${containsHint}`,
         "target_not_found",
         state,
         `${describeStep(step)} | failed: no interactive node matched`,
       );
     }
+    if (nodes.length > 1) {
+      return stepFailure(
+        "action_failed",
+        `multiple interactive nodes match text ${quoteText(target.text)} (${matchLabel}): ${candidateNodes(nodes)}`,
+        `Several interactive nodes match text ${quoteText(target.text)}. Call eye_state to inspect refs and tap by ref or id, or use a more specific text or coordinates.`,
+        "ambiguous_target",
+        state,
+        `${describeStep(step)} | failed: ${nodes.length} interactive nodes matched`,
+      );
+    }
+    const node = nodes[0];
+    if (node === undefined) {
+      throw new BridgeError("internal_error", "matched interactive node list was empty");
+    }
     input = { action: "tap", ref: node.ref };
-    detailPrefix = `tap text ${quoteText(target.text)} -> ${node.ref}`;
+    detailPrefix = `tap text ${quoteText(target.text)}${containsSuffix(target.match)} -> ${node.ref}`;
   } else if (target.type === "id") {
     const node = state.interactive.find((entry) => entry.ref === target.id || entry.phoneRef === target.id);
     if (node === undefined) {
@@ -996,6 +1131,23 @@ async function executeType(
   return { ok: true, detail: `${describeStep(step)} | ${settleSummary(result)}`, state: result.state };
 }
 
+type WaitTargetState =
+  | { status: "satisfied" }
+  | { status: "pending"; candidates: string[] }
+  | { status: "ambiguous"; candidates: string[] };
+
+function evaluateWaitTarget(state: EyeState, target: PhoneRunWaitTarget): WaitTargetState {
+  if (target.type === "change") return { status: "pending", candidates: [] };
+  const matches = matchVisibleTexts(state, target.text, target.match);
+  if (target.type === "visible") {
+    if (matches.length === 1) return { status: "satisfied" };
+    if (matches.length > 1) return { status: "ambiguous", candidates: matches };
+    return { status: "pending", candidates: matches };
+  }
+  if (matches.length === 0) return { status: "satisfied" };
+  return { status: "pending", candidates: matches };
+}
+
 async function executeWait(
   bridge: PhoneRunBridge,
   device: string | undefined,
@@ -1024,12 +1176,21 @@ async function executeWait(
       `wait for change (timeout ${timeoutMs} ms) | timed out`,
     );
   }
-  const satisfied = (next: EyeState): boolean =>
-    target.type === "visible" ? textVisible(next, target.text) : !textVisible(next, target.text);
-  if (satisfied(current)) {
+  const ambiguousFailure = (matches: readonly string[]): StepOutcome =>
+    stepFailure(
+      "action_failed",
+      `wait ${target.type} ${quoteText(target.text)} (${target.match} match) matches multiple visible texts: ${candidateTexts(matches)}`,
+      `Several visible texts match ${quoteText(target.text)}. Use a more specific text or an exact value; contains: matches every text that includes it.`,
+      "ambiguous_target",
+      current,
+      `${describeStep(step)} | failed: ${matches.length} visible texts matched`,
+    );
+  const initial = evaluateWaitTarget(current, target);
+  if (initial.status === "ambiguous") return ambiguousFailure(initial.candidates);
+  if (initial.status === "satisfied") {
     return {
       ok: true,
-      detail: `wait ${target.type} ${quoteText(target.text)} | already ${target.type === "visible" ? "visible" : "not visible"} at rev ${current.revision}`,
+      detail: `wait ${target.type} ${quoteText(target.text)}${containsSuffix(target.match)} | already ${target.type === "visible" ? "visible" : "not visible"} at rev ${current.revision}`,
       state: current,
     };
   }
@@ -1039,10 +1200,12 @@ async function executeWait(
     if (remaining <= 0) break;
     const watch = await bridge.eyeWatch(device, { sinceRevision: current.revision, timeoutMs: remaining });
     current = watch.state;
-    if (satisfied(current)) {
+    const next = evaluateWaitTarget(current, target);
+    if (next.status === "ambiguous") return ambiguousFailure(next.candidates);
+    if (next.status === "satisfied") {
       return {
         ok: true,
-        detail: `wait ${target.type} ${quoteText(target.text)} | observed at rev ${current.revision}`,
+        detail: `wait ${target.type} ${quoteText(target.text)}${containsSuffix(target.match)} | observed at rev ${current.revision}`,
         state: current,
       };
     }
@@ -1052,15 +1215,15 @@ async function executeWait(
     target.type === "visible"
       ? new BridgeError(
           "timeout",
-          `wait timed out after ${timeoutMs} ms waiting for text ${quoteText(target.text)}`,
+          `wait timed out after ${timeoutMs} ms waiting for text ${quoteText(target.text)} (${target.match} match)`,
           {
             reason: "wait_timeout",
-            hint: `Text ${quoteText(target.text)} did not become visible within ${timeoutMs} ms. Call eye_state to inspect the current screen, or increase timeout (max ${PHONE_RUN_MAX_WAIT_TIMEOUT_MS} ms).`,
+            hint: `Text ${quoteText(target.text)} did not become visible within ${timeoutMs} ms. Call eye_state to inspect the current screen, or increase timeout (max ${PHONE_RUN_MAX_WAIT_TIMEOUT_MS} ms).${target.match === "exact" ? " Use contains: if a substring match is intended." : ""}`,
           },
         )
       : new BridgeError(
           "timeout",
-          `wait timed out after ${timeoutMs} ms waiting for text ${quoteText(target.text)} to disappear`,
+          `wait timed out after ${timeoutMs} ms waiting for text ${quoteText(target.text)} to disappear (${target.match} match)`,
           {
             reason: "wait_timeout",
             hint: `Text ${quoteText(target.text)} was still visible after ${timeoutMs} ms. Dismiss or navigate away first, or increase timeout (max ${PHONE_RUN_MAX_WAIT_TIMEOUT_MS} ms).`,
@@ -1068,45 +1231,56 @@ async function executeWait(
         );
   return {
     ok: false,
-    detail: `wait ${target.type} ${quoteText(target.text)} (timeout ${timeoutMs} ms) | timed out`,
+    detail: `wait ${target.type} ${quoteText(target.text)}${containsSuffix(target.match)} (timeout ${timeoutMs} ms) | timed out`,
     state: current,
     error,
   };
 }
 
 function executeExpect(step: PhoneRunExpectStep, state: EyeState): StepOutcome {
-  const found = textVisible(state, step.text);
+  const matches = matchVisibleTexts(state, step.text, step.match);
   if (step.visible) {
-    if (found) {
+    if (matches.length === 1) {
       return {
         ok: true,
-        detail: `expect visible ${quoteText(step.text)} | matched at rev ${state.revision}`,
+        detail: `expect visible ${quoteText(step.text)}${containsSuffix(step.match)} | matched at rev ${state.revision}`,
         state,
       };
     }
+    if (matches.length > 1) {
+      return stepFailure(
+        "action_failed",
+        `text ${quoteText(step.text)} (${step.match} match) matches multiple visible texts: ${candidateTexts(matches)}`,
+        `Several visible texts match ${quoteText(step.text)}. Use a more specific text or an exact value; contains: matches every text that includes it.`,
+        "ambiguous_target",
+        state,
+        `expect visible ${quoteText(step.text)}${containsSuffix(step.match)} | failed: ${matches.length} visible texts matched`,
+      );
+    }
     return stepFailure(
       "action_failed",
-      `text ${quoteText(step.text)} is not visible`,
-      `Text ${quoteText(step.text)} is not visible in the latest state. Call eye_state to inspect visible text, or use extendedWaitUntil visible before asserting.`,
+      `text ${quoteText(step.text)} is not visible (${step.match} match)`,
+      `Text ${quoteText(step.text)} is not visible in the latest state (${step.match} match). Call eye_state to inspect visible text, or use extendedWaitUntil visible before asserting.${step.match === "exact" ? " Use contains: if a substring match is intended." : ""}`,
       "expect_failed",
       state,
-      `expect visible ${quoteText(step.text)} | not visible at rev ${state.revision}`,
+      `expect visible ${quoteText(step.text)}${containsSuffix(step.match)} | not visible at rev ${state.revision}`,
     );
   }
-  if (!found) {
+  if (matches.length === 0) {
     return {
       ok: true,
-      detail: `expect notVisible ${quoteText(step.text)} | not visible at rev ${state.revision}`,
+      detail: `expect notVisible ${quoteText(step.text)}${containsSuffix(step.match)} | not visible at rev ${state.revision}`,
       state,
     };
   }
+  const matchedSuffix = matches.length > 1 ? `: ${candidateTexts(matches)}` : "";
   return stepFailure(
     "action_failed",
-    `text ${quoteText(step.text)} is still visible`,
-    `Text ${quoteText(step.text)} is still visible in the latest state. Dismiss or navigate away, then retry, or use extendedWaitUntil notVisible.`,
+    `text ${quoteText(step.text)} is still visible (${step.match} match)${matchedSuffix}`,
+    `Text ${quoteText(step.text)} is still visible in the latest state (${step.match} match). Dismiss or navigate away, then retry, or use extendedWaitUntil notVisible.`,
     "expect_failed",
     state,
-    `expect notVisible ${quoteText(step.text)} | still visible at rev ${state.revision}`,
+    `expect notVisible ${quoteText(step.text)}${containsSuffix(step.match)} | still visible at rev ${state.revision}`,
   );
 }
 
