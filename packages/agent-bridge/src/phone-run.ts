@@ -1129,10 +1129,7 @@ async function executeType(
   return { ok: true, detail: `${describeStep(step)} | ${settleSummary(result)}`, state: result.state };
 }
 
-type WaitTargetState =
-  | { status: "satisfied" }
-  | { status: "pending"; candidates: string[] }
-  | { status: "ambiguous"; candidates: string[] };
+type WaitTargetState = { status: "satisfied" } | { status: "pending" };
 
 type StepAttempt = { outcome: StepOutcome } | { error: unknown };
 
@@ -1182,15 +1179,12 @@ async function attemptStep(
 }
 
 function evaluateWaitTarget(state: EyeState, target: PhoneRunWaitTarget): WaitTargetState {
-  if (target.type === "change") return { status: "pending", candidates: [] };
+  if (target.type === "change") return { status: "pending" };
   const matches = matchVisibleTexts(state, target.text, target.match);
   if (target.type === "visible") {
-    if (matches.length === 1) return { status: "satisfied" };
-    if (matches.length > 1) return { status: "ambiguous", candidates: matches };
-    return { status: "pending", candidates: matches };
+    return matches.length >= 1 ? { status: "satisfied" } : { status: "pending" };
   }
-  if (matches.length === 0) return { status: "satisfied" };
-  return { status: "pending", candidates: matches };
+  return matches.length === 0 ? { status: "satisfied" } : { status: "pending" };
 }
 
 async function executeWait(
@@ -1221,17 +1215,7 @@ async function executeWait(
       `wait for change (timeout ${timeoutMs} ms) | timed out`,
     );
   }
-  const ambiguousFailure = (matches: readonly string[]): StepOutcome =>
-    stepFailure(
-      "action_failed",
-      `wait ${target.type} ${quoteText(target.text)} (${target.match} match) matches multiple visible texts: ${candidateTexts(matches)}`,
-      `Several visible texts match ${quoteText(target.text)}. Use a more specific text or an exact value; contains: matches every text that includes it.`,
-      "ambiguous_target",
-      current,
-      `${describeStep(step)} | failed: ${matches.length} visible texts matched`,
-    );
   const initial = evaluateWaitTarget(current, target);
-  if (initial.status === "ambiguous") return ambiguousFailure(initial.candidates);
   if (initial.status === "satisfied") {
     return {
       ok: true,
@@ -1247,7 +1231,6 @@ async function executeWait(
     const watch = await bridge.eyeWatch(device, { sinceRevision: previousRevision, timeoutMs: remaining });
     current = watch.state;
     const next = evaluateWaitTarget(current, target);
-    if (next.status === "ambiguous") return ambiguousFailure(next.candidates);
     if (next.status === "satisfied") {
       return {
         ok: true,
@@ -1288,22 +1271,12 @@ async function executeWait(
 function executeExpect(step: PhoneRunExpectStep, state: EyeState): StepOutcome {
   const matches = matchVisibleTexts(state, step.text, step.match);
   if (step.visible) {
-    if (matches.length === 1) {
+    if (matches.length >= 1) {
       return {
         ok: true,
         detail: `expect visible ${quoteText(step.text)}${containsSuffix(step.match)} | matched at rev ${state.revision}`,
         state,
       };
-    }
-    if (matches.length > 1) {
-      return stepFailure(
-        "action_failed",
-        `text ${quoteText(step.text)} (${step.match} match) matches multiple visible texts: ${candidateTexts(matches)}`,
-        `Several visible texts match ${quoteText(step.text)}. Use a more specific text or an exact value; contains: matches every text that includes it.`,
-        "ambiguous_target",
-        state,
-        `expect visible ${quoteText(step.text)}${containsSuffix(step.match)} | failed: ${matches.length} visible texts matched`,
-      );
     }
     return stepFailure(
       "action_failed",
