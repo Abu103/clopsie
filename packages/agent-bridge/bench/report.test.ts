@@ -54,7 +54,7 @@ describe("benchmark reports", () => {
     expect(human).toContain("| T01 |");
     expect(human).toContain("no phone");
     const list = formatTaskList(benchmarkTasks);
-    expect(list).toContain("A03 benchmark tasks (20)");
+    expect(list).toContain("A03 benchmark tasks (21)");
     expect(list).toContain("| T14 | blocked |");
   });
 

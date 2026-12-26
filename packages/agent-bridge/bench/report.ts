@@ -5,6 +5,7 @@ import type {
   BenchmarkStep,
   BenchmarkTask,
   DryRunResult,
+  LlmArm,
   TaskPreview,
   TaskValidationIssue,
 } from "./types.js";
@@ -62,12 +63,17 @@ export function buildTaskPreview(task: BenchmarkTask): TaskPreview {
     setup: [...task.setup],
     cleanup: [...task.cleanup],
     requiresSensitivePackageWaiver: task.requiresSensitivePackageWaiver === true,
+    ...(task.capabilities !== undefined ? { capabilities: [...task.capabilities] } : {}),
   };
 }
 
 export function buildDryRun(
   tasks: readonly BenchmarkTask[],
-  options: { policyName?: string; now?: () => number } = {},
+  options: {
+    policyName?: string;
+    now?: () => number;
+    llmPlan?: { arms: LlmArm[]; runsPerArm: number; tasks: number; totalTaskRuns: number };
+  } = {},
 ): DryRunResult {
   const issues = validateTaskCatalog(tasks);
   const counts = { ready: 0, needs_setup: 0, blocked: 0 };
@@ -86,11 +92,17 @@ export function buildDryRun(
     notes.push(`${counts.blocked} task(s) are blocked and are never executed.`);
   }
   notes.push("A baseline is meaningful only after #58 and #59 land; see docs/benchmarks/README.md.");
+  if (options.llmPlan !== undefined) {
+    notes.push(
+      `LLM plan: arms ${options.llmPlan.arms.join(", ")}, ${options.llmPlan.runsPerArm} run(s) per arm, ${options.llmPlan.tasks} task(s), ${options.llmPlan.totalTaskRuns} task runs. No model or phone call was made.`,
+    );
+  }
   return {
     schemaVersion: 1,
     mode: "dry-run",
     generatedAt: new Date((options.now ?? Date.now)()).toISOString(),
     policy: options.policyName ?? "scripted",
+    ...(options.llmPlan !== undefined ? { llmPlan: options.llmPlan } : {}),
     totalTasks: tasks.length,
     statusCounts: counts,
     validation: { ok: issues.length === 0, issues },
@@ -190,6 +202,9 @@ function formatLiveReport(result: BenchmarkRunResult): string {
     `- Executed: ${summary.executed}, passed: ${summary.passed}, failed: ${summary.failed}, skipped: ${summary.skipped}`,
     `- Pass rate: ${formatPercent(summary.passRate)}`,
     `- Tool calls: ${summary.toolCalls}; turns: ${summary.turns}`,
+    ...(summary.modelCalls > 0
+      ? [`- Model calls: ${summary.modelCalls}; input tokens: ${summary.inputTokens}; output tokens: ${summary.outputTokens}`]
+      : []),
     `- Task wall time: p50 ${formatMs(summary.taskDuration.p50Ms)}, p95 ${formatMs(summary.taskDuration.p95Ms)}`,
     `- Action wall time: p50 ${formatMs(summary.actionLatency.p50Ms)}, p95 ${formatMs(summary.actionLatency.p95Ms)} (n=${summary.actionLatency.count})`,
     `- Settle timeouts observed: ${summary.settleTimeouts}`,

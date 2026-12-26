@@ -9,3 +9,6 @@ export * from "./tasks.js";
 export * from "./report.js";
 export * from "./runner.js";
 export * from "./driver.js";
+export * from "./model-client.js";
+export * from "./llm-policy.js";
+export * from "./llm-benchmark.js";

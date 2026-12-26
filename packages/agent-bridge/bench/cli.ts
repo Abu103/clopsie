@@ -2,11 +2,19 @@
 
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import type { BenchmarkTask, DryRunResult } from "./types.js";
+import type { BenchmarkTask, DryRunResult, LlmArm, TaskCapability } from "./types.js";
+import { LLM_ARMS, TASK_CAPABILITIES } from "./types.js";
 import { benchmarkTasks } from "./tasks.js";
 import { buildDryRun, buildTaskPreview, formatHumanReport, formatJson, formatTaskList } from "./report.js";
 import { runBenchmark, DEFAULT_MAX_TASK_MS, DEFAULT_MAX_TOTAL_MS, DEFAULT_VERIFY_TIMEOUT_MS } from "./runner.js";
 import { AgentBridgeDriver, type AgentBridgeLike } from "./driver.js";
+import { formatLlmHumanReport, runLlmBenchmark, selectLlmTasks, type LlmBenchmarkOutcome } from "./llm-benchmark.js";
+import {
+  OpenAiCompatibleModelClient,
+  redactSecrets,
+  resolveBenchModelConfig,
+  type BenchModelConfig,
+} from "./model-client.js";
 
 export type CliMode = "run" | "dry-run" | "list" | "help";
 
@@ -24,6 +32,11 @@ export interface BenchmarkCliOptions {
   stateDir?: string;
   output?: string;
   artifactsDir?: string;
+  llm: boolean;
+  arm: "both" | LlmArm;
+  runs: number;
+  maxTurns: number;
+  capabilities: TaskCapability[] | null;
 }
 
 export class CliUsageError extends Error {
@@ -41,9 +54,19 @@ export function usage(): string {
     "  node bench/run.js [options]",
     "",
     "Modes:",
-    "  --list                  List the 20 tasks and exit.",
+    "  --list                  List the tasks and exit.",
     "  --dry-run               Validate and preview tasks without a phone or bridge.",
     "  --help                  Show this help.",
+    "",
+    "LLM options (with --llm):",
+    "  --arm both|phone_run|phone_observe_act  Arms to run (default both).",
+    "  --runs <n>              Repeats per arm (default 3, max 10).",
+    "  --max-turns <n>         Model turns per task (default 30).",
+    "  --capability <list>     Restrict default LLM tasks to typing,multi-screen,failure-recovery.",
+    "  Model config comes from the environment only:",
+    "    CLOPSIE_BENCH_API_KEY   Provider API key (set it in your shell; never in chat or argv).",
+    "    CLOPSIE_BENCH_MODEL     Tool-calling model id supported by the provider.",
+    "    CLOPSIE_BENCH_BASE_URL  OpenAI-compatible base URL (default https://api.openai.com/v1).",
     "",
     "Run options:",
     "  --include-setup         Run needs_setup tasks after their human setup is complete.",
@@ -90,6 +113,11 @@ export function parseBenchmarkArgs(argv: readonly string[]): BenchmarkCliOptions
     maxTaskMs: DEFAULT_MAX_TASK_MS,
     maxTotalMs: DEFAULT_MAX_TOTAL_MS,
     verifyTimeoutMs: DEFAULT_VERIFY_TIMEOUT_MS,
+    llm: false,
+    arm: "both",
+    runs: 3,
+    maxTurns: 30,
+    capabilities: null,
   };
   let list = false;
   let dryRun = false;
@@ -119,6 +147,41 @@ export function parseBenchmarkArgs(argv: readonly string[]): BenchmarkCliOptions
       case "--include-setup":
         options.includeSetup = true;
         break;
+      case "--llm":
+        options.llm = true;
+        break;
+      case "--arm": {
+        const arm = value();
+        if (arm !== "both" && !(LLM_ARMS as readonly string[]).includes(arm)) {
+          throw new CliUsageError(`--arm must be both, ${LLM_ARMS.join(", ")}`);
+        }
+        options.arm = arm as BenchmarkCliOptions["arm"];
+        break;
+      }
+      case "--runs": {
+        const runs = integerValue(value(), flag, 1);
+        if (runs > 10) throw new CliUsageError("--runs must be at most 10");
+        options.runs = runs;
+        break;
+      }
+      case "--max-turns": {
+        const maxTurns = integerValue(value(), flag, 1);
+        if (maxTurns > 500) throw new CliUsageError("--max-turns must be at most 500");
+        options.maxTurns = maxTurns;
+        break;
+      }
+      case "--capability": {
+        const raw = value();
+        const entries = raw.split(",").map((entry) => entry.trim()).filter((entry) => entry.length > 0);
+        if (entries.length === 0) throw new CliUsageError("--capability needs at least one capability");
+        for (const entry of entries) {
+          if (!(TASK_CAPABILITIES as readonly string[]).includes(entry)) {
+            throw new CliUsageError(`--capability must use: ${TASK_CAPABILITIES.join(", ")}`);
+          }
+        }
+        options.capabilities = [...new Set(entries)] as TaskCapability[];
+        break;
+      }
       case "--json":
         options.json = true;
         break;
@@ -181,6 +244,17 @@ function selectTasks(options: BenchmarkCliOptions): BenchmarkTask[] {
   return options.taskIds.map((id) => benchmarkTasks.find((task) => task.id === id) as BenchmarkTask);
 }
 
+function llmArmsOf(options: BenchmarkCliOptions): LlmArm[] {
+  return options.arm === "both" ? [...LLM_ARMS] : [options.arm];
+}
+
+function llmTasksOf(options: BenchmarkCliOptions, tasks: readonly BenchmarkTask[]): BenchmarkTask[] {
+  // An explicit --tasks list is the operator's choice; otherwise use the
+  // capability-tagged subset (typing, multi-screen, failure-recovery).
+  if (options.taskIds !== null) return [...tasks];
+  return selectLlmTasks(tasks, options.capabilities ?? undefined);
+}
+
 function artifactStamp(result: DryRunResult | { startedAt: string }): string {
   const value = "generatedAt" in result ? result.generatedAt : result.startedAt;
   return value.replace(/[:.]/g, "-");
@@ -188,7 +262,7 @@ function artifactStamp(result: DryRunResult | { startedAt: string }): string {
 
 async function emitResult(
   options: BenchmarkCliOptions,
-  result: DryRunResult | Awaited<ReturnType<typeof runBenchmark>>,
+  result: DryRunResult | Awaited<ReturnType<typeof runBenchmark>> | LlmBenchmarkOutcome,
   human: string,
   json: string,
 ): Promise<void> {
@@ -249,11 +323,59 @@ export async function main(argv: readonly string[]): Promise<number> {
   }
 
   if (options.mode === "dry-run") {
-    const dryRun = buildDryRun(tasks);
+    const dryRun = options.llm
+      ? buildDryRun(llmTasksOf(options, tasks), {
+          policyName: `llm:${llmArmsOf(options).join("+")}`,
+          llmPlan: {
+            arms: llmArmsOf(options),
+            runsPerArm: options.runs,
+            tasks: llmTasksOf(options, tasks).length,
+            totalTaskRuns: llmArmsOf(options).length * llmTasksOf(options, tasks).length * options.runs,
+          },
+        })
+      : buildDryRun(tasks);
     const human = formatHumanReport(dryRun);
     const json = formatJson(dryRun);
     await emitResult(options, dryRun, human, json);
     return dryRun.validation.ok ? 0 : 2;
+  }
+
+  if (options.llm) {
+    // Resolve the model config before touching the phone: a missing env var
+    // fails cleanly here, with no network call and no bridge session.
+    let config: BenchModelConfig;
+    try {
+      config = resolveBenchModelConfig(process.env);
+    } catch (error) {
+      process.stderr.write(`${redactSecrets(error instanceof Error ? error.message : String(error))}\n`);
+      return 2;
+    }
+    try {
+      const client = new OpenAiCompatibleModelClient(config);
+      const outcome = await runLlmBenchmark({
+        driverFactory: () => createDriver(options),
+        client,
+        tasks: llmTasksOf(options, tasks),
+        arms: llmArmsOf(options),
+        runs: options.runs,
+        maxTurns: options.maxTurns,
+        includeSetup: options.includeSetup,
+        maxTaskMs: options.maxTaskMs,
+        maxTotalMs: options.maxTotalMs,
+        verifyTimeoutMs: options.verifyTimeoutMs,
+        ...(options.device !== undefined ? { device: options.device } : {}),
+        ...(options.transport !== undefined ? { transport: options.transport } : {}),
+        ...(options.stateDir !== undefined ? { stateDir: options.stateDir } : {}),
+      });
+      await emitResult(options, outcome, formatLlmHumanReport(outcome), formatJson(outcome));
+      if (outcome.runs.some((run) => run.session.error !== undefined)) return 2;
+      return outcome.aggregate.arms.some((arm) => arm.totals.failed > 0) ? 1 : 0;
+    } catch (error) {
+      process.stderr.write(
+        `LLM benchmark failed: ${redactSecrets(error instanceof Error ? error.message : String(error))}\n`,
+      );
+      return 1;
+    }
   }
 
   try {

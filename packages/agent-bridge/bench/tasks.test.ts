@@ -9,7 +9,7 @@ function cloneTask(task: BenchmarkTask): BenchmarkTask {
 }
 
 describe("A03 benchmark task catalog", () => {
-  it("contains exactly the canonical 20 tasks with no validation issues", () => {
+  it("contains exactly the canonical 21 tasks with no validation issues", () => {
     expect(benchmarkTasks).toHaveLength(CANONICAL_TASK_COUNT);
     expect(validateTaskCatalog(benchmarkTasks, { requireCanonicalCount: true })).toEqual([]);
     expect(new Set(benchmarkTasks.map((task) => task.id)).size).toBe(CANONICAL_TASK_COUNT);
@@ -54,11 +54,20 @@ describe("A03 benchmark task catalog", () => {
   it("previews all tasks without a bridge", () => {
     const dryRun = buildDryRun(benchmarkTasks, { now: () => 1_700_000_000_000 });
     expect(dryRun.mode).toBe("dry-run");
-    expect(dryRun.totalTasks).toBe(20);
+    expect(dryRun.totalTasks).toBe(21);
     expect(dryRun.validation.ok).toBe(true);
-    expect(dryRun.tasks).toHaveLength(20);
-    expect(dryRun.statusCounts).toEqual({ ready: 13, needs_setup: 4, blocked: 3 });
+    expect(dryRun.tasks).toHaveLength(21);
+    expect(dryRun.statusCounts).toEqual({ ready: 14, needs_setup: 4, blocked: 3 });
     expect(dryRun.notes.join("\n")).toContain("no phone");
+  });
+
+  it("tags typing, multi-screen, and failure-recovery tasks for the LLM arms", () => {
+    const tagged = (capability: string) =>
+      benchmarkTasks.filter((task) => task.capabilities?.includes(capability as never)).map((task) => task.id);
+    expect(tagged("typing")).toEqual(["T02", "T09", "T18"]);
+    expect(tagged("multi-screen")).toContain("T19");
+    expect(tagged("multi-screen")).toContain("T21");
+    expect(tagged("failure-recovery")).toEqual(["T21"]);
   });
 
   it("reports schema, safety, and blocked-reason problems", () => {

@@ -7,10 +7,10 @@ import type {
   NodeSelector,
   TaskValidationIssue,
 } from "./types.js";
-import { TASK_CATEGORIES, TASK_STATUSES } from "./types.js";
+import { TASK_CAPABILITIES, TASK_CATEGORIES, TASK_STATUSES } from "./types.js";
 import { selectorHasCriterion } from "./selectors.js";
 
-export const CANONICAL_TASK_COUNT = 20;
+export const CANONICAL_TASK_COUNT = 21;
 
 const ID_PATTERN = /^[A-Z][A-Z0-9_-]{1,23}$/;
 const EMAIL_PATTERN = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i;
@@ -188,6 +188,16 @@ export function validateTaskCatalog(
     seen.add(taskId);
     if (!isNonEmptyString(task.title)) issues.push(issue(taskId, "title", "title is required"));
     if (!TASK_CATEGORIES.includes(task.category)) issues.push(issue(taskId, "category", "unknown category"));
+    if (task.capabilities !== undefined) {
+      const seenCapabilities = new Set<string>();
+      for (const capability of task.capabilities) {
+        if (!(TASK_CAPABILITIES as readonly string[]).includes(capability)) {
+          issues.push(issue(taskId, "capabilities", `unknown capability "${String(capability)}"`));
+        }
+        if (seenCapabilities.has(capability)) issues.push(issue(taskId, "capabilities", `duplicate capability "${capability}"`));
+        seenCapabilities.add(capability);
+      }
+    }
     if (!TASK_STATUSES.includes(task.status)) issues.push(issue(taskId, "status", "unknown status"));
     if (!isNonEmptyString(task.goal)) issues.push(issue(taskId, "goal", "goal is required"));
     if (!isStringArray(task.setup)) issues.push(issue(taskId, "setup", "setup must be a string array"));

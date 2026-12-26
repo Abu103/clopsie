@@ -60,6 +60,25 @@ Environment:
 - `CLOPSIE_EYE_ASK_URL` + `CLOPSIE_EYE_ASK_MODEL` (optional, plus optional `CLOPSIE_EYE_ASK_API_KEY`) configure the optional local OpenAI-compatible `eye_ask` provider in the MCP server. The URL must be loopback (`localhost`, `127.0.0.1`, or `::1`); no hosted model calls are made. Without these variables `eye_ask` uses the built-in deterministic `local-extractive` provider (no network).
 - OCR is an optional PC-side provider seam (`AgentBridgeOptions.eye.ocrProvider` / `EyeOptions.ocrProvider`). The default provider is `none`; accessibility text and frames still work, and `eye_clip` OCR is empty until a local provider is injected. No OCR engine dependency is bundled.
 
+## LLM-in-the-loop benchmark
+
+`bench/` contains the task 9 LLM benchmark layer. It reuses the same task catalog, runner, driver, and end-state verifier, and adds two arms: `phone_run` (one inline Maestro-like YAML script per turn through the real `phone_run` parser and executor) and `phone_observe_act` (separate `phone_observe` and `phone_act` tools). Both arms use the same model, task order, deadlines, reset, and verifier, and default to 3 repeats per arm.
+
+Model configuration is environment-only; no key or model id is hardcoded:
+
+- `CLOPSIE_BENCH_API_KEY`: provider API key. Required for `--llm` live runs; set it in your shell, never in argv or chat.
+- `CLOPSIE_BENCH_MODEL`: tool-calling model id supported by your OpenAI-compatible provider.
+- `CLOPSIE_BENCH_BASE_URL` (optional): OpenAI-compatible base URL, default `https://api.openai.com/v1`.
+
+With the workspace installed and `pnpm run build:core` completed, run the bench source directly with Bun (no bench compile step is needed):
+
+```bash
+bun packages/agent-bridge/bench/run.ts --llm --dry-run --json
+bun packages/agent-bridge/bench/run.ts --llm --arm both --runs 3 --max-turns 30 --artifacts-dir dist/llm-bench
+```
+
+`--dry-run` and `--list` are offline and need no model env. A live `--llm` run fails before touching the phone if `CLOPSIE_BENCH_API_KEY` or `CLOPSIE_BENCH_MODEL` is missing. The default LLM task selection is the capability-tagged subset (`typing`, `multi-screen`, `failure-recovery`); `--tasks` overrides it, and `--capability` narrows the default subset. `needs_setup` and blocked tasks keep the runner's skipped semantics and are never scored as model failures. Reports persist model call counts, provider API `usage` input/output tokens, wall time, and verifier outcomes; raw scripts, model messages, and typed text are not persisted, and keys are redacted from errors.
+
 ## Pairing and trust expectations
 
 The phone must be paired first using Clopsie Link v1 (`clopsie link pair` on this PC against the phone's Link listener on port 47923). This package reads the existing Link state directory:
