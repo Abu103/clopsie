@@ -111,6 +111,7 @@ object BridgeProtocol {
             "stale_ref", "password_refused", "secure_window", "own_app_refused", "locked", "busy", "failed",
             // v1.2 action codes.
             "app_not_found", "not_launchable", "invalid_url", "no_handler", "no_ime_target", "unsupported",
+            "foreground_unknown",
         )
 
     /** Unknown codes degrade to `failed`, matching the PC contract. */

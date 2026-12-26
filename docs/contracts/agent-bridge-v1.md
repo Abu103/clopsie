@@ -106,7 +106,7 @@ New optional fields:
 
 - `screenshot.captureId` echoes `capture.id` for a capture answer; streamed frames omit it. The PC prefers the frame whose id matches an in-flight capture, rejects a `captureId` that matches none as a protocol error, and falls back to FIFO when the field is absent.
 - `snapshot.truncated: true` means the phone node cap dropped nodes. Node `package` (1-256 chars) is the owning window package.
-- `action.result.code` is a closed enum: `stale_ref`, `password_refused`, `secure_window`, `own_app_refused`, `locked`, `busy`, and the generic `failed`. `elapsedMs` is a non-negative integer of phone execution time. An unknown code is treated as `failed`, never thrown.
+- `action.result.code` is a closed enum: `stale_ref`, `password_refused`, `secure_window`, `own_app_refused`, `locked`, `busy`, and the generic `failed`. v1.2 adds `app_not_found`, `not_launchable`, `invalid_url`, `no_handler`, `no_ime_target`, `unsupported`, and `foreground_unknown` below. `elapsedMs` is a non-negative integer of phone execution time. An unknown code is treated as `failed`, never thrown.
 
 Strict validation is preserved: when a capability was not advertised by the sender, its fields or actions are unknown keys/values and the receiver closes the connection with `protocol_error`. Size and rate limits are unchanged.
 
@@ -138,7 +138,12 @@ New actions:
 - `launchApp`: `package` is required, 1 to 255 chars, matching
   `^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$`. No `ref`, `x`, `y`, `text`,
   `durationMs`, or `direction`. The package must resolve to a `MAIN`/`LAUNCHER`
-  activity. The own package is refused with `own_app_refused`. No component, extras,
+  activity. The own package is refused with `own_app_refused`. When the foreground
+  window cannot be determined, the phone waits up to 2 seconds for a focused window:
+  the own package then fails `own_app_refused`, another package proceeds with the
+  launch, and a foreground still unknown after 2 seconds fails `foreground_unknown`
+  without launching (the `error` message says the foreground window could not be
+  determined; it does not claim Clopsie is in the foreground). No component, extras,
   flags, or data are accepted.
 - `openUrl`: `url` is required, 1 to 2048 chars, an absolute `http` or `https` URL with a
   non-empty host, no userinfo, and no control characters, whitespace, or backslash. No
@@ -155,12 +160,15 @@ New actions:
 
 Every new action runs through the existing serialized action queue and returns exactly
 one `action.result`. The existing `locked` and `own_app_refused` checks apply to all
-four. `elapsedMs` is the phone execution time, as in v1.1.
+four. `launchApp` alone waits up to 2 seconds for a focused window when the foreground
+is unknown and fails `foreground_unknown` if it stays unknown; `openUrl`,
+`notificationShade`, and `imeAction` keep the immediate fail-closed `own_app_refused`
+refusal on an unknown foreground. `elapsedMs` is the phone execution time, as in v1.1.
 
 New `action.result.code` values, added to the closed set:
 `app_not_found`, `not_launchable`, `invalid_url`, `no_handler`, `no_ime_target`,
-`unsupported`. `error` remains human-readable. An older PC normalizes an unknown code to
-`failed`, as before.
+`unsupported`, `foreground_unknown`. `error` remains human-readable. An older PC
+normalizes an unknown code to `failed`, as before.
 
 Validation stays strict. An action the phone did not advertise, an unknown field for the
 action, a wrong field type or length, a package or URL outside the policy rules, or a

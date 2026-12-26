@@ -97,6 +97,13 @@ class AccessibilityBridgeSensor(
     override fun isOwnAppForeground(): Boolean =
         BridgeForegroundGuard.isOwnAppForeground(ownPackage) { currentForegroundPackage() }
 
+    /** Tri-state foreground from the focused (else active) window package; unreadable is UNKNOWN. */
+    override fun foregroundState(): BridgeForegroundState = try {
+        BridgeForegroundGuard.classify(ownPackage, currentForegroundPackage())
+    } catch (_: Exception) {
+        BridgeForegroundState.UNKNOWN
+    }
+
     override fun isSecureWindow(): Boolean {
         if (!secureWindowObserved) return false
         val current = try {

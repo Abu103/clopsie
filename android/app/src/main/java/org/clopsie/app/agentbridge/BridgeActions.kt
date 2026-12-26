@@ -75,6 +75,9 @@ interface BridgeAppLauncher {
 
 enum class BridgeGlobalAction { BACK, HOME, RECENTS }
 
+/** Tri-state foreground read: resolved to the own app, another app, or unknown. */
+enum class BridgeForegroundState { OWN_APP, OTHER_APP, UNKNOWN }
+
 /** One bounded read of the current windows for act-time re-resolution. */
 sealed interface BridgeWindowRead {
     data class Ok(val windows: List<RawWindow>) : BridgeWindowRead
@@ -94,6 +97,19 @@ sealed interface BridgeWindowRead {
 interface BridgeWindowSource {
     fun screen(): BridgeScreen
     fun isOwnAppForeground(): Boolean
+
+    /**
+     * Tri-state foreground read for the own-app guard. Defaults preserve the
+     * legacy boolean probe (true -> OWN_APP, false -> OTHER_APP) and report a
+     * throwing probe as UNKNOWN; the Android sensor overrides this with the
+     * focused/active window package classification.
+     */
+    fun foregroundState(): BridgeForegroundState = try {
+        if (isOwnAppForeground()) BridgeForegroundState.OWN_APP else BridgeForegroundState.OTHER_APP
+    } catch (_: Exception) {
+        BridgeForegroundState.UNKNOWN
+    }
+
     fun isKeyguardLockedSecure(): Boolean
 
     /** True when the current window is FLAG_SECURE: actions fail with `secure_window`. */
@@ -143,9 +159,14 @@ interface BridgeRefResolver {
  * screen. Returning true means the action fails with `own_app_refused`.
  */
 object BridgeForegroundGuard {
+    fun classify(ownPackage: String, foregroundPackage: String?): BridgeForegroundState = when {
+        foregroundPackage.isNullOrBlank() -> BridgeForegroundState.UNKNOWN
+        foregroundPackage == ownPackage -> BridgeForegroundState.OWN_APP
+        else -> BridgeForegroundState.OTHER_APP
+    }
+
     fun isOwnAppForeground(ownPackage: String, foregroundPackage: () -> String?): Boolean = try {
-        val packageName = foregroundPackage()
-        packageName.isNullOrBlank() || packageName == ownPackage
+        classify(ownPackage, foregroundPackage()) != BridgeForegroundState.OTHER_APP
     } catch (_: Exception) {
         true
     }
@@ -166,6 +187,7 @@ object BridgeActionCodes {
     const val NO_HANDLER = "no_handler"
     const val NO_IME_TARGET = "no_ime_target"
     const val UNSUPPORTED = "unsupported"
+    const val FOREGROUND_UNKNOWN = "foreground_unknown"
 }
 
 data class BridgeActionOutcome(
@@ -195,6 +217,12 @@ class BridgeActionEngine(
     private val sensitivePackages: Set<String> = emptySet(),
     /** v1.2 platform action seam; null in pure-JVM callers that do not exercise those actions. */
     private val appLauncher: BridgeAppLauncher? = null,
+    /** launchApp foreground wait budget when the foreground window is unknown. */
+    private val foregroundWaitMs: Long = DEFAULT_FOREGROUND_WAIT_MS,
+    /** Poll interval while waiting for launchApp's foreground to resolve. */
+    private val foregroundPollMs: Long = DEFAULT_FOREGROUND_POLL_MS,
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val sleepMs: (Long) -> Unit = { delayMs -> Thread.sleep(delayMs) },
 ) {
     fun execute(action: ActionMessage, resolver: BridgeRefResolver): BridgeActionOutcome {
         // Global protection checks come first: they answer with the specific
@@ -202,17 +230,24 @@ class BridgeActionEngine(
         if (windows.isKeyguardLockedSecure()) {
             return BridgeActionOutcome.fail("the screen is locked", BridgeActionCodes.LOCKED)
         }
-        val ownAppForeground = try {
-            windows.isOwnAppForeground()
-        } catch (_: Exception) {
-            // Fail closed: an unknown foreground is not permission to act.
-            true
-        }
-        if (ownAppForeground) {
-            return BridgeActionOutcome.fail(
-                "Clopsie is in the foreground; the bridge does not drive its own UI",
-                BridgeActionCodes.OWN_APP_REFUSED,
-            )
+        when (val foreground = readForegroundState()) {
+            BridgeForegroundState.OWN_APP -> return ownAppRefused()
+            BridgeForegroundState.OTHER_APP -> Unit
+            BridgeForegroundState.UNKNOWN -> {
+                if (action.action == "launchApp") {
+                    // launchApp is the one action that waits for a focused window
+                    // (for example right after force-stop + HOME), then refuses
+                    // with its own code instead of claiming the own app is visible.
+                    when (awaitForegroundState()) {
+                        BridgeForegroundState.OWN_APP -> return ownAppRefused()
+                        BridgeForegroundState.UNKNOWN -> return foregroundUnknownRefusal()
+                        BridgeForegroundState.OTHER_APP -> Unit
+                    }
+                } else {
+                    // Fail closed: an unknown foreground is not permission to act.
+                    return ownAppRefused()
+                }
+            }
         }
         val secureWindow = try {
             windows.isSecureWindow()
@@ -258,6 +293,51 @@ class BridgeActionEngine(
             "notificationShade" -> notificationShade(action)
             "imeAction" -> imeAction()
             else -> BridgeActionOutcome.fail("unsupported action \"${action.action}\"")
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Foreground guard
+    // ------------------------------------------------------------------
+
+    private fun ownAppRefused(): BridgeActionOutcome = BridgeActionOutcome.fail(
+        "Clopsie is in the foreground; the bridge does not drive its own UI",
+        BridgeActionCodes.OWN_APP_REFUSED,
+    )
+
+    private fun foregroundUnknownRefusal(): BridgeActionOutcome = BridgeActionOutcome.fail(
+        "the foreground window could not be determined within $foregroundWaitMs ms; " +
+            "the bridge does not act while the foreground is unknown",
+        BridgeActionCodes.FOREGROUND_UNKNOWN,
+    )
+
+    private fun readForegroundState(): BridgeForegroundState = try {
+        windows.foregroundState()
+    } catch (_: Exception) {
+        BridgeForegroundState.UNKNOWN
+    }
+
+    /**
+     * launchApp only: polls the foreground up to [foregroundWaitMs] for a
+     * focused window. Returns OWN_APP, OTHER_APP, or UNKNOWN at the deadline;
+     * sleep failures fail closed as UNKNOWN.
+     */
+    private fun awaitForegroundState(): BridgeForegroundState {
+        val deadline = nowMs() + foregroundWaitMs.coerceAtLeast(0L)
+        while (true) {
+            val remaining = deadline - nowMs()
+            if (remaining <= 0) return BridgeForegroundState.UNKNOWN
+            val delay = if (foregroundPollMs <= 0L) 1L else minOf(foregroundPollMs, remaining)
+            try {
+                sleepMs(delay)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return BridgeForegroundState.UNKNOWN
+            } catch (_: Exception) {
+                return BridgeForegroundState.UNKNOWN
+            }
+            val state = readForegroundState()
+            if (state != BridgeForegroundState.UNKNOWN) return state
         }
     }
 
@@ -733,6 +813,8 @@ class BridgeActionEngine(
         const val TAP_STROKE_MS = 100
         const val DEFAULT_LONG_PRESS_MS = 500
         const val DEFAULT_SWIPE_MS = 300
+        const val DEFAULT_FOREGROUND_WAIT_MS = 2_000L
+        const val DEFAULT_FOREGROUND_POLL_MS = 50L
 
         /**
          * Packages where an action is refused when passed as `sensitivePackages`:

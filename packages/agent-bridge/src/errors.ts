@@ -90,6 +90,8 @@ const ACTION_RESULT_HINTS: Record<string, string> = {
   no_ime_target: "No editable field has focus. Tap or type into a text field first, then retry imeAction.",
   unsupported:
     "This Android version lacks the action: notificationShade dismiss needs API 31+, and imeAction needs API 30+. Use another action.",
+  foreground_unknown:
+    "The phone could not determine the foreground window within 2 seconds. Bring a normal app screen or the launcher to the front, then retry launchApp.",
 };
 
 export class BridgeError extends Error {
