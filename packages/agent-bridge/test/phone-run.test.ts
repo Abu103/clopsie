@@ -1178,7 +1178,7 @@ describe("phone_run execution over the loopback mock bridge", () => {
     expect(result.failedStep).toBe(1);
     expect(result.error).toMatchObject({ code: "action_failed", reason: "ambiguous_target", stepIndex: 1 });
     expect(result.error?.message).toMatch(/multiple interactive nodes match text "Delete"/i);
-    expect((result.error?.message.match(/"Delete"/g) ?? []).length).toBe(2);
+    expect((result.error?.message.match(/"Delete" \(e\d+\)/g) ?? []).length).toBe(2);
     expect(result.error?.hint).toMatch(/phone_observe|ref|id/i);
     expect(fixture.mock.receivedActions).toHaveLength(0);
   });

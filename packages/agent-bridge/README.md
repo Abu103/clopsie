@@ -160,10 +160,10 @@ Exactly five command families:
 | Family | Accepted names | Forms | Maps to |
 | --- | --- | --- | --- |
 | `open` | `open`, `launchApp`, `openLink` | `- launchApp` (uses `appId`), `- launchApp: com.example.app`, `- open:` with `package:` or `url:`, `- open: <package-or-http-url>`, `- openLink: https://...` | v1.2 `launchApp` (`package`, validated dotted package) or `openUrl` (`http`/`https` only, validated URL). Capability gated: an older phone returns `unsupported` before sending. |
-| `tap` | `tapOn`, `tap` | `- tapOn: "Save"`, `- tapOn:` with exactly one of `text:`, `id:`, `ref:`, `x:` + `y:`, or `point: "x,y"` / `point: "50%,50%"` | `tap` action. `text` matches an interactive node label/text (exact first, then substring); `id` matches a current stable or wire ref; `ref` goes straight to the existing ref resolution; coordinates use screen pixels or percentages of the latest state screen. |
+| `tap` | `tapOn`, `tap` | `- tapOn: "Save"`, `- tapOn:` with exactly one of `text:`, `contains:`, `id:`, `ref:`, `x:` + `y:`, or `point: "x,y"` / `point: "50%,50%"` | `tap` action. `text` (or the inline value) matches an interactive node label/text exactly (case-sensitive); `contains: "<substring>"` or `text:` with `contains: true` enables substring matching. Multiple matches fail the step with `ambiguous_target` and list the candidate labels. `id` matches a current stable or wire ref; `ref` goes straight to the existing ref resolution; coordinates use screen pixels or percentages of the latest state screen. |
 | `type` | `inputText`, `type` | `- inputText: "hello"`, `- type: "hello"`, or a `text:` field | `type` action into the focused field. Typed text is never echoed in step details, results, or the audit log (only byte count plus `text redacted`). |
-| `wait` | `wait`, `extendedWaitUntil` | `- wait: 5000` or `- wait:` with `timeout:`/`timeoutMs:` (wait for a state revision change); `- wait: "Done"`, `- wait:` with `visible:` or `notVisible:` (plus optional timeout); `- extendedWaitUntil:` with `visible:`/`notVisible:` and `timeout:` | Event-driven `eyeWatch` against `sinceRevision` (no polling), bounded by timeout (default 5000 ms, max 60000 ms). |
-| `expect` | `assertVisible`, `assertNotVisible`, `expect` | `- assertVisible: "Done"`, `- assertNotVisible: "Error"`, `- assertVisible:` / `- assertNotVisible:` with `text:`, `- expect:` with `visible:` or `notVisible:` | Checks the latest state `visibleText` (case-sensitive substring). A mismatch fails the step with an actionable hint. |
+| `wait` | `wait`, `extendedWaitUntil` | `- wait: 5000` or `- wait:` with `timeout:`/`timeoutMs:` (wait for a state revision change); `- wait: "Done"`, `- wait:` with `visible:` or `notVisible:` (plus optional timeout); `- extendedWaitUntil:` with `visible:`/`notVisible:` and `timeout:`; `contains:` for substring matching | Event-driven `eyeWatch` against `sinceRevision` (no polling), bounded by timeout (default 5000 ms, max 60000 ms). Text waits and checks match `visibleText` exactly (case-sensitive) by default; `contains: "<substring>"` or `visible:`/`notVisible:` with `contains: true` opts into substring matching. |
+| `expect` | `assertVisible`, `assertNotVisible`, `expect` | `- assertVisible: "Done"`, `- assertNotVisible: "Error"`, `- assertVisible:` / `- assertNotVisible:` with `text:`, `- expect:` with `visible:` or `notVisible:`; `contains:` for substring matching | Checks the latest state `visibleText` (case-sensitive exact match by default; substring only with `contains: "<substring>"` or `contains: true`). Multiple positive matches fail with `ambiguous_target` and list the candidate texts. A mismatch fails the step with an actionable hint. |
 
 Example script:
 
@@ -198,6 +198,31 @@ Explicit fields and coordinate tap example:
 - expect:
     notVisible: "Loading"
 ```
+
+Text matching for `tap`, `wait`, and `expect` is exact (case-sensitive) by default. Several matching candidates fail the step (`target_not_found` when there are none, `ambiguous_target` when several match) and list the candidate labels or texts instead of picking one. Opt into substring matching only with an explicit `contains:` field:
+
+```yaml
+# Exact by default: taps "Delete", never "Delete all"
+- tapOn: "Delete"
+# Substring target shorthand
+- tapOn:
+    contains: "Delete"
+# Boolean modifier with a text field
+- tapOn:
+    text: "Delete"
+    contains: true
+# Substring wait/assert (visible by default; use notVisible also for not-visible)
+- extendedWaitUntil:
+    contains: "sent"
+    timeout: 5000
+- assertVisible:
+    contains: "sent"
+- assertNotVisible:
+    notVisible: "sent"
+    contains: true
+```
+
+`contains: false` keeps exact matching. Multiple substring matches also fail with `ambiguous_target` and list the candidates.
 
 Output is compact text plus `structuredContent`: `{ ok, dryRun, stopOnFailure, stepsRun, steps: [{ index, command, ok, detail }], failedStep?, revision?, seq?, state?, error? }`. `index` and `failedStep` are 1-based, `command` is the canonical family, and `state` is a compact final summary `{ revision, seq, app{package,title}, screen{width,height}, focused, interactiveCount, visibleTextCount, visibleText[<=25], truncated }`. `error` is `{ code, message, hint, reason?, stepIndex? }`.
 
@@ -339,7 +364,7 @@ Conformance fixtures live in `test/fixtures/agent-bridge-v1.json` and are consum
 - `test/eye-perf.test.ts`: local query, action round trip, and model-turn measurements printed as `EYE_PERF {...}` in CI logs.
 - `test/v12.test.ts`: v1.2 wire constants and validation, capability gating, package/URL policy tables, mock round trips for the four new actions, and reason-aware hints.
 - `test/mcp-profile.test.ts`: weak profile is exactly the 9 `phone_*` tools with `eye_ask`/`eye_video`/raw names absent, full profile is 24, `phone_run` schema is present in both profiles, `phone_connect` starts Eye and uses the connected device id with cleanup-failure reporting, `phone_observe` exact key parity between state and watch, shared v1.2 capability gate on `eye_act`/`phone_act`, weak text/hints free of hidden names and the 60 s cap with the kill switch as operator control, merged `phone_status`, tolerant and non-tolerant `phone_disconnect`, URL phone-error redaction in MCP errors and clip timelines, and phone action codes mapped to reasons and hints.
-- `test/phone-run.test.ts`: `phone_run` YAML subset parser (five families, aliases, tap targets, waits, comments, malformed YAML, bounds and unknown commands), execution over the loopback mock bridge (all five commands, capability gating for `launchApp`/`openUrl`, failure stop and `stopOnFailure`, expect mismatch, wait change/visible/timeout, URL and typed-text redaction, sensitive-package and kill-switch blocking, dry-run planning, argument validation, and weak-profile hidden-name checks).
+- `test/phone-run.test.ts`: `phone_run` YAML subset parser (five families, aliases, tap targets, exact-by-default and `contains:` matching, waits, comments, malformed YAML, bounds and unknown commands), execution over the loopback mock bridge (all five commands, exact matching with `ambiguous_target` candidate lists, explicit `contains:` matching, capability gating for `launchApp`/`openUrl`, failure stop and `stopOnFailure`, expect mismatch, wait change/visible/timeout, URL and typed-text redaction, sensitive-package and kill-switch blocking, dry-run planning, argument validation, benchmark flow parsing, and weak-profile hidden-name checks).
 - `test/eye-actions-v12.test.ts`: per-action field allowlists, exact wire construction without ref resolution, and URL path/query redaction in summaries.
 - `test/safety.test.ts`: audit redaction (typed text never written, byte count only), append-only prefix preservation, rotation into bounded numbered backups, audit-failure status, kill switch (blocks actions/connect/Eye, disconnects, MCP tool, bridge_status), per-device rate limit refill, sensitive-package refusal with navigation escape, `launchApp` sensitive-package refusal with refused audit entry, and v1.2 audit target fields (`urlOrigin`, `package`, `mode`).
 
