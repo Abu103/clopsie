@@ -5,7 +5,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_VERSION_CODE, versionCodeForTag } from "./release-version.mjs";
+import { spawnSync } from "node:child_process";
+import * as releaseVersion from "./release-version.mjs";
+const { DEFAULT_VERSION_CODE, manualVersionCodeForTags, versionCodeForTag } = releaseVersion;
 import {
   loadPinnedSha256,
   parseBadging,
@@ -66,6 +68,70 @@ test("versionCodeForTag rejects malformed tags and values outside the encoding",
   ]) {
     assert.throws(() => versionCodeForTag(tag), undefined, tag);
   }
+});
+
+test("untagged manual versionCode follows the highest clopsie-v* tag and falls back when none exists", () => {
+  assert.equal(manualVersionCodeForTags(["clopsie-v0.1.0-dev.3"]), 10003);
+  assert.equal(
+    manualVersionCodeForTags(["clopsie-v0.1.0-dev.3", "clopsie-v0.1.0-dev.2", "clopsie-v0.1.0-dev.10"]),
+    versionCodeForTag("clopsie-v0.1.0-dev.10"),
+    "highest is chosen by versionCode, not by tag string order",
+  );
+  assert.equal(
+    manualVersionCodeForTags(["clopsie-v0.1.0-dev.3", "clopsie-v0.1.0"]),
+    versionCodeForTag("clopsie-v0.1.0"),
+    "a final release is higher than its dev previews",
+  );
+  assert.equal(
+    manualVersionCodeForTags([
+      "",
+      "  clopsie-v0.1.0-dev.3  ",
+      "v9.9.9",
+      "other-v5.0.0",
+      "clopsie-v0.1.0-rc.1",
+      "clopsie-vbad",
+    ]),
+    10003,
+    "non-release tags and malformed tags are ignored",
+  );
+  assert.equal(manualVersionCodeForTags([]), DEFAULT_VERSION_CODE);
+  assert.equal(manualVersionCodeForTags(["v0.1.0", "clopsie-v0.1.0-rc.1"]), DEFAULT_VERSION_CODE);
+});
+
+test("release-version CLI computes the manual versionCode from stdin tags and keeps tag builds unchanged", () => {
+  const script = join(root, "scripts", "release-version.mjs");
+  const manual = spawnSync(process.execPath, [script, "--from-tags"], {
+    encoding: "utf8",
+    input: "clopsie-v0.1.0-dev.2\nclopsie-v0.1.0-dev.3\n",
+  });
+  assert.equal(manual.status, 0, manual.stderr);
+  assert.equal(manual.stdout.trim(), "10003");
+
+  const noTags = spawnSync(process.execPath, [script, "--from-tags"], {
+    encoding: "utf8",
+    input: "",
+  });
+  assert.equal(noTags.status, 0, noTags.stderr);
+  assert.equal(noTags.stdout.trim(), String(DEFAULT_VERSION_CODE));
+
+  const tagged = spawnSync(process.execPath, [script, "--tag", "clopsie-v0.1.0-dev.3"], {
+    encoding: "utf8",
+  });
+  assert.equal(tagged.status, 0, tagged.stderr);
+  assert.equal(tagged.stdout.trim(), "10003");
+});
+
+test("Build apps derives manual dispatch versionCode from the highest clopsie-v* tag and leaves tag builds unchanged", () => {
+  const workflow = read(".github/workflows/build-apps.yml");
+  const versionStep = workflow
+    .split(/\n(?=      - (?:name:|uses:))/)
+    .find((step) => /Compute release versionCode/.test(step));
+  assert.ok(versionStep, "expected the Compute release versionCode step");
+  assert.match(versionStep, /if \[ "\$\{GITHUB_REF_TYPE:-\}" = "tag" \]/);
+  assert.match(versionStep, /node scripts\/release-version\.mjs --tag "\$\{GITHUB_REF_NAME\}"/);
+  assert.match(versionStep, /git ls-remote --refs --tags origin 'refs\/tags\/clopsie-v\*'/);
+  assert.match(versionStep, /--from-tags/);
+  assert.doesNotMatch(versionStep, /--default/);
 });
 
 test("loadPinnedSha256 rejects placeholders and normalizes a valid fingerprint", () => {
