@@ -116,6 +116,20 @@ describe("OpenAI-compatible model client", () => {
     expect(() => parseChatCompletionTurn(body)).toThrow(/arguments/);
   });
 
+  it("redacts the literal configured key even when a provider echoes it without a prefix", async () => {
+    const fetchFn = vi.fn(async () => new Response(`invalid credential ${SECRET}`, { status: 401 }));
+    const client = new OpenAiCompatibleModelClient(
+      { apiKey: SECRET, baseUrl: "https://example.test/v1", model: "m1" },
+      { fetchFn },
+    );
+    const error = await client
+      .complete({ messages: [{ role: "user", content: "hi" }] })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(BenchModelApiError);
+    expect((error as Error).message).not.toContain(SECRET);
+    expect((error as Error).message).toContain("[REDACTED]");
+  });
+
   it("redacts the API key from provider error responses", async () => {
     const fetchFn = vi.fn(
       async () =>

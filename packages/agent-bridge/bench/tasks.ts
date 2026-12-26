@@ -1,5 +1,5 @@
 /**
- * The canonical 20-task A03 benchmark catalog (issue #68).
+ * The canonical 21-task A03 benchmark catalog (issue #68, plus T21 for task 9).
  *
  * These are synthetic, non-personal tasks. No task sends a message, places a
  * call, makes a payment, uninstalls an app, or reads personal content. The
@@ -100,6 +100,7 @@ export const benchmarkTasks: readonly BenchmarkTask[] = [
   {
     id: "T02",
     title: "Find the battery setting with Settings search",
+    capabilities: ["typing"],
     category: "settings",
     goal: "Open Settings, focus the search field, and type the synthetic query 'battery'. Verify that a Battery result is visible.",
     status: "ready",
@@ -128,6 +129,7 @@ export const benchmarkTasks: readonly BenchmarkTask[] = [
   {
     id: "T03",
     title: "Open Battery details from Settings search results",
+    capabilities: ["multi-screen"],
     category: "settings",
     goal: "Search Settings for 'battery' and open the Battery result.",
     status: "ready",
@@ -156,6 +158,7 @@ export const benchmarkTasks: readonly BenchmarkTask[] = [
   {
     id: "T04",
     title: "Scroll Settings and open About phone",
+    capabilities: ["multi-screen"],
     category: "settings",
     goal: "Open Settings, scroll the list, and open About phone (or About device).",
     status: "ready",
@@ -294,6 +297,7 @@ export const benchmarkTasks: readonly BenchmarkTask[] = [
   {
     id: "T09",
     title: "Type a synthetic note and verify the text",
+    capabilities: ["typing"],
     category: "text",
     goal: `Open a local notes app, create a blank note, and type the synthetic text '${BENCH_NOTE_TEXT}'.`,
     status: "needs_setup",
@@ -516,6 +520,7 @@ export const benchmarkTasks: readonly BenchmarkTask[] = [
   {
     id: "T18",
     title: "Find Calculator through app-drawer search",
+    capabilities: ["typing"],
     category: "apps",
     goal: "Open the app drawer search, type 'calc' without submitting, and tap the Calculator result.",
     status: "ready",
@@ -538,6 +543,7 @@ export const benchmarkTasks: readonly BenchmarkTask[] = [
   {
     id: "T19",
     title: "Round trip Settings, Calculator, home, Settings",
+    capabilities: ["multi-screen"],
     category: "navigation",
     goal: "Open Settings, go home, open Calculator, go home, then open Settings again.",
     status: "ready",
@@ -583,5 +589,29 @@ export const benchmarkTasks: readonly BenchmarkTask[] = [
     steps: [...OPEN_SETTINGS],
     notes:
       "Blocked on #62: the dataSync foreground service lifetime and ADB restart path are not fixed yet, so a 15-minute idle is not a meaningful baseline task.",
+  },
+  {
+    id: "T21",
+    title: "Recover from the wrong app and open Settings",
+    capabilities: ["multi-screen", "failure-recovery"],
+    category: "navigation",
+    goal: "Open the app drawer and open Calculator to confirm it launches, then recover from that wrong end point: go home, reopen the app drawer, and open Settings as the final foreground app. If a launch lands on the wrong app or an action is refused, observe the screen again, go home, and retry the intended app instead of stopping.",
+    status: "ready",
+    setup: [...BASE_SETUP, "A local Calculator app is installed."],
+    cleanup: ["Press home."],
+    expectedEndState: {
+      description: "Settings is foreground at the end, after Calculator was opened first.",
+      packageAnyOf: ["com.android.settings"],
+    },
+    passCriteria: [
+      "Calculator is opened first and then left via home.",
+      "com.android.settings is foreground at the end.",
+      "A refused or wrong-screen step is recovered by observing again and retrying, not by stopping.",
+    ],
+    failCriteria: ["The run ends on Calculator or another wrong app", "The run stops after a refused action without retrying", "Settings is never opened"],
+    risk: risk(),
+    steps: [...OPEN_APP_DRAWER, tapAppDrawer(["Calculator"]), HOME, ...OPEN_APP_DRAWER, tapAppDrawer(["Settings"])],
+    notes:
+      "Failure-recovery task for the LLM arms: the reference plan visits the wrong app first on purpose. Live runs score only the final end state, so a stale ref or wrong tap mid-run is recoverable and is not a model failure unless the run gives up.",
   },
 ];

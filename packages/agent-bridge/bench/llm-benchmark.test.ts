@@ -68,11 +68,11 @@ describe("LLM benchmark task selection", () => {
 
 describe("runLlmBenchmark", () => {
   it("runs both arms for the requested repeats with the same tasks and verifier", async () => {
-    const driver = settingsDriver();
+    // Fresh driver per repeat, as the CLI's driverFactory does for each session.
     const task = makeTask({ id: "X01", capabilities: ["typing"] });
     const blocked = makeTask({ id: "X02", status: "blocked", blockedOn: ["#59"] });
     const outcome = await runLlmBenchmark({
-      driverFactory: async () => driver,
+      driverFactory: async () => settingsDriver(),
       client: genericArmClient(),
       tasks: [task, blocked],
       runs: 2,
@@ -106,6 +106,26 @@ describe("runLlmBenchmark", () => {
     expect(human).toContain("phone_observe_act");
     expect(human).toContain("X01");
     expect(human).not.toContain("do-not-store");
+  });
+
+  it("defaults to both arms and 3 runs each", async () => {
+    const outcome = await runLlmBenchmark({
+      driverFactory: async () => settingsDriver(),
+      client: genericArmClient(),
+      tasks: [makeTask({ id: "X01", capabilities: ["typing"] })],
+      maxTurns: 10,
+      verifyTimeoutMs: 0,
+      resetHomeBetweenTasks: false,
+    });
+
+    expect(outcome.arms).toEqual(["phone_run", "phone_observe_act"]);
+    expect(outcome.runsPerArm).toBe(3);
+    expect(outcome.maxTurns).toBe(10);
+    expect(outcome.runs).toHaveLength(6);
+    expect(outcome.aggregate.arms.map((arm) => [arm.arm, arm.runs])).toEqual([
+      ["phone_run", 3],
+      ["phone_observe_act", 3],
+    ]);
   });
 });
 

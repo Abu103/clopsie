@@ -38,6 +38,23 @@ export const TASK_CATEGORIES = [
 ] as const;
 export type TaskCategory = (typeof TASK_CATEGORIES)[number];
 
+export const TASK_CAPABILITIES = ["typing", "multi-screen", "failure-recovery"] as const;
+export type TaskCapability = (typeof TASK_CAPABILITIES)[number];
+
+/** LLM benchmark arms: one YAML script tool, or observe/act as separate tools. */
+export const LLM_ARMS = ["phone_run", "phone_observe_act"] as const;
+export type LlmArm = (typeof LLM_ARMS)[number];
+
+/** Token and call totals from the model provider API usage fields (never estimated). */
+export interface ModelMetrics {
+  arm: LlmArm;
+  model: string;
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+}
+
 /** Flags that are safe for every benchmark task. */
 export interface TaskRisk {
   personalData: false;
@@ -147,6 +164,8 @@ export interface BenchmarkTask {
   requiresSensitivePackageWaiver?: boolean;
   /** Reference plan executed by the scripted policy. */
   steps: BenchmarkStep[];
+  /** LLM benchmark capabilities this task exercises (typing, multi-screen, failure-recovery). */
+  capabilities?: readonly TaskCapability[];
   notes?: string;
 }
 
@@ -154,7 +173,8 @@ export type ToolName =
   | "eye_state"
   | "eye_watch"
   | "eye_act"
-  | "screenshot";
+  | "screenshot"
+  | "phone_run";
 
 export interface ToolCallRecord {
   seq: number;
@@ -231,6 +251,8 @@ export interface TaskResult {
   settleTimeouts: number;
   finalState?: FinalStateSummary;
   cleanup?: TaskCleanupResult;
+  /** Model API usage for LLM policies; absent for the scripted policy. */
+  model?: ModelMetrics;
 }
 
 export interface FailureCounts extends Record<FailureCategory, number> {}
@@ -260,6 +282,10 @@ export interface BenchmarkSummary {
   actionLatency: LatencySummary;
   failureCounts: FailureCounts;
   stoppedEarly: boolean;
+  modelCalls: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
 }
 
 export interface SessionResult {
@@ -293,6 +319,8 @@ export interface BenchmarkRunResult {
   tasks: TaskResult[];
   summary: BenchmarkSummary;
   notes: string[];
+  /** Set by the LLM orchestrator to link a run to its arm and repeat index. */
+  llm?: { arm: LlmArm; model: string; runIndex: number; runs: number };
 }
 
 export interface TaskValidationIssue {
@@ -316,6 +344,7 @@ export interface TaskPreview {
   setup: string[];
   cleanup: string[];
   requiresSensitivePackageWaiver: boolean;
+  capabilities?: readonly TaskCapability[];
 }
 
 export interface DryRunResult {
@@ -323,6 +352,7 @@ export interface DryRunResult {
   mode: "dry-run";
   generatedAt: string;
   policy: string;
+  llmPlan?: { arms: LlmArm[]; runsPerArm: number; tasks: number; totalTaskRuns: number };
   totalTasks: number;
   statusCounts: {
     ready: number;

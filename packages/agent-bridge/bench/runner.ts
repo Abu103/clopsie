@@ -4,7 +4,16 @@
  * taxonomy. It never talks to ADB or the phone directly.
  */
 
-import type { EyeActInput, EyeActResult, EyeState, EyeWatchResult } from "../src/index.js";
+import type {
+  EyeActInput,
+  EyeActResult,
+  EyeActToolResult,
+  EyeState,
+  EyeStateToolResult,
+  EyeWatchResult,
+  EyeWatchToolResult,
+} from "../src/index.js";
+import { executePhoneRun, type PhoneRunBridge, type PhoneRunResult } from "../src/phone-run.js";
 import type {
   BenchmarkDriver,
   BenchmarkRunResult,
@@ -16,6 +25,7 @@ import type {
   FailureCounts,
   FailureRecord,
   LatencySummary,
+  ModelMetrics,
   TaskCleanupResult,
   TaskResult,
   ToolCallRecord,
@@ -88,6 +98,8 @@ export interface BenchmarkTools {
   screenshot(): Promise<BenchmarkScreenshot>;
   latestState(): EyeState | null;
   lastSettleTimedOut(): boolean;
+  /** Run one phone_run YAML script through the real executePhoneRun over these recorded tools. */
+  phoneRun(script: string): Promise<PhoneRunResult>;
 }
 
 export interface PolicyContext {
@@ -99,6 +111,8 @@ export interface PolicyContext {
 export interface BenchmarkPolicy {
   readonly name: string;
   run(context: PolicyContext): Promise<void>;
+  /** API usage totals for the task that just ran (LLM policies only). */
+  modelMetrics?(): ModelMetrics | undefined;
 }
 
 class RecordedTools implements BenchmarkTools {
@@ -230,6 +244,40 @@ class RecordedTools implements BenchmarkTools {
     return this.call("screenshot", () => this.driver.screenshot(), {
       summary: "screenshot (metadata only)",
       extra: (value) => ({ summary: `screenshot ${value.width}x${value.height}, ${value.bytes} bytes` }),
+    });
+  }
+
+  async phoneRun(script: string): Promise<PhoneRunResult> {
+    const scriptBytes = Buffer.byteLength(script, "utf8");
+    // executePhoneRun reads bridge.eyeState synchronously; the recorded tools
+    // keep the latest state current after every act/watch, so prime it once.
+    // It never reads the device field, so the bench adapter leaves it unset.
+    const bridge: PhoneRunBridge = {
+      eyeState: () =>
+        ({
+          state: this.latestState() as EyeState,
+          device: undefined,
+        }) as unknown as EyeStateToolResult,
+      eyeWatch: async (_device, options) =>
+        ({
+          ...(await this.watch(options ?? {})),
+          device: undefined,
+        }) as unknown as EyeWatchToolResult,
+      eyeAct: async (_device, input) =>
+        ({
+          ...(await this.act(input as EyeActInput)),
+          device: undefined,
+        }) as unknown as EyeActToolResult,
+    };
+    return this.call("phone_run", async () => {
+      if (this.latestState() === null) await this.state();
+      return executePhoneRun(bridge, { script });
+    }, {
+      summary: `phone_run script ${scriptBytes} byte(s) (script redacted)`,
+      extra: (value) => ({
+        summary: `phone_run script ${scriptBytes} byte(s) (script redacted), ${value.stepsRun} step(s) run${value.ok ? "" : `, failed step ${value.failedStep ?? "?"}`}`,
+        ...(value.error !== undefined ? { errorCode: value.error.code } : {}),
+      }),
     });
   }
 }
@@ -480,6 +528,7 @@ async function runTask(task: BenchmarkTask, options: RunTaskOptions): Promise<Ta
   } catch (error) {
     failures.push(failureRecord(task.id, "step", error));
   }
+  const model = options.policy.modelMetrics?.();
 
   if (failures.length === 0) {
     verificationRan = true;
@@ -524,6 +573,7 @@ async function runTask(task: BenchmarkTask, options: RunTaskOptions): Promise<Ta
     checks,
     settleTimeouts: tools.calls.filter((call) => call.tool === "eye_act" && call.timedOut === true).length,
     ...(latestState !== null ? { finalState: finalSummary(latestState) } : {}),
+    ...(model !== undefined ? { model } : {}),
   };
 
   if (options.resetHomeBetweenTasks && result.outcome !== "skipped") {
@@ -578,6 +628,10 @@ export function buildSummary(tasks: readonly TaskResult[]): BenchmarkSummary {
     actionLatency: latencySummary(executed.flatMap((task) => task.actionLatenciesMs)),
     failureCounts,
     stoppedEarly: tasks.some((task) => task.outcome === "skipped" && task.skipReason === "max-total-ms reached"),
+    modelCalls: tasks.reduce((sum, task) => sum + (task.model?.calls ?? 0), 0),
+    inputTokens: tasks.reduce((sum, task) => sum + (task.model?.inputTokens ?? 0), 0),
+    outputTokens: tasks.reduce((sum, task) => sum + (task.model?.outputTokens ?? 0), 0),
+    totalTokens: tasks.reduce((sum, task) => sum + (task.model?.totalTokens ?? 0), 0),
   };
 }
 

@@ -99,6 +99,25 @@ describe("LLM observe/act policy", () => {
     expect(driver.calls.some((call) => call.startsWith("eyeAct"))).toBe(false);
   });
 
+  it("records a redacted model failure without leaking keys into the result", async () => {
+    const driver = new FakeDriver({ state: makeState() });
+    const client = new FakeModelClient(() => {
+      throw new Error("provider rejected Bearer sk-live-1234567890");
+    });
+    const result = await runBenchmark({
+      driver,
+      tasks: [makeTask()],
+      policy: new ObserveActPolicy(client, { maxTurns: 2 }),
+      verifyTimeoutMs: 0,
+      resetHomeBetweenTasks: false,
+    });
+
+    const serialized = JSON.stringify(result);
+    expect(result.tasks[0]?.outcome).toBe("failed");
+    expect(serialized).not.toContain("sk-live-1234567890");
+    expect(serialized).toContain("[REDACTED]");
+  });
+
   it("ends the loop when the model replies without tool calls", async () => {
     const driver = new FakeDriver({
       state: makeState(),

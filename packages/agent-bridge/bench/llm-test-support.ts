@@ -39,8 +39,8 @@ export class FakeModelClient implements BenchModelClient {
   private readonly handler: FakeModelHandler | undefined;
 
   constructor(script: readonly ModelTurnResult[] | FakeModelHandler) {
-    if (Array.isArray(script)) this.queue = script;
-    else this.handler = script;
+    if (typeof script === "function") this.handler = script;
+    else this.queue = script;
   }
 
   async complete(request: ModelRequest): Promise<ModelTurnResult> {
