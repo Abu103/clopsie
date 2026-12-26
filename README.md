@@ -104,7 +104,7 @@ Protocol version 1 uses sender-initiated offers only. Android can push recording
 All compilation, tests, Android APK assembly, and Windows executable builds run in GitHub Actions. Do not run heavy Gradle or Bun builds on the development laptop.
 
 - **CI** (`ci.yml`): TypeScript build/typecheck/tests, license gate, workflow SHA-pin check, Android unit tests + lint + debug APK, Windows CLI compile + smoke test.
-- **Build apps** (`build-apps.yml`): manual dispatch from `main` or `clopsie-v*` tags; signs the Android release APK with the `release` environment keystore, checks the APK is not debuggable and matches the pinned signer certificate, derives the versionCode from the tag, uploads Android and Windows CLI artifacts with licenses and SHA-256; manual runs publish nothing and tag runs publish a GitHub Release.
+- **Build apps** (`build-apps.yml`): manual dispatch from `main` or `clopsie-v*` tags; signs the Android release APK with the `release` environment keystore, checks the APK is not debuggable and matches the pinned signer certificate, derives the versionCode from the tag (or from the highest `clopsie-v*` tag on untagged manual dispatch), uploads Android and Windows CLI artifacts with licenses and SHA-256; manual runs publish nothing and tag runs publish a GitHub Release.
 - **Refresh models.dev catalog** (`refresh-catalog.yml`): weekly or manual validated refresh with rollback, regenerates the compact index for package + Android asset, and opens a PR only when data changes.
 
 See `BUILD.md` for details.

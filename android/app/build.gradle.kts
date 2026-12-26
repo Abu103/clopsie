@@ -14,7 +14,8 @@ val hasReleaseSigning = releaseKeystorePath != null &&
     releaseKeyPassword != null
 
 // Release tags pass -PclopsieVersionCode=<tag-derived value> from Build apps.
-// Untagged/manual builds use 2, above the published dev.2 versionCode 1.
+// Untagged/manual builds use 2 when no clopsie-v* tag exists; Build apps passes
+// the highest release tag's versionCode on manual dispatch.
 val defaultVersionCode = 2
 val configuredVersionCode =
     providers.gradleProperty("clopsieVersionCode").orNull?.toIntOrNull() ?: defaultVersionCode

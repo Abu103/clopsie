@@ -94,7 +94,8 @@ jobs:
           if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
             code="$(node scripts/release-version.mjs --tag "${GITHUB_REF_NAME}")"
           else
-            code="$(node scripts/release-version.mjs --default)"
+            tags="$(git ls-remote --refs --tags origin 'refs/tags/clopsie-v*' | sed 's#.*refs/tags/##')"
+            code="$(printf '%s\n' "$tags" | node scripts/release-version.mjs --from-tags)"
           fi
           case "$code" in
             ''|*[!0-9]*)
