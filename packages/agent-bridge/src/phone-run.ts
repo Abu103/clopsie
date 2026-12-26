@@ -1134,6 +1134,53 @@ type WaitTargetState =
   | { status: "pending"; candidates: string[] }
   | { status: "ambiguous"; candidates: string[] };
 
+type StepAttempt = { outcome: StepOutcome } | { error: unknown };
+
+/** Only tap steps that resolve a node by text, id, or ref can hit a stale ref. */
+function isRefTargetTap(step: PhoneRunStep): boolean {
+  if (step.command !== "tap") return false;
+  return step.target.type === "text" || step.target.type === "id" || step.target.type === "ref";
+}
+
+/**
+ * True only for a stale_ref that explicitly proves the action was refused and
+ * not executed: a local pre-send ref resolution/cache validation error (code
+ * stale_ref), or a phone action.result refusal with code stale_ref
+ * (action_failed with reason stale_ref). Session-level phone error frames
+ * (details.remoteCode) are not tied to an action result, and timeouts or
+ * unknown results never match.
+ */
+function isRefusedStaleRefError(error: unknown): boolean {
+  const mapped = toBridgeError(error, "action_failed");
+  if (mapped.code === "stale_ref") {
+    return mapped.details?.remoteCode === undefined;
+  }
+  if (mapped.code === "action_failed") {
+    if (mapped.reason === "stale_ref") return true;
+    return mapped.details?.code === "stale_ref";
+  }
+  return false;
+}
+
+function isStaleRefFailure(step: PhoneRunStep, attempt: StepAttempt): boolean {
+  if (!isRefTargetTap(step)) return false;
+  if ("error" in attempt) return isRefusedStaleRefError(attempt.error);
+  return !attempt.outcome.ok && attempt.outcome.error !== undefined && isRefusedStaleRefError(attempt.outcome.error);
+}
+
+async function attemptStep(
+  bridge: PhoneRunBridge,
+  device: string | undefined,
+  step: PhoneRunStep,
+  state: EyeState,
+): Promise<StepAttempt> {
+  try {
+    return { outcome: await executeStep(bridge, device, step, state) };
+  } catch (error) {
+    return { error };
+  }
+}
+
 function evaluateWaitTarget(state: EyeState, target: PhoneRunWaitTarget): WaitTargetState {
   if (target.type === "change") return { status: "pending", candidates: [] };
   const matches = matchVisibleTexts(state, target.text, target.match);
@@ -1328,12 +1375,20 @@ export async function executePhoneRun(
   let firstError: PhoneRunErrorInfo | undefined;
   for (const step of plan.steps) {
     stepsRun = step.index;
+    let retriedStaleRef = false;
     try {
-      const stateResult = bridge.eyeState(options.device);
-      currentState = stateResult.state;
-      const outcome = await executeStep(bridge, options.device, step, currentState);
+      currentState = bridge.eyeState(options.device).state;
+      let attempt = await attemptStep(bridge, options.device, step, currentState);
+      if (isStaleRefFailure(step, attempt)) {
+        retriedStaleRef = true;
+        currentState = bridge.eyeState(options.device).state;
+        attempt = await attemptStep(bridge, options.device, step, currentState);
+      }
+      if ("error" in attempt) throw attempt.error;
+      const outcome = attempt.outcome;
       if (outcome.state !== undefined) currentState = outcome.state;
-      results.push({ index: step.index, command: step.command, ok: outcome.ok, detail: outcome.detail });
+      const detail = retriedStaleRef ? `${outcome.detail} | retried after stale_ref` : outcome.detail;
+      results.push({ index: step.index, command: step.command, ok: outcome.ok, detail });
       if (!outcome.ok) {
         if (failedStep === undefined) {
           failedStep = step.index;
@@ -1347,11 +1402,12 @@ export async function executePhoneRun(
       }
     } catch (error) {
       const info = errorInfo(error, weak, step.index);
+      const retrySuffix = retriedStaleRef ? " (retried after stale_ref)" : "";
       results.push({
         index: step.index,
         command: step.command,
         ok: false,
-        detail: `${describeStep(step)} | failed: ${info.message}`,
+        detail: `${describeStep(step)} | failed: ${info.message}${retrySuffix}`,
       });
       if (failedStep === undefined) {
         failedStep = step.index;

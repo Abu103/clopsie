@@ -1439,6 +1439,242 @@ describe("phone_run execution over the loopback mock bridge", () => {
     expect(notVisibleResult.error?.message).toContain("Message sent");
     expect(notVisibleResult.error?.message).toContain("Payment sent");
   });
+
+  it("retries a refused stale_ref tap once after re-reading state and resolving the target again", async () => {
+    let mockRef: MockBridge | null = null;
+    let tapAttempts = 0;
+    const fixture = await makeFixture(
+      makeV12Options(
+        {
+          mock: {
+            capabilities: [...V12_CAPS, "action-error-code"],
+            initialSnapshot: { nodes: mockNodes(uiNode("n10", "Save", "Save")) },
+          },
+        },
+        async (action) => {
+          if (action.action !== "tap") return { ok: true };
+          tapAttempts += 1;
+          if (tapAttempts === 1) {
+            await (mockRef as MockBridge).pushDiff(
+              [
+                {
+                  ref: "n12",
+                  role: "button",
+                  label: "Save",
+                  text: "Save",
+                  flags: ["clickable", "enabled"],
+                  bounds: [48, 100, 672, 200],
+                  parent: "n1",
+                },
+              ],
+              ["n10"],
+            );
+            return { ok: false, error: "ref n10 is stale", code: "stale_ref" };
+          }
+          return { ok: true };
+        },
+      ),
+    );
+    mockRef = fixture.mock;
+    const server = await connectWeak(fixture);
+    let stateReads = 0;
+    const originalEyeState = fixture.bridge.eyeState.bind(fixture.bridge);
+    fixture.bridge.eyeState = (deviceRef) => {
+      stateReads += 1;
+      return originalEyeState(deviceRef);
+    };
+
+    const response = await callTool(server, "phone_run", { script: '- tapOn: "Save"' });
+    expect(response.isError, JSON.stringify(response.structuredContent)).toBe(false);
+    const result = resultOf(response);
+    expect(result.ok).toBe(true);
+    expect(result.stepsRun).toBe(1);
+    expect(result.steps[0].detail).toContain("Save");
+    expect(result.steps[0].detail).toMatch(/retried after stale_ref/i);
+    expect(stateReads).toBe(2);
+    expect(tapAttempts).toBe(2);
+    const taps = fixture.mock.receivedActions.filter((action) => action.action === "tap");
+    expect(taps).toHaveLength(2);
+    expect(taps[0]).toMatchObject({ action: "tap", ref: "n10" });
+    expect(taps[1]).toMatchObject({ action: "tap", ref: "n12" });
+    expect(result.state?.visibleText).toContain("Save");
+  });
+
+  it("retries refused stale_ref taps for ref and id targets using the re-read wire ref", async () => {
+    const makeScriptFixture = async (script: string) => {
+      let mockRef: MockBridge | null = null;
+      let tapAttempts = 0;
+      const fixture = await makeFixture(
+        makeV12Options(
+          {
+            mock: {
+              capabilities: [...V12_CAPS, "action-error-code"],
+              initialSnapshot: { nodes: mockNodes(uiNode("n10", "Delete", "Delete")) },
+            },
+          },
+          async (action) => {
+            if (action.action !== "tap") return { ok: true };
+            tapAttempts += 1;
+            if (tapAttempts === 1) {
+              await (mockRef as MockBridge).pushDiff(
+                [
+                  {
+                    ref: "n12",
+                    role: "button",
+                    label: "Delete",
+                    text: "Delete",
+                    flags: ["clickable", "enabled"],
+                    bounds: [48, 100, 672, 200],
+                    parent: "n1",
+                  },
+                ],
+                ["n10"],
+              );
+              return { ok: false, error: "ref n10 is stale", code: "stale_ref" };
+            }
+            return { ok: true };
+          },
+        ),
+      );
+      mockRef = fixture.mock;
+      const server = await connectWeak(fixture);
+      const response = await callTool(server, "phone_run", { script });
+      expect(response.isError, JSON.stringify(response.structuredContent)).toBe(false);
+      const taps = fixture.mock.receivedActions.filter((action) => action.action === "tap");
+      expect(taps).toHaveLength(2);
+      expect(taps[0]).toMatchObject({ action: "tap", ref: "n10" });
+      expect(taps[1]).toMatchObject({ action: "tap", ref: "n12" });
+      expect(resultOf(response).ok).toBe(true);
+    };
+
+    await makeScriptFixture(["- tapOn:", "    ref: e2"].join("\n"));
+    await makeScriptFixture(["- tapOn:", "    id: e2"].join("\n"));
+  });
+
+  it("stops after one stale_ref retry and reports the failure", async () => {
+    let tapAttempts = 0;
+    const fixture = await makeFixture(
+      makeV12Options(
+        {
+          mock: {
+            capabilities: [...V12_CAPS, "action-error-code"],
+            initialSnapshot: { nodes: mockNodes(uiNode("n10", "Save", "Save")) },
+          },
+        },
+        async (action) => {
+          if (action.action !== "tap") return { ok: true };
+          tapAttempts += 1;
+          return { ok: false, error: "ref n10 is stale", code: "stale_ref" };
+        },
+      ),
+    );
+    const server = await connectWeak(fixture);
+
+    const response = await callTool(server, "phone_run", { script: '- tapOn: "Save"' });
+    expect(response.isError).toBe(true);
+    const result = resultOf(response);
+    expect(result.ok).toBe(false);
+    expect(result.failedStep).toBe(1);
+    expect(result.error).toMatchObject({ code: "action_failed", reason: "stale_ref", stepIndex: 1 });
+    expect(tapAttempts).toBe(2);
+    expect(fixture.mock.receivedActions.filter((action) => action.action === "tap")).toHaveLength(2);
+    expect(result.steps[0].detail).toMatch(/retried after stale_ref/i);
+    expect(result.steps[0].detail).toMatch(/failed/i);
+  });
+
+  it("retries a locally refused stale_ref ref tap once without sending an action", async () => {
+    const fixture = await makeFixture(makeV12Options());
+    const server = await connectWeak(fixture);
+    let stateReads = 0;
+    let actCalls = 0;
+    const originalEyeState = fixture.bridge.eyeState.bind(fixture.bridge);
+    const originalEyeAct = fixture.bridge.eyeAct.bind(fixture.bridge);
+    fixture.bridge.eyeState = (deviceRef) => {
+      stateReads += 1;
+      return originalEyeState(deviceRef);
+    };
+    fixture.bridge.eyeAct = (deviceRef, input) => {
+      actCalls += 1;
+      return originalEyeAct(deviceRef, input);
+    };
+
+    const response = await callTool(server, "phone_run", {
+      script: ["- tapOn:", "    ref: e999"].join("\n"),
+    });
+    expect(response.isError).toBe(true);
+    const result = resultOf(response);
+    expect(result.ok).toBe(false);
+    expect(result.failedStep).toBe(1);
+    expect(result.error).toMatchObject({ code: "stale_ref", stepIndex: 1 });
+    expect(actCalls).toBe(2);
+    expect(stateReads).toBe(2);
+    expect(fixture.mock.receivedActions).toHaveLength(0);
+  });
+
+  it("does not retry a tap that timed out with an unknown result", async () => {
+    let tapAttempts = 0;
+    const fixture = await makeFixture(
+      makeV12Options(
+        {
+          bridge: { actionTimeoutMs: 120 },
+          mock: { initialSnapshot: { nodes: mockNodes(uiNode("n10", "Save", "Save")) } },
+        },
+        async (action) => {
+          if (action.action !== "tap") return { ok: true };
+          tapAttempts += 1;
+          await delay(300);
+          return { ok: true };
+        },
+      ),
+    );
+    const server = await connectWeak(fixture);
+    let stateReads = 0;
+    const originalEyeState = fixture.bridge.eyeState.bind(fixture.bridge);
+    fixture.bridge.eyeState = (deviceRef) => {
+      stateReads += 1;
+      return originalEyeState(deviceRef);
+    };
+
+    const response = await callTool(server, "phone_run", { script: '- tapOn: "Save"' });
+    expect(response.isError).toBe(true);
+    const result = resultOf(response);
+    expect(result.ok).toBe(false);
+    expect(result.failedStep).toBe(1);
+    expect(result.error).toMatchObject({ code: "timeout", reason: "action_timeout", stepIndex: 1 });
+    expect(tapAttempts).toBe(1);
+    expect(stateReads).toBe(1);
+    expect(fixture.mock.receivedActions).toHaveLength(1);
+  });
+
+  it("does not retry other refused stale action codes or generic failures", async () => {
+    let tapAttempts = 0;
+    const fixture = await makeFixture(
+      makeV12Options(
+        {
+          mock: {
+            capabilities: [...V12_CAPS, "action-error-code"],
+            initialSnapshot: { nodes: mockNodes(uiNode("n10", "Save", "Save")) },
+          },
+        },
+        async (action) => {
+          if (action.action !== "tap") return { ok: true };
+          tapAttempts += 1;
+          return { ok: false, error: "screen is locked", code: "locked" };
+        },
+      ),
+    );
+    const server = await connectWeak(fixture);
+
+    const response = await callTool(server, "phone_run", { script: '- tapOn: "Save"' });
+    expect(response.isError).toBe(true);
+    const result = resultOf(response);
+    expect(result.ok).toBe(false);
+    expect(result.failedStep).toBe(1);
+    expect(result.error).toMatchObject({ code: "action_failed", reason: "locked", stepIndex: 1 });
+    expect(tapAttempts).toBe(1);
+    expect(fixture.mock.receivedActions).toHaveLength(1);
+    expect(result.steps[0].detail).not.toMatch(/retried/i);
+  });
 });
 
 describe("phone_run benchmark flows", () => {
